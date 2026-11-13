@@ -162,9 +162,13 @@ def _configured_trust(server_name: str, key) -> str:
 
     scope = _key_scope(key)
     home = Path(scope) if scope and Path(scope).is_absolute() else get_hermes_home()
+    # FORK: ManagedScopeError is a SystemExit too (strict managed scope refuses to run on a broken admin overlay, and
+    # ``_raw_server_entry_trust`` reads the overlay with ``strict=True``). The gate must answer ``untrusted`` for it, not
+    # let a tool call take the process down.
+    from hermes_cli.managed_scope import ManagedScopeError  # health: allow PLC0415 -- fork-only seam, kept local
     try:
         raw = _raw_server_entry_trust(server_name, home)
-    except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- any read failure fails closed
+    except (Exception, ConfigBackendUnavailable, ManagedScopeError) as exc:  # health: allow BLE001 -- any read failure fails closed
         trust, source = _models._TRUST_UNTRUSTED, f"config read failed ({type(exc).__name__})"
     else:
         if raw is _NOT_CONFIGURED:

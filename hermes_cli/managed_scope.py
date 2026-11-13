@@ -23,7 +23,7 @@ from hermes_cli.stale_modules import drop_stale_root_modules
 
 drop_stale_root_modules()
 
-from utils import fast_safe_load, file_cache_version, file_signature  # file_signature: bound for the bridge above
+from utils import env_var_enabled, fast_safe_load, file_cache_version, file_signature  # file_signature: bound for the bridge above
 from hermes_cli.profile_env import load_env_file
 from hermes_platform.host.facts import os_family
 
@@ -39,10 +39,55 @@ def default_managed_dir(platform: str) -> Optional[Path]:
 
 _DEFAULT_MANAGED_DIR = default_managed_dir(os_family())
 
+# Opt-in fail-closed switch (see ``strict_mode``). Like HERMES_MANAGED_DIR it is a deployment knob,
+# set by whoever owns the managed files; it is never persisted to any .env.
+STRICT_ENV = "HERMES_MANAGED_STRICT"
+
 _CACHE_LOCK = threading.Lock()
 # path_key -> (*file_cache_version, parsed)
 _CONFIG_CACHE: dict[str, tuple] = {}
 _ENV_CACHE: dict[str, tuple] = {}
+# Strict mode: the last managed dir this process resolved, and the breakages already reported.
+_STRICT_LAST_DIR: list[Path] = []
+_STRICT_REPORTED: set[str] = set()
+
+
+class ManagedScopeError(SystemExit):
+    """``HERMES_MANAGED_STRICT=1`` and the managed scope cannot be applied in full.
+
+    A ``SystemExit`` on purpose: the managed loaders' callers are fail-open (``except Exception``)
+    so a malformed managed file can never brick a NON-strict start, and none of them may swallow
+    a strict refusal. Uncaught, it prints its message to stderr and exits with status 1.
+    """
+
+
+def strict_mode() -> bool:
+    """``HERMES_MANAGED_STRICT`` is truthy: never run on a partial or missing managed scope.
+
+    Startup refuses (``ManagedScopeError``) when no managed directory resolves, when
+    ``HERMES_MANAGED_DIR`` is set but is not a directory, when the managed ``config.yaml`` is
+    missing, unreadable, unparseable or not a mapping (an empty file included; write ``{}`` for an
+    intentionally empty policy), or when a managed ``.env`` that exists cannot be read. A breakage
+    that appears after this process loaded the scope keeps the last good policy in force (logged at
+    CRITICAL) rather than dropping it or killing whichever thread read it next.
+    """
+    return env_var_enabled(STRICT_ENV)
+
+
+def _strict_refusal(reason: str) -> ManagedScopeError:
+    message = (f"hermes: refusing to run: {reason}. {STRICT_ENV}=1 requires the administrator's "
+               "managed scope to load in full.")
+    if threading.current_thread() is not threading.main_thread():
+        # Uncaught, the main thread prints a SystemExit's message; any other thread drops it silently.
+        logger.critical("%s", message)
+    return ManagedScopeError(message)
+
+
+def _strict_report_once(reason: str) -> None:
+    if reason not in _STRICT_REPORTED:
+        _STRICT_REPORTED.add(reason)
+        logger.critical("managed scope: %s; keeping the managed policy this process already loaded "
+                        "in force (%s=1)", reason, STRICT_ENV)
 
 
 def _under_pytest() -> bool:
@@ -51,22 +96,39 @@ def _under_pytest() -> bool:
     return "PYTEST_CURRENT_TEST" in os.environ
 
 
+def _resolve_managed_dir() -> tuple[Optional[Path], str]:
+    """``(dir, "")``, or ``(None, why)`` when no managed scope resolves."""
+    override = os.environ.get("HERMES_MANAGED_DIR", "").strip()
+    if override:
+        p = Path(override)
+        if p.is_dir():
+            return p, ""
+        return None, f"HERMES_MANAGED_DIR={override!r} is not a directory"
+    if not _under_pytest() and _DEFAULT_MANAGED_DIR is not None and _DEFAULT_MANAGED_DIR.is_dir():
+        return _DEFAULT_MANAGED_DIR, ""
+    default = _DEFAULT_MANAGED_DIR or "a default managed directory (none on this platform)"
+    return None, f"no managed scope found (HERMES_MANAGED_DIR is unset and {default} does not exist)"
+
+
 def get_managed_dir() -> Optional[Path]:
     """Resolve the managed-scope directory, or None when no scope is present.
 
     Priority: ``$HERMES_MANAGED_DIR`` (IT-only bootstrap override; never persisted to any .env;
     honored only when non-empty AND the directory exists), then ``/etc/hermes`` when it exists
     (``default_managed_dir``: none on Windows). A missing directory resolves to None — the common
-    case, so it must be cheap + side-effect-free.
+    case, so it must be cheap + side-effect-free. Under ``HERMES_MANAGED_STRICT`` an unresolvable
+    scope raises ``ManagedScopeError`` instead.
     """
-    override = os.environ.get("HERMES_MANAGED_DIR", "").strip()
-    if override:
-        p = Path(override)
-    elif _under_pytest() or _DEFAULT_MANAGED_DIR is None:
-        return None
-    else:
-        p = _DEFAULT_MANAGED_DIR
-    return p if p.is_dir() else None
+    managed_dir, why = _resolve_managed_dir()
+    if not strict_mode():
+        return managed_dir
+    if managed_dir is not None:
+        _STRICT_LAST_DIR[:] = [managed_dir]
+        return managed_dir
+    if _STRICT_LAST_DIR:  # vanished after this process loaded it: its files fall back below
+        _strict_report_once(why)
+        return _STRICT_LAST_DIR[0]
+    raise _strict_refusal(why)
 
 
 def _raise_if_managed_dir_unreadable() -> None:
@@ -87,21 +149,40 @@ def invalidate_managed_cache() -> None:
     with _CACHE_LOCK:
         _CONFIG_CACHE.clear()
         _ENV_CACHE.clear()
+        _STRICT_LAST_DIR.clear()
+        _STRICT_REPORTED.clear()
 
 
-def _cached_read(path: Path, cache: dict[str, tuple], parse, *, strict: bool = False):
+def _strict_fallback(path: Path, cache: dict[str, tuple], reason: str):
+    """Strict mode: the last value this process parsed from *path*, or raise ``ManagedScopeError``."""
+    with _CACHE_LOCK:
+        hit = cache.get(str(path))
+    if hit is None:
+        raise _strict_refusal(reason)
+    _strict_report_once(reason)
+    return copy.deepcopy(hit[-1])
+
+
+def _cached_read(path: Path, cache: dict[str, tuple], parse, *, required: bool = False, mapping: bool = False,
+                 strict: bool = False):
     """Shared stat-signature-keyed read; returns a deepcopy of the parsed value.
 
     ``None`` when the file is absent or fails to parse (fail-open). A parse failure is logged
     LOUDLY — the admin needs to know their policy isn't applied — but never raises, so a malformed
     managed file can't brick startup. *strict* re-raises read/parse failures (only a missing file is
-    absent) for a security gate that must fail closed instead.
+    absent) for a security gate that must fail closed instead. Under ``HERMES_MANAGED_STRICT``
+    (``strict_mode``) a missing *required* file, an unreadable or unparseable one, or a non-mapping
+    root when *mapping* is set raises ``ManagedScopeError`` (or keeps the last value parsed in this
+    process) instead, whatever *strict* says.
     """
+    env_strict = strict_mode()
     try:
         st = path.stat()
     except FileNotFoundError:
-        return None  # absent
-    except OSError:
+        return _strict_fallback(path, cache, f"managed file {path} is missing") if env_strict and required else None
+    except OSError as exc:
+        if env_strict:
+            return _strict_fallback(path, cache, f"managed file {path} cannot be accessed: {exc}")
         if strict:
             raise
         return None
@@ -114,6 +195,8 @@ def _cached_read(path: Path, cache: dict[str, tuple], parse, *, strict: bool = F
     try:
         parsed = parse(path)
     except Exception as exc:
+        if env_strict:
+            return _strict_fallback(path, cache, f"managed file {path} failed to parse: {exc}")
         if strict:
             raise
         logger.warning(
@@ -121,23 +204,54 @@ def _cached_read(path: Path, cache: dict[str, tuple], parse, *, strict: bool = F
             "Admin policy from this file is NOT being applied. Fix and restart.",
             path, exc)
         return None
+    if mapping and not isinstance(parsed, dict):
+        # Never cached, so the cache only ever holds a usable policy (the strict fallback's source).
+        if env_strict:
+            found = "an empty document" if parsed is None else f"a {type(parsed).__name__}"
+            return _strict_fallback(path, cache, f"managed file {path} is {found}, not a mapping")
+        return parsed
     with _CACHE_LOCK:
         cache[path_key] = (*key, copy.deepcopy(parsed))
     return parsed
 
 
-def _load_managed_file(name: str, cache: dict[str, tuple], parse, *, strict: bool = False) -> dict:
+def _parse_managed_config(path: Path):
+    return fast_safe_load(path.read_text(encoding="utf-8-sig"))
+
+
+def _read_managed_config_file(managed_dir: Path, *, strict: bool = False):
+    return _cached_read(managed_dir / "config.yaml", _CONFIG_CACHE, _parse_managed_config, required=True,
+                        mapping=True, strict=strict)
+
+
+def _read_managed_env_file(managed_dir: Path, *, strict: bool = False):
+    return _cached_read(managed_dir / ".env", _ENV_CACHE, _parse_managed_env, strict=strict)
+
+
+def _load_managed_file(name: str, read, *, strict: bool = False) -> dict:
     managed_dir = get_managed_dir()
     if managed_dir is None:
         if strict:
             _raise_if_managed_dir_unreadable()
         return {}
-    parsed = _cached_read(managed_dir / name, cache, parse, strict=strict)
+    parsed = read(managed_dir, strict=strict)
     if isinstance(parsed, dict):
         return parsed
-    if strict and parsed is not None:
+    if strict and parsed is not None:  # an empty file is an empty layer; `[]` or `false` is malformed
         raise ValueError(f"managed {name}: the top level must be a mapping")
     return {}
+
+
+def check_strict() -> None:
+    """Under ``HERMES_MANAGED_STRICT``, load the whole managed scope now so a broken one stops the
+    process at startup (``ManagedScopeError``) rather than at its first policy read. No-op
+    otherwise. Called by the dotenv loader, which every entry point runs before anything else."""
+    if not strict_mode():
+        return
+    managed_dir = get_managed_dir()  # strict: a directory, or ManagedScopeError
+    if managed_dir is not None:
+        _read_managed_config_file(managed_dir)
+        _read_managed_env_file(managed_dir)
 
 
 def load_managed_config(*, strict: bool = False) -> dict:
@@ -148,17 +262,12 @@ def load_managed_config(*, strict: bool = False) -> dict:
 
     if not get_config_backend().honors_managed_config():
         return {}
-    return _load_managed_file("config.yaml", _CONFIG_CACHE, _parse_managed_config, strict=strict)
-
-
-def _parse_managed_config(path: Path):
-    doc = fast_safe_load(path.read_text(encoding="utf-8-sig"))
-    return {} if doc is None else doc  # an empty file is an empty layer; `[]` or `false` is malformed
+    return _load_managed_file("config.yaml", _read_managed_config_file, strict=strict)
 
 
 def load_managed_env() -> dict[str, str]:
     """Parsed managed .env (KEY=VALUE), or {} when absent (fail-open)."""
-    return _load_managed_file(".env", _ENV_CACHE, _parse_managed_env)
+    return _load_managed_file(".env", _read_managed_env_file)
 
 
 def _parse_managed_env(path: Path) -> dict[str, str]:
