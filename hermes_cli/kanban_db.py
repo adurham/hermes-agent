@@ -591,11 +591,12 @@ def unsettled_greens(
             subject_from = "prose" if subject_path else None
         item = {
             "id": row["id"], "title": row["title"], "completed_at": row["completed_at"],
-            "settlement": settlement, "source": source,
+            "settlement": settlement, "source": source, "reason": None,
             "subject_path": subject_path, "subject_sha256": row["subject_sha256"],
             "subject_from": subject_from,
             "subject_state": row["subject_state"],
             "recorded_state": row["subject_state"], "summary": _first_line(summary, 240),
+            "receipt": None, "live_publisher": None,
         }
         # Re-measure only what we can resolve honestly: a relative path with no
         # root would "read absent" purely because the CLI was run elsewhere.
