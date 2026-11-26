@@ -1553,9 +1553,11 @@ so later readers do not need the root again.
 Two surfaces read it back:
 
 ```bash
-hermes kanban unsettled --since 14     # every done card that is NOT a verified landing
-hermes kanban reconcile-settlements    # dry run: which of those are provably landings
+hermes kanban unsettled --since 14     # every done card that is NOT a proven landing
+hermes kanban reconcile-settlements    # dry run: which deferred rows are provably landings
 hermes kanban reconcile-settlements --apply   # rewrite ONLY the proven ones
+hermes kanban classify-settlements     # dry run: settle PRE-SETTLEMENT rows from the tree's ledger
+hermes kanban classify-settlements --apply    # rewrite ONLY the rows a receipt proves
 ```
 
 `unsettled` re-measures each recorded subject now and reports a subject it cannot resolve as
@@ -1566,6 +1568,28 @@ row in the tree's own publish receipt (`<root>/state/tree_edit.publishes.jsonl`,
 `--receipts`) naming that exact sha256 or that card. A card that *declared* a deferral is never
 touched, a card whose subject is still absent is never touched, and every rewrite appends its own
 `settlement_reconciled` event carrying the previous value, the basis and both shas.
+
+**A row that closed before the column existed is classified from the tree, not from prose.**
+`settlement IS NULL` means the board never recorded a claim, and a summary's wording is evidence about
+the writer, not about the work. `classify-settlements` resolves each such row's own path tokens against
+the declared roots and asks the publish ledger whether **that card** published **that rel**:
+
+| the evidence | what it means | writes anything? |
+| --- | --- | --- |
+| a ledger row names this card for the rel | proven landing — `settlement='landed'` | yes, one transaction, one `settlement_classified` event naming the ledger row (author, `at_text`, `sha256`) |
+| the named path exists, no ledger row names this card | `no_proof` — listed by `unsettled` as `unresolved` | no |
+| the named path no longer exists (a reaped `work/<card>/…`) | `subject_absent` — a deferral, listed with the path | no |
+| the handoff named no tree path at all | `no_subject` — listed, never silently green | no |
+
+An attribution the ledger itself marks ambiguous (`by_card_ambiguous`) is refused, a receipt under a
+foreign root proves nothing, and bytes another card published are not this card's landing. `--assignee
+ps5-pm` bounds the writes to one lane's own cards (the ledger still proves each one). The pass is
+a dry run by default and idempotent: only `settlement IS NULL` rows are candidates, so a second run
+rewrites nothing. After it, `unsettled --since 14` lists the remaining unprovable rows **with their
+reason** (`--reason provable|no_proof|subject_absent|no_subject` to filter, `--limit N` to trim), and
+its headline is the size of that genuinely unprovable set — not zero, and no longer a keyword count.
+The ledger only covers the window since its first row: a card that closed earlier can never be
+`provable`, and is listed as `no_proof` like any other.
 
 **Live drawer refresh.** When the dashboard's WebSocket event stream reports new events for the task the user is currently viewing, the drawer reloads itself (via a per-task event counter threaded into its `useEffect` dependency list). Closing and reopening is no longer required to see a run's new row or updated outcome.
 

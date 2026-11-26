@@ -268,9 +268,17 @@ _SPECS = [
              help="Base directory that relative subject paths resolve against "
                   "(default: $KANBAN_LANE_ROOT, the profile's kanban.settlement_roots, "
                   "then the board's settlement_roots/default_workdir)"),
+        _arg("--reason", action="append", metavar="REASON",
+             help="Only rows with this reason (repeatable): provable, no_proof, "
+                  "subject_absent, no_subject, or a recorded subject_state"),
+        _arg("--no-ledger", dest="ledger", action="store_false",
+             help="Do not read the publish ledger (faster; a legacy row can then "
+                  "only be reported as no_proof, never as provable)"),
+        _arg("--limit", type=_nonnegative_int, default=0, metavar="N",
+             help="Print at most N rows (default: all; 0 = all)"),
         _json_flag(help="Emit JSON rows instead of the default table"),
-    ], help="List 'done' cards that are NOT verified landings (deferred handoffs, "
-            "including legacy rows whose closing prose asserts non-landing)"),
+    ], help="List 'done' cards that are NOT proven landings (recorded deferrals, and "
+            "pre-settlement rows classified from their own tokens + the publish ledger)"),
     _cmd("reconcile-settlements", [
         _arg("--since", type=_nonnegative_int, default=14, metavar="DAYS",
              help="Window in days over completed_at (default: 14)"),
@@ -287,6 +295,28 @@ _SPECS = [
     ], help="Re-verify greens recorded deferred ONLY because a tree-relative subject "
             "could not be resolved, and rewrite settlement='landed' ONLY where the "
             "bytes are proven (live sha, or the tree's own publish receipt)"),
+    _cmd("classify-settlements", [
+        _arg("--since", type=_nonnegative_int, default=14, metavar="DAYS",
+             help="Window in days over completed_at (default: 14)"),
+        _arg("--root", action="append", metavar="DIR",
+             help="Base directory a relative subject resolves against (repeatable; "
+                  "default: $KANBAN_LANE_ROOT, the profile's kanban.settlement_roots, "
+                  "then the board's settlement_roots/default_workdir)"),
+        _arg("--receipts", action="append", metavar="FILE",
+             help="Publish-ledger JSONL that can prove a card's own bytes were published "
+                  "(repeatable; default: <root>/state/tree_edit.publishes.jsonl)"),
+        _arg("--assignee", action="append", metavar="PROFILE",
+             help="Only classify cards assigned to this profile (repeatable; a lane "
+                  "repairing its own history should pass its own name)"),
+        _arg("--apply", action="store_true",
+             help="Write the rewrites (default: dry run)"),
+        _arg("--verbose", action="store_true",
+             help="Also print the rows left unsettled, each with its reason"),
+        _json_flag(help="Emit the decisions as JSON instead of the default table"),
+    ], help="Classify PRE-SETTLEMENT greens (settlement IS NULL) from the tree's own "
+            "publish receipts: rewrite settlement='landed' ONLY where a ledger row "
+            "names THIS card for a rel its handoff names; leave every unproven row "
+            "as recorded, with its reason"),
     _cmd("assign", [_TASK_ID, _arg("profile", help="Profile name (or 'none' to unassign)")],
          help="Assign or reassign a task"),
     _cmd("set-model", [

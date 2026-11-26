@@ -173,23 +173,46 @@ _PROSE_PATH_RE = re.compile(
 )
 
 
+def prose_path_tokens(text: Optional[str]) -> list[str]:
+    """Every tree-relative path-shaped token a handoff names, in order, deduped.
+
+    A legacy green (``settlement IS NULL``) records no subject, so the closing
+    prose is the only statement of what it was about. It often names several
+    paths — the one it published first, then siblings, then scratch — so the
+    caller must be able to ask about each, not just the first that resolves.
+    """
+    if not text:
+        return []
+    out: list[str] = []
+    for match in _PROSE_PATH_RE.finditer(text):
+        path = match.group(1).rstrip(".,;:)'\"`")
+        if path not in out:
+            out.append(path)
+    return out
+
+
 def subject_from_prose(text: Optional[str], root: Optional[str] = None,
                        roots: Optional[Iterable[str]] = None) -> Optional[str]:
     """Best-effort subject path named in a handoff summary (legacy rows only).
 
     Read-only: the first path-shaped token wins when none resolves, so a row
     whose bytes are gone still names what it was about."""
-    if not text:
-        return None
-    seen: list[str] = []
-    for match in _PROSE_PATH_RE.finditer(text):
-        path = match.group(1).rstrip(".,;:)'\"`")
-        if path not in seen:
-            seen.append(path)
+    seen = prose_path_tokens(text)
     for path in seen:
         if _resolve_subject(path, root=root, roots=roots):
             return path
     return seen[0] if seen else None
+
+
+# Why a PRE-SETTLEMENT green (``settlement IS NULL``) is still unproven. The
+# surface must name one of these per row: the old answer — "its prose happened
+# to contain a deferral phrase" — classified the WRITER, not the work
+# (t_81e176a8: 1075 of 1146 greens in 14 days carried no settlement at all and
+# 1006 of them were invisible to ``unsettled``).
+LEGACY_PROVABLE = "provable"          # a ledger row proves THIS card published it
+LEGACY_NO_SUBJECT = "no_subject"      # the handoff named no tree path at all
+LEGACY_SUBJECT_ABSENT = "subject_absent"  # it named a path that no longer exists
+LEGACY_NO_PROOF = "no_proof"          # it named a live path, nothing proves it landed
 
 
 class SettlementError(ValueError):
@@ -487,30 +510,41 @@ def _classify_settlement(
 def unsettled_greens(
     conn: sqlite3.Connection, *, days: int = 14, check_disk: bool = True,
     root: Optional[str] = None, roots: Optional[Iterable[str]] = None,
+    receipts: Optional[Iterable[str]] = None, ledger: bool = True,
 ) -> list[dict]:
-    """Every ``done`` card in the window that is **not** a verified landing.
+    """Every ``done`` card in the window that is **not** a proven landing.
 
     The one query the board could not answer before: a green whose subject is a
     deferral, not a settle. Explicit ``settlement='deferred'`` rows are returned
-    as recorded; legacy rows (``settlement IS NULL``) are classified from their
-    closing run's prose, read-only, so no historical card is re-opened or
-    rewritten. With ``check_disk`` the recorded ``subject_path`` is re-measured
-    now against the declared lane roots (:func:`settlement_roots`), which
-    separates "deferred and landed since" from "still absent".
+    as recorded, with their subject re-measured against the declared lane roots
+    (:func:`settlement_roots`) so "deferred and landed since" reads differently
+    from "still absent". A subject this reader cannot re-measure is reported
+    ``unresolved`` — never the (possibly wrong) state recorded at completion
+    (t_dc72161c).
 
-    A subject this reader cannot re-measure is reported ``unresolved`` — never
-    the (possibly wrong) state recorded at completion, because a reader that
-    echoes a stale ``absent`` for a file that exists is the defect this query
-    exists to catch (t_dc72161c). ``recorded_state`` keeps that old value.
+    A PRE-SETTLEMENT row (``settlement IS NULL``) has no recorded claim at all,
+    so it is classified from EVIDENCE, not from phrasing: its own handoff's
+    path tokens are resolved against the roots and asked of the tree's publish
+    ledger. Every such row is listed with a ``reason`` —
+    ``provable`` (a receipt names this card for the rel: run
+    ``classify-settlements``), ``subject_absent`` (the named path is gone),
+    ``no_proof`` (the path is live but nothing proves this card published it) or
+    ``no_subject`` (the handoff named no tree path). Silence is not a pass: a
+    row is omitted only when its subject is proven (t_81e176a8).
     """
     cutoff = int(time.time()) - max(int(days), 0) * 86400
     extra_roots = list(roots or ())
     if root:
         extra_roots.insert(0, root)
     search_roots = settlement_roots(extra=extra_roots)
+    index = None
+    if ledger and check_disk:
+        ledger_paths = [str(p) for p in (receipts or ())] or _default_receipt_ledgers(search_roots)
+        if ledger_paths:
+            index = _load_publish_receipts(ledger_paths)
     rows = conn.execute(
         "SELECT id, title, status, completed_at, settlement, subject_path, "
-        "subject_sha256, subject_state FROM tasks "
+        "subject_sha256, subject_state, workspace_path FROM tasks "
         "WHERE status='done' AND completed_at IS NOT NULL AND completed_at > ? "
         "ORDER BY completed_at DESC",
         (cutoff,),
@@ -527,10 +561,26 @@ def unsettled_greens(
         if run:
             summary = run["summary"] or ""
         if settlement is None:
-            if settlement_from_prose(summary) != "deferred":
-                continue
-            settlement, source = "deferred", "prose"
-        elif settlement != "deferred":
+            evidence = _legacy_settlement_evidence(
+                row["id"], summary=summary, workspace_path=row["workspace_path"],
+                roots=search_roots, index=index, check_disk=check_disk,
+            )
+            out.append({
+                "id": row["id"], "title": row["title"], "completed_at": row["completed_at"],
+                "settlement": None, "source": "no_settlement",
+                "reason": evidence["reason"],
+                "subject_path": evidence["subject_path"],
+                "subject_rel": evidence["subject_rel"],
+                "subject_sha256": None,
+                "subject_from": "prose" if evidence["named_path"] else None,
+                "subject_state": evidence["subject_state"],
+                "recorded_state": None,
+                "receipt": evidence["receipt"],
+                "live_publisher": evidence["live_publisher"],
+                "summary": _first_line(summary, 240),
+            })
+            continue
+        if settlement != "deferred":
             continue
         subject_path = row["subject_path"]
         subject_from = "recorded" if subject_path else None
@@ -635,13 +685,22 @@ def _load_publish_receipts(paths: Iterable[str]) -> dict:
                     info = {
                         "ledger": str(path), "at_text": row.get("at_text"),
                         "by_card": card, "rel": str(rel), "sha256": sha,
+                        "author": row.get("by"),
+                        "by_card_source": row.get("by_card_source"),
+                        # The tree's own ledger says it could not attribute this
+                        # row to one card: that is not proof of authorship.
+                        "by_card_ambiguous": bool(row.get("by_card_ambiguous")),
                         "path": entry.get("path"), "replaced": entry.get("replaced"),
                         "size": entry.get("size"),
                     }
                     by_sha.setdefault((str(rel), sha), info)
                     if card:
                         by_card.setdefault((card, str(rel)), info)
-    return {"by_sha": by_sha, "by_card": by_card, "ledgers": ledgers, "rows_read": rows_read}
+    ats = [str(i.get("at_text")) for i in list(by_card.values()) + list(by_sha.values())
+           if i.get("at_text")]
+    return {"by_sha": by_sha, "by_card": by_card, "ledgers": ledgers,
+            "rows_read": rows_read, "covers_from": min(ats) if ats else None,
+            "covers_to": max(ats) if ats else None}
 
 
 def _default_receipt_ledgers(roots: Iterable[str]) -> list[str]:
@@ -669,6 +728,185 @@ def _closing_settlement_source(conn: sqlite3.Connection, task_id: str) -> Option
     if not isinstance(payload, dict):
         return None
     return str(payload.get("settlement_source") or "").strip() or None
+
+
+def _rel_under_roots(path: str, roots: Iterable[str]) -> Optional[str]:
+    """Tree-relative spelling of ``path`` under the first declared root holding it."""
+    real = os.path.realpath(os.path.expanduser(str(path)))
+    for root in roots:
+        base = os.path.realpath(os.path.expanduser(str(root)))
+        if real != base and real.startswith(base + os.sep):
+            return os.path.relpath(real, base)
+    return None
+
+
+def _receipt_proves(receipt: Optional[dict], roots: Iterable[str]) -> bool:
+    """Whether a publish-ledger row proves THIS card put these bytes in THIS tree.
+
+    The row must name a card (a ``by_sha`` hit alone is anonymous authorship: it
+    proves the bytes were published by *somebody*, not by the card being
+    classified), must sit under a declared root (a foreign lane's ledger proves
+    nothing), and must not be one the ledger itself marks ``by_card_ambiguous``.
+    """
+    if not receipt or receipt.get("by_card_ambiguous"):
+        return False
+    return _receipt_under_roots(receipt, roots)
+
+
+def _legacy_settlement_evidence(
+    task_id: str, *, summary: Optional[str], workspace_path: Optional[str] = None,
+    roots: Iterable[str], index: Optional[dict] = None, check_disk: bool = True,
+) -> dict:
+    """What a PRE-SETTLEMENT green's own handoff says about its bytes.
+
+    Legacy rows recorded no subject, so the closing prose is the only statement
+    of what the card was about. Every path-shaped token is tried, in order,
+    against the declared roots, and each resolved one is asked of the tree's
+    publish ledger: *did THIS card publish this rel?* A receipt is the only
+    thing that makes a legacy row ``provable`` — a phrase in the summary is
+    evidence about the writer, never about the work.
+
+    Returns ``{reason, subject_state, subject_path, subject_rel, token, receipt,
+    tokens, live_publisher}`` where ``reason`` is one of the ``LEGACY_*``
+    constants. Read-only.
+    """
+    tokens = prose_path_tokens(summary)
+    blank = {"reason": LEGACY_NO_SUBJECT, "subject_state": SUBJECT_NONE,
+             "subject_path": None, "subject_rel": None, "named_path": None,
+             "receipt": None, "named_paths": [], "live_publisher": None}
+    if not tokens:
+        return blank
+    if not check_disk:
+        # Nothing was measured, so nothing is proven — and nothing is called
+        # absent either: "not measured" must not read as "gone".
+        return {**blank, "reason": LEGACY_NO_PROOF, "subject_state": SUBJECT_UNRESOLVED,
+                "subject_path": tokens[0], "named_path": tokens[0], "named_paths": tokens}
+    present: Optional[tuple] = None
+    for token in tokens:
+        for cand in _subject_candidates(token, workspace_path, roots):
+            rel = _rel_under_roots(cand, roots)
+            receipt = index["by_card"].get((task_id, rel)) if (index and rel) else None
+            if _receipt_proves(receipt, roots):
+                return {"reason": LEGACY_PROVABLE, "subject_state": SUBJECT_PRESENT,
+                        "subject_path": cand, "subject_rel": rel, "named_path": token,
+                        "receipt": receipt, "named_paths": tokens, "live_publisher": None}
+            if present is None:
+                live_publisher = None
+                live = _file_sha256(cand)
+                if index and rel and live:
+                    live_publisher = index["by_sha"].get((rel, live))
+                present = (token, cand, rel, live_publisher)
+    if present:
+        token, cand, rel, live_publisher = present
+        return {"reason": LEGACY_NO_PROOF, "subject_state": SUBJECT_UNRESOLVED,
+                "subject_path": cand, "subject_rel": rel, "named_path": token,
+                "receipt": None, "named_paths": tokens, "live_publisher": live_publisher}
+    return {**blank, "reason": LEGACY_SUBJECT_ABSENT, "subject_state": SUBJECT_ABSENT,
+            "subject_path": tokens[0], "named_path": tokens[0], "named_paths": tokens}
+
+
+def classify_settlements(
+    conn: sqlite3.Connection, *, days: int = 14,
+    roots: Optional[Iterable[str]] = None,
+    receipts: Optional[Iterable[str]] = None,
+    assignees: Optional[Iterable[str]] = None,
+    apply: bool = False,
+) -> list[dict]:
+    """Classify PRE-SETTLEMENT greens from the tree's own publish receipts.
+
+    ``settlement IS NULL`` means the card closed before the column existed (or
+    through a path that did not record one): the board has no idea whether the
+    bytes landed, and ``unsettled`` can only guess from prose. The tree knows
+    better. For every such row in the window this asks the publish ledger
+    (``<root>/state/tree_edit.publishes.jsonl``, indexed by ``by_card``/``rel``)
+    whether THAT card published one of the rels its handoff names.
+
+    * a row with a receipt is ``landed`` — rewritten, with ``subject_path`` set
+      to the absolute file its own token resolved to;
+    * a row whose token resolves but carries no receipt is ``unresolved`` —
+      left exactly as recorded, and reported as ``no_proof``;
+    * a row whose token no longer exists is ``subject_absent``;
+    * a row whose handoff names no tree path at all is ``no_subject``.
+
+    Only the first case writes anything. With ``apply=False`` (the default)
+    nothing is written at all; with ``apply=True`` each rewrite is its own
+    transaction — a CAS on ``settlement IS NULL`` so a concurrent completion is
+    never overwritten — followed by its own ``settlement_classified`` event
+    naming the ledger row (author, at_text, sha256). Re-running is a no-op
+    because the rewritten rows no longer match ``settlement IS NULL``.
+
+    Returns one decision per row:
+    ``{id, title, action, basis, reason, subject_path, subject_rel, token,
+    receipt, ledger_covers_from, event}``.
+    """
+    cutoff = int(time.time()) - max(int(days), 0) * 86400
+    search_roots = settlement_roots(extra=list(roots or ()))
+    ledger_paths = [str(p) for p in (receipts or ())] or _default_receipt_ledgers(search_roots)
+    index = _load_publish_receipts(ledger_paths)
+    sql = ("SELECT id, title, completed_at, workspace_path FROM tasks "
+           "WHERE status='done' AND settlement IS NULL AND completed_at IS NOT NULL "
+           "AND completed_at > ?")
+    params: list = [cutoff]
+    wanted = [str(a).strip() for a in (assignees or ()) if str(a).strip()]
+    if wanted:
+        sql += f" AND assignee IN ({','.join('?' * len(wanted))})"
+        params.extend(wanted)
+    rows = conn.execute(sql + " ORDER BY completed_at DESC", tuple(params)).fetchall()
+    decisions: list[dict] = []
+    for row in rows:
+        run = conn.execute(
+            "SELECT summary FROM task_runs WHERE task_id=? AND outcome='completed' "
+            "ORDER BY id DESC LIMIT 1", (row["id"],),
+        ).fetchone()
+        evidence = _legacy_settlement_evidence(
+            row["id"], summary=(run["summary"] if run else None),
+            workspace_path=row["workspace_path"], roots=search_roots, index=index,
+        )
+        decision = {
+            "id": row["id"], "title": row["title"],
+            "action": "rewrite" if evidence["reason"] == LEGACY_PROVABLE else "leave",
+            "basis": "receipt_by_card" if evidence["reason"] == LEGACY_PROVABLE else None,
+            "reason": evidence["reason"],
+            "subject_path": evidence["subject_path"],
+            "subject_rel": evidence["subject_rel"],
+            "named_path": evidence["named_path"],
+            "receipt": evidence["receipt"],
+            "named_paths": evidence["named_paths"],
+            "live_publisher": evidence["live_publisher"],
+            "ledger_covers_from": index["covers_from"],
+            "event": None,
+        }
+        if decision["action"] == "rewrite" and apply:
+            receipt = evidence["receipt"]
+            payload = {
+                "from": None, "to": "landed", "basis": "receipt_by_card",
+                "settlement_source": "classified",
+                "subject_path": evidence["subject_path"],
+                "subject_rel": evidence["subject_rel"],
+                "prose_path": evidence["named_path"],
+                "ledger": receipt.get("ledger"),
+                "ledger_at_text": receipt.get("at_text"),
+                "ledger_author": receipt.get("author"),
+                "ledger_by_card": receipt.get("by_card"),
+                "ledger_by_card_source": receipt.get("by_card_source"),
+                "ledger_sha256": receipt.get("sha256"),
+                "ledger_size": receipt.get("size"),
+            }
+            with write_txn(conn):
+                cur = conn.execute(
+                    "UPDATE tasks SET settlement='landed', subject_path=?, subject_state=? "
+                    "WHERE id=? AND status='done' AND settlement IS NULL",
+                    (evidence["subject_path"], SUBJECT_PRESENT, row["id"]),
+                )
+                if cur.rowcount == 1:
+                    _append_event(conn, row["id"], "settlement_classified", payload)
+                    decision["event"] = "settlement_classified"
+                else:
+                    decision["action"] = "leave"
+                    decision["basis"] = None
+                    decision["reason"] = "row changed under the pass (settlement no longer NULL)"
+        decisions.append(decision)
+    return decisions
 
 
 def reconcile_settlements(
@@ -768,7 +1006,7 @@ def reconcile_settlements(
                 decision["receipt"] = receipt
         else:
             receipt = index["by_card"].get((row["id"], rel))
-            if receipt and _receipt_under_roots(receipt, search_roots):
+            if _receipt_proves(receipt, search_roots):
                 basis = "receipt_by_card"
                 decision["receipt"] = receipt
         if basis is None:

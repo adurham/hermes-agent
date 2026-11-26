@@ -188,7 +188,11 @@ def test_unsettled_greens_returns_deferred_and_legacy_only(kanban_home: Path) ->
 
         rows = {r["id"]: r for r in kb.unsettled_greens(conn, days=14, check_disk=True)}
         assert deferred in rows and rows[deferred]["source"] == "recorded"
-        assert legacy in rows and rows[legacy]["source"] == "prose"
+        # A pre-settlement row is no longer classified by a phrase in its prose
+        # (t_81e176a8): it lists because nothing proves it landed, and says why.
+        assert legacy in rows and rows[legacy]["source"] == "no_settlement"
+        assert rows[legacy]["reason"] == kb.LEGACY_NO_SUBJECT
+        assert rows[legacy]["settlement"] is None
         assert landed not in rows
 
 

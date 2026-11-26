@@ -449,54 +449,138 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_unsettled(args: argparse.Namespace) -> int:
-    """Every done card in the window that is NOT a verified landing.
+    """Every done card in the window that is NOT a proven landing.
 
     Answers, in one command, the question the board could not answer before
     (t_d898441d): *which greens are deferrals?* Recorded settlements are read
-    straight off the tasks row; legacy rows are classified from their closing
-    run's prose, read-only. With the default ``--check`` the recorded subject
-    path is re-measured now against the declared lane roots
-    (``--root`` > ``$KANBAN_LANE_ROOT`` > the profile's ``kanban.settlement_roots``
-    > the board's ``settlement_roots``/``default_workdir``), so "deferred and
-    landed since" reads differently from "still absent" — and a subject this
-    reader cannot re-measure reads ``unresolved``, never a stale ``absent``
-    (t_dc72161c).
+    straight off the tasks row; a PRE-SETTLEMENT row (``settlement IS NULL``) is
+    classified from evidence — its own handoff's path tokens, resolved against
+    the declared lane roots (``--root`` > ``$KANBAN_LANE_ROOT`` > the profile's
+    ``kanban.settlement_roots`` > the board's ``settlement_roots``/
+    ``default_workdir``) and asked of the tree's publish ledger. Every such row
+    names WHY it is still unproven: ``provable`` (a receipt names this card —
+    run ``classify-settlements``), ``subject_absent``, ``no_proof`` or
+    ``no_subject``. A keyword in a summary is not a classification: it described
+    the writer, not the work (t_81e176a8).
     """
     days = int(getattr(args, "since", 14) or 0)
     explicit = getattr(args, "root", None)
     roots = kb.settlement_roots(extra=[explicit] if explicit else None)
+    want_reason = getattr(args, "reason", None)
+    limit = int(getattr(args, "limit", 0) or 0)
     with kbc.connect_closing() as conn:
         rows = kb.unsettled_greens(
-            conn, days=days, check_disk=bool(getattr(args, "check", True)), roots=roots)
+            conn, days=days, check_disk=bool(getattr(args, "check", True)), roots=roots,
+            ledger=bool(getattr(args, "ledger", True)),
+        )
+    if want_reason:
+        wanted = {r.strip() for r in want_reason if r.strip()}
+        rows = [r for r in rows if (r.get("reason") or r.get("subject_state")) in wanted]
     if _json_out(args, rows):
         return 0
     if not rows:
-        print(f"(no unsettled greens in the last {days}d — every done card is a verified landing)")
+        print(f"(no unsettled greens in the last {days}d — every done card is a proven landing)")
         return 0
     counts: dict[str, int] = {}
+    provable = unproven = 0
     for row in rows:
-        key = row.get("subject_state") or "no_subject"
+        key = row.get("reason") or f"deferred:{row.get('subject_state') or 'no_subject'}"
         counts[key] = counts.get(key, 0) + 1
-    print(f"{len(rows)} done card(s) in the last {days}d are NOT verified landings "
-          f"({_fmt_counts(counts)})"
+        if key == kb.LEGACY_PROVABLE:
+            provable += 1
+        else:
+            unproven += 1
+    print(f"{len(rows)} done card(s) in the last {days}d are NOT proven landings "
+          f"({_fmt_counts(counts)}); {provable} provable from the publish ledger, "
+          f"{unproven} unproven"
           + (f"; subjects resolved against {', '.join(roots)}" if roots else
              "; NO settlement root declared, so a relative subject reads unresolved "
              "(set --root, $KANBAN_LANE_ROOT or kanban.settlement_roots)"))
-    for row in rows:
+    if provable:
+        print(f"{provable} of them can be settled from the tree's own receipts: "
+              "`hermes kanban classify-settlements --apply`")
+    shown = rows if limit <= 0 else rows[:limit]
+    for row in shown:
         stamp = _fmt_ts(row.get("completed_at"))
+        reason = row.get("reason")
+        if reason is None:                      # a recorded deferral
+            state = row.get("subject_state") or "no_subject"
+            subject = row.get("subject_path") or "-"
+            if row.get("subject_from") == "prose":
+                subject += " (from prose)"
+            mark = ""
+            sha = row.get("subject_sha256")
+            if sha and row.get("sha_ok") is False:
+                mark = f" (sha MISMATCH, live {str(row.get('subject_sha256_actual'))[:12]}…)"
+            recorded = row.get("recorded_state")
+            if recorded and recorded != state:
+                mark += f" (recorded {recorded})"
+            print(f"{row['id']}  {stamp}  deferred/recorded  {state}  {subject}{mark}")
+            continue
         subject = row.get("subject_path") or "-"
         if row.get("subject_from") == "prose":
             subject += " (from prose)"
-        sha = row.get("subject_sha256")
-        mark = ""
-        if sha and row.get("sha_ok") is False:
-            mark = f" (sha MISMATCH, live {str(row.get('subject_sha256_actual'))[:12]}…)"
-        recorded = row.get("recorded_state")
-        state = row.get("subject_state") or "no_subject"
-        if recorded and recorded != state:
-            mark += f" (recorded {recorded})"
-        print(f"{row['id']}  {stamp}  {row['settlement']}/{row['source']}  "
-              f"{state}  {subject}{mark}")
+        receipt = row.get("receipt") or {}
+        if reason == kb.LEGACY_PROVABLE:
+            detail = (f"receipt {receipt.get('at_text')} by {receipt.get('author') or receipt.get('by_card')}"
+                      f", sha {str(receipt.get('sha256'))[:12]}…")
+        elif reason == kb.LEGACY_SUBJECT_ABSENT:
+            detail = "absent"
+        elif reason == kb.LEGACY_NO_PROOF:
+            live = row.get("live_publisher") or {}
+            detail = "present, no receipt names this card"
+            if live:
+                detail += (f"; live bytes published by "
+                           f"{live.get('author') or live.get('by_card')} at {live.get('at_text')}")
+        else:
+            detail = "the handoff named no tree path"
+        print(f"{row['id']}  {stamp}  unsettled  {reason}  {subject} ({detail})")
+    if len(shown) < len(rows):
+        print(f"… and {len(rows) - len(shown)} more (--limit 0 for all, --json for machine use)")
+    return 0
+
+
+def _cmd_classify_settlements(args: argparse.Namespace) -> int:
+    """Classify PRE-SETTLEMENT greens from the tree's own publish receipts.
+
+    Dry run by default. Only a row the ledger proves THIS card published is
+    rewritten to ``landed`` (its own ``settlement_classified`` event names the
+    ledger row); a live subject with no receipt is reported ``no_proof``, a
+    reaped path ``subject_absent``, a handoff naming nothing ``no_subject`` —
+    all left exactly as recorded, so a deferral never becomes a pass and a
+    guess never becomes a settle. Re-running is a no-op.
+    """
+    days = int(getattr(args, "since", 14) or 0)
+    roots = list(getattr(args, "root", None) or [])
+    receipts = list(getattr(args, "receipts", None) or [])
+    assignees = list(getattr(args, "assignee", None) or [])
+    apply = bool(getattr(args, "apply", False))
+    with kbc.connect_closing() as conn:
+        decisions = kb.classify_settlements(
+            conn, days=days, roots=roots or None, receipts=receipts or None,
+            assignees=assignees or None, apply=apply)
+    if _json_out(args, decisions):
+        return 0
+    rewrites = [d for d in decisions if d["action"] == "rewrite"]
+    reasons: dict[str, int] = {}
+    for d in decisions:
+        if d["action"] != "rewrite":
+            reasons[d["reason"]] = reasons.get(d["reason"], 0) + 1
+    mode = "APPLIED" if apply else "DRY RUN (re-run with --apply)"
+    if not decisions:
+        print(f"({mode}) no pre-settlement greens in the last {days}d")
+        return 0
+    for d in rewrites:
+        receipt = d["receipt"] or {}
+        print(f"REWRITE {d['id']}  {d['basis']}  {d['subject_rel']} -> landed  "
+              f"(ledger {receipt.get('at_text')} by {receipt.get('author') or receipt.get('by_card')}"
+              f", sha {str(receipt.get('sha256'))[:12]}…)")
+    if getattr(args, "verbose", False):
+        for d in decisions:
+            if d["action"] != "rewrite":
+                print(f"LEAVE   {d['id']}  {d['reason']}  {d['subject_path'] or '-'}")
+    print(f"{mode}: {len(rewrites)} rewrite(s) with a publish receipt, "
+          f"{sum(reasons.values())} left unsettled ({_fmt_counts(reasons)})")
     return 0
 
 
@@ -1495,6 +1579,7 @@ _HANDLERS = {
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
     "unsettled": _cmd_unsettled,
     "reconcile-settlements": _cmd_reconcile_settlements,
+    "classify-settlements": _cmd_classify_settlements,
     "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,
     "resume-capacity": _cmd_resume_capacity,
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,
