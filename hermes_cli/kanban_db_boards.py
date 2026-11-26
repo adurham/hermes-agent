@@ -70,10 +70,13 @@ def write_board_metadata(
     board: Optional[str], *, name: Optional[str] = None, description: Optional[str] = None,
     icon: Optional[str] = None, color: Optional[str] = None, archived: Optional[bool] = None,
     default_workdir: Optional[str] = None, project_id: Optional[str] = None,
+    settlement_roots: Optional[list[str]] = None,
 ) -> dict:
     """Create/update ``board.json``; unmentioned fields are preserved, ``created_at``
     set on first write. ``project_id``/``default_workdir``: ``None`` = unchanged,
-    "" = clear (``project_id`` is not validated here)."""
+    "" = clear (``project_id`` is not validated here). ``settlement_roots``: the
+    directories a tree-relative handoff ``subject`` is resolved against
+    (:func:`kanban_db.settlement_roots`); ``None`` = unchanged, ``[]`` = clear."""
     _kb._assert_not_delegated_child_mutation()
     slug = _kb._slug_or_default(board)
     meta = read_board_metadata(slug)
@@ -89,6 +92,12 @@ def write_board_metadata(
     for key, value in (("default_workdir", default_workdir), ("project_id", project_id)):
         if value is not None:
             meta[key] = str(value) if value else None
+    if settlement_roots is not None:
+        roots = [str(r).strip() for r in settlement_roots if str(r).strip()]
+        if roots:
+            meta["settlement_roots"] = roots
+        else:
+            meta.pop("settlement_roots", None)
     if not meta.get("created_at"):
         meta["created_at"] = int(time.time())
     path = board_metadata_path(slug)

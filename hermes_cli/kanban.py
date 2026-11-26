@@ -455,22 +455,19 @@ def _cmd_unsettled(args: argparse.Namespace) -> int:
     (t_d898441d): *which greens are deferrals?* Recorded settlements are read
     straight off the tasks row; legacy rows are classified from their closing
     run's prose, read-only. With the default ``--check`` the recorded subject
-    path is re-measured now, so "deferred and landed since" reads differently
-    from "still absent".
+    path is re-measured now against the declared lane roots
+    (``--root`` > ``$KANBAN_LANE_ROOT`` > the profile's ``kanban.settlement_roots``
+    > the board's ``settlement_roots``/``default_workdir``), so "deferred and
+    landed since" reads differently from "still absent" — and a subject this
+    reader cannot re-measure reads ``unresolved``, never a stale ``absent``
+    (t_dc72161c).
     """
     days = int(getattr(args, "since", 14) or 0)
-    root = getattr(args, "root", None) or os.environ.get("KANBAN_LANE_ROOT")
-    if not root:
-        try:
-            candidate = (kb.read_board_metadata() or {}).get("default_workdir")
-        except Exception:
-            candidate = None
-        # A board can carry another host's workdir (lane boards are shared by
-        # path, not by mount): only trust a root that exists HERE.
-        root = candidate if candidate and os.path.isdir(os.path.expanduser(candidate)) else None
+    explicit = getattr(args, "root", None)
+    roots = kb.settlement_roots(extra=[explicit] if explicit else None)
     with kbc.connect_closing() as conn:
         rows = kb.unsettled_greens(
-            conn, days=days, check_disk=bool(getattr(args, "check", True)), root=root)
+            conn, days=days, check_disk=bool(getattr(args, "check", True)), roots=roots)
     if _json_out(args, rows):
         return 0
     if not rows:
@@ -481,7 +478,10 @@ def _cmd_unsettled(args: argparse.Namespace) -> int:
         key = row.get("subject_state") or "no_subject"
         counts[key] = counts.get(key, 0) + 1
     print(f"{len(rows)} done card(s) in the last {days}d are NOT verified landings "
-          f"({_fmt_counts(counts)})" + (f"; subjects resolved against {root}" if root else ""))
+          f"({_fmt_counts(counts)})"
+          + (f"; subjects resolved against {', '.join(roots)}" if roots else
+             "; NO settlement root declared, so a relative subject reads unresolved "
+             "(set --root, $KANBAN_LANE_ROOT or kanban.settlement_roots)"))
     for row in rows:
         stamp = _fmt_ts(row.get("completed_at"))
         subject = row.get("subject_path") or "-"
@@ -491,8 +491,46 @@ def _cmd_unsettled(args: argparse.Namespace) -> int:
         mark = ""
         if sha and row.get("sha_ok") is False:
             mark = f" (sha MISMATCH, live {str(row.get('subject_sha256_actual'))[:12]}…)"
+        recorded = row.get("recorded_state")
+        state = row.get("subject_state") or "no_subject"
+        if recorded and recorded != state:
+            mark += f" (recorded {recorded})"
         print(f"{row['id']}  {stamp}  {row['settlement']}/{row['source']}  "
-              f"{row.get('subject_state') or 'no_subject'}  {subject}{mark}")
+              f"{state}  {subject}{mark}")
+    return 0
+
+
+def _cmd_reconcile_settlements(args: argparse.Namespace) -> int:
+    """Re-verify greens recorded deferred ONLY because a tree-relative subject
+    could not be resolved, and rewrite ``settlement='landed'`` where the bytes
+    are PROVEN (live sha, or the tree's own publish receipt).
+
+    Dry run by default. A card that DECLARED ``deferred`` is never touched, and
+    neither is one whose subject still does not resolve — a deferral must never
+    become a pass. Each rewrite leaves its own ``settlement_reconciled`` event.
+    """
+    days = int(getattr(args, "since", 14) or 0)
+    roots = list(getattr(args, "root", None) or [])
+    receipts = list(getattr(args, "receipts", None) or [])
+    apply = bool(getattr(args, "apply", False))
+    with kbc.connect_closing() as conn:
+        decisions = kb.reconcile_settlements(
+            conn, days=days, roots=roots or None, receipts=receipts or None, apply=apply)
+    if _json_out(args, decisions):
+        return 0
+    rewrites = [d for d in decisions if d["action"] == "rewrite"]
+    kept = [d for d in decisions if d["action"] != "rewrite"]
+    mode = "APPLIED" if apply else "DRY RUN (re-run with --apply)"
+    if not decisions:
+        print(f"({mode}) no deferred greens with a recorded subject in the last {days}d")
+        return 0
+    for d in decisions:
+        subject = d["subject_path"]
+        if d["action"] == "rewrite":
+            print(f"REWRITE {d['id']}  {d['basis']}  {subject} -> landed")
+        else:
+            print(f"LEAVE   {d['id']}  {d['reason']}  ({subject})")
+    print(f"{mode}: {len(rewrites)} rewrite(s), {len(kept)} left as recorded")
     return 0
 
 
@@ -1456,6 +1494,7 @@ _HANDLERS = {
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
     "unsettled": _cmd_unsettled,
+    "reconcile-settlements": _cmd_reconcile_settlements,
     "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,
     "resume-capacity": _cmd_resume_capacity,
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,

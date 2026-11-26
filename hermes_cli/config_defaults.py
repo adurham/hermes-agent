@@ -2094,6 +2094,12 @@ DEFAULT_CONFIG = {
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
         # activity for this many days so stale rows aren't scanned forever. 0 = off.
         "done_sub_retention_days": 30,
+        # Directories a tree-relative completion `subject` ("harness/link_guard.py") is resolved
+        # against, in order. The tree belongs to the LANE, so it is declared per profile here rather
+        # than per board (a board is shared by several lanes). Empty = only the card's own workspace,
+        # which is why every relative subject used to read "absent" and downgrade a real landing to
+        # `deferred` (t_dc72161c). `hermes kanban unsettled` and `reconcile-settlements` read it too.
+        "settlement_roots": [],
     },
     # Bot Mode cross-connection relay (tools/bot_relay.py): envelopes queued by message_agent for
     # agents on other connections wait in an on-disk outbox until the Desktop drains them.

@@ -266,10 +266,27 @@ _SPECS = [
              help="Do not re-measure recorded subject paths on disk (faster, no filesystem access)"),
         _arg("--root",
              help="Base directory that relative subject paths resolve against "
-                  "(default: $KANBAN_LANE_ROOT, then the board's default_workdir)"),
+                  "(default: $KANBAN_LANE_ROOT, the profile's kanban.settlement_roots, "
+                  "then the board's settlement_roots/default_workdir)"),
         _json_flag(help="Emit JSON rows instead of the default table"),
     ], help="List 'done' cards that are NOT verified landings (deferred handoffs, "
             "including legacy rows whose closing prose asserts non-landing)"),
+    _cmd("reconcile-settlements", [
+        _arg("--since", type=_nonnegative_int, default=14, metavar="DAYS",
+             help="Window in days over completed_at (default: 14)"),
+        _arg("--root", action="append", metavar="DIR",
+             help="Base directory a relative subject resolves against (repeatable; "
+                  "default: $KANBAN_LANE_ROOT, the profile's kanban.settlement_roots, "
+                  "then the board's settlement_roots/default_workdir)"),
+        _arg("--receipts", action="append", metavar="FILE",
+             help="Publish-ledger JSONL that can prove a card's own bytes were published "
+                  "(repeatable; default: <root>/state/tree_edit.publishes.jsonl)"),
+        _arg("--apply", action="store_true",
+             help="Write the rewrites (default: dry run)"),
+        _json_flag(help="Emit the decisions as JSON instead of the default table"),
+    ], help="Re-verify greens recorded deferred ONLY because a tree-relative subject "
+            "could not be resolved, and rewrite settlement='landed' ONLY where the "
+            "bytes are proven (live sha, or the tree's own publish receipt)"),
     _cmd("assign", [_TASK_ID, _arg("profile", help="Profile name (or 'none' to unassign)")],
          help="Assign or reassign a task"),
     _cmd("set-model", [

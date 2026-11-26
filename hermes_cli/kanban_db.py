@@ -160,6 +160,9 @@ _DEFERRAL_RE = re.compile("|".join(re.escape(p) for p in DEFERRAL_PROSE))
 SUBJECT_PRESENT, SUBJECT_ABSENT, SUBJECT_NONE = "present", "absent", "no_subject"
 # A subject is named but no root was given to resolve a relative path against.
 SUBJECT_UNRESOLVED = "unresolved"
+# A relative subject resolves under MORE THAN ONE declared root with different
+# bytes and the handoff named no sha to pick one: fail closed, never guess.
+SUBJECT_AMBIGUOUS = "ambiguous"
 
 # Path-shaped tokens a handoff's prose names (legacy rows have no recorded
 # subject). Kept to tree-relative roots so a summary mentioning a URL or a
@@ -170,7 +173,8 @@ _PROSE_PATH_RE = re.compile(
 )
 
 
-def subject_from_prose(text: Optional[str], root: Optional[str] = None) -> Optional[str]:
+def subject_from_prose(text: Optional[str], root: Optional[str] = None,
+                       roots: Optional[Iterable[str]] = None) -> Optional[str]:
     """Best-effort subject path named in a handoff summary (legacy rows only).
 
     Read-only: the first path-shaped token wins when none resolves, so a row
@@ -183,7 +187,7 @@ def subject_from_prose(text: Optional[str], root: Optional[str] = None) -> Optio
         if path not in seen:
             seen.append(path)
     for path in seen:
-        if _resolve_subject(path, root=root):
+        if _resolve_subject(path, root=root, roots=roots):
             return path
     return seen[0] if seen else None
 
@@ -212,29 +216,136 @@ def settlement_from_prose(*texts: Optional[str]) -> Optional[str]:
     return "deferred" if blob and _DEFERRAL_RE.search(blob) else None
 
 
-def _resolve_subject(path: str, workspace_path: Optional[str] = None,
-                     root: Optional[str] = None) -> Optional[str]:
-    """Absolute on-disk path for a handoff ``subject``, or None when it resolves
-    nowhere we can see. Tries the path as written (absolute or cwd-relative), the
-    card's own workspace, an explicit ``root``, and the lane roots named in the
-    environment."""
+def _split_root_spec(value: Any) -> list[str]:
+    """Root paths from a config/env value: a list, or a pathsep/comma string."""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = [str(v) for v in value]
+    else:
+        items = re.split(rf"[,{re.escape(os.pathsep)}]", str(value))
+    return [i.strip() for i in items if i and i.strip()]
+
+
+def _profile_settlement_roots() -> Any:
+    """``kanban.settlement_roots`` from the ACTIVE profile's config (the lane's tree)."""
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config() or {}
+        section = cfg.get("kanban") if isinstance(cfg, dict) else None
+        return section.get("settlement_roots") if isinstance(section, dict) else None
+    except Exception:  # pragma: no cover - config must never break a completion
+        return None
+
+
+def _board_settlement_roots() -> dict:
+    """The board's own ``board.json`` (``settlement_roots`` / ``default_workdir``)."""
+    try:
+        meta = read_board_metadata()
+    except Exception:  # pragma: no cover - a missing/malformed board.json
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def settlement_roots(
+    workspace_path: Optional[str] = None, extra: Optional[Iterable[str]] = None,
+) -> list[str]:
+    """Ordered directories a RELATIVE handoff ``subject`` may resolve against.
+
+    A relative subject (``harness/link_guard.py``) is the spelling almost every
+    card uses, and the tree it names is the LANE's — not the card's scratch
+    workspace. On 2026-11-25 every green in the 14-day window read ``absent``
+    because completion resolved against the empty scratch dir, so ``landed``
+    claims were silently downgraded to ``deferred`` (t_dc72161c). The roots, in
+    precedence order:
+
+    1. ``extra`` — an explicit caller root (CLI ``--root`` / ``--settlement-root``);
+    2. ``$KANBAN_LANE_ROOT`` / ``$HERMES_KANBAN_LANE_ROOT`` (pathsep/comma separated);
+    3. the active profile's ``kanban.settlement_roots`` — the lane owns its tree;
+    4. the board's ``settlement_roots``, then its ``default_workdir``;
+    5. the card's own ``workspace_path`` (its artifacts legitimately live there).
+
+    Only directories that exist HERE are returned (a board can name another
+    host's workdir), deduped by realpath with the order preserved.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(value: Any) -> None:
+        if not value or not isinstance(value, (str, os.PathLike)):
+            return
+        try:
+            path = os.path.abspath(os.path.expanduser(str(value).strip()))
+        except (TypeError, ValueError):
+            return
+        if not os.path.isdir(path):
+            return
+        real = os.path.realpath(path)
+        if real in seen:
+            return
+        seen.add(real)
+        out.append(path)
+
+    for value in _split_root_spec(extra):
+        _add(value)
+    for var in ("KANBAN_LANE_ROOT", "HERMES_KANBAN_LANE_ROOT"):
+        for value in _split_root_spec(os.environ.get(var)):
+            _add(value)
+    for value in _split_root_spec(_profile_settlement_roots()):
+        _add(value)
+    board_meta = _board_settlement_roots()
+    for value in _split_root_spec(board_meta.get("settlement_roots")):
+        _add(value)
+    _add(board_meta.get("default_workdir"))
+    _add(workspace_path)
+    return out
+
+
+def _subject_candidates(
+    path: str, workspace_path: Optional[str] = None,
+    roots: Optional[Iterable[str]] = None,
+) -> list[str]:
+    """Every existing FILE a handoff ``subject`` could name, in precedence order.
+
+    An absolute subject names exactly one file (never reinterpreted). A relative
+    one is tried against the process cwd (a worker that cd'd into the tree), then
+    every declared root from :func:`settlement_roots`.
+    """
     raw = os.path.expanduser(str(path).strip())
     if not raw:
-        return None
-    candidates = [raw] if os.path.isabs(raw) else [os.path.abspath(raw)]
-    if not os.path.isabs(raw):
-        if workspace_path:
-            candidates.append(os.path.join(os.path.expanduser(workspace_path), raw))
-        if root:
-            candidates.append(os.path.join(os.path.expanduser(str(root)), raw))
-        for var in ("KANBAN_LANE_ROOT", "HERMES_KANBAN_LANE_ROOT"):
-            env_root = os.environ.get(var)
-            if env_root:
-                candidates.append(os.path.join(os.path.expanduser(env_root), raw))
-    for cand in candidates:
-        if os.path.isfile(cand):
-            return os.path.abspath(cand)
-    return None
+        return []
+    if os.path.isabs(raw):
+        return [os.path.abspath(raw)] if os.path.isfile(raw) else []
+    out: list[str] = []
+
+    def _add(base: str) -> None:
+        try:
+            cand = os.path.abspath(os.path.join(os.path.expanduser(str(base)), raw))
+        except (TypeError, ValueError):
+            return
+        if os.path.isfile(cand) and cand not in out:
+            out.append(cand)
+
+    _add(os.getcwd())
+    search = settlement_roots(workspace_path) if roots is None else list(roots)
+    for root in search:
+        _add(root)
+    return out
+
+
+def _resolve_subject(path: str, workspace_path: Optional[str] = None,
+                     root: Optional[str] = None,
+                     roots: Optional[Iterable[str]] = None) -> Optional[str]:
+    """Absolute on-disk path for a handoff ``subject``, or None when it names no
+    file we can see. ``root``/``roots`` override the declared lane roots;
+    ``subject_path`` is the spelling, not the answer, so a relative one is only
+    "absent" after every declared root has been tried."""
+    if roots is None and root:
+        roots = [root]
+    candidates = _subject_candidates(path, workspace_path, roots)
+    return candidates[0] if candidates else None
+
 
 
 def _file_sha256(path: str) -> Optional[str]:
@@ -251,6 +362,7 @@ def _classify_settlement(
     task_id: str, *, settlement: Optional[str], summary: Optional[str],
     subject: Optional[str], subject_sha256: Optional[str],
     workspace_path: Optional[str], metadata: Optional[dict] = None,
+    roots: Optional[Iterable[str]] = None,
 ) -> dict:
     """Resolve the machine-readable settlement of a completion handoff.
 
@@ -261,9 +373,17 @@ def _classify_settlement(
     contradiction raises :class:`SettlementError`, and a subject that resolves
     nowhere downgrades the claim to ``deferred`` (never the other way round).
 
-    Returns ``{settlement, source, subject_path, subject_sha256, subject_state}``
-    where ``source`` is ``declared`` | ``prose`` | ``default`` | ``subject_absent``
-    | ``review_inherited``.
+    A RELATIVE subject is resolved against the declared lane roots
+    (:func:`settlement_roots`) — the tree the work landed in — and recorded as
+    the ABSOLUTE path it resolved to, so a later reader does not need the root
+    again and a tree-relative spelling is never read as "absent" (t_dc72161c).
+    When the spelling resolves under several roots with different bytes and the
+    handoff named no sha to choose, the claim is recorded ``deferred`` with
+    ``subject_ambiguous``: fail closed rather than verify against the wrong tree.
+
+    Returns ``{settlement, source, subject_path, subject_sha256, subject_state,
+    subject_root}`` where ``source`` is ``declared`` | ``prose`` | ``default`` |
+    ``subject_absent`` | ``subject_ambiguous`` | ``review_inherited``.
     """
     if settlement is not None:
         settlement = str(settlement).strip().lower()
@@ -284,8 +404,38 @@ def _classify_settlement(
             f"subject_sha256 must be 8-64 lowercase hex chars (got {subject_sha256!r})"
         )
 
-    resolved = _resolve_subject(subject, workspace_path) if subject else None
-    state = SUBJECT_PRESENT if resolved else (SUBJECT_ABSENT if subject else SUBJECT_NONE)
+    declared_roots = settlement_roots(workspace_path, extra=roots)
+    candidates = _subject_candidates(subject, workspace_path, declared_roots) if subject else []
+    resolved = None
+    ambiguous = False
+    if len(candidates) == 1:
+        resolved = candidates[0]
+    elif candidates:
+        # Identical bytes under several roots are not an ambiguity; different
+        # bytes are, unless the handoff's own sha picks one of them.
+        if sha_claim:
+            matches = [c for c in candidates if (_file_sha256(c) or "").startswith(sha_claim)]
+            if matches:
+                resolved = matches[0]
+            else:
+                ambiguous = True
+        else:
+            if len({_file_sha256(c) for c in candidates}) == 1:
+                resolved = candidates[0]
+            else:
+                ambiguous = True
+    state = (
+        SUBJECT_PRESENT if resolved
+        else SUBJECT_AMBIGUOUS if ambiguous
+        else SUBJECT_ABSENT if subject
+        else SUBJECT_NONE
+    )
+    subject_root = None
+    if resolved:
+        for root in declared_roots:
+            if os.path.realpath(resolved).startswith(os.path.realpath(root) + os.sep):
+                subject_root = root
+                break
     if resolved and sha_claim:
         actual = _file_sha256(resolved)
         if actual is None or not actual.startswith(sha_claim):
@@ -304,27 +454,39 @@ def _classify_settlement(
         # landed and names bytes that are not there. Record the deferral the
         # evidence supports instead of refusing (the bytes may land later).
         settlement, source = "deferred", "subject_absent"
+    elif settlement == "landed" and state == SUBJECT_AMBIGUOUS:
+        # Several trees hold that rel with different bytes and no sha was named.
+        # Landing against whichever one sorted first would be a guess.
+        settlement, source = "deferred", "subject_ambiguous"
     if settlement == "deferred" and subject is None:
         # A deferral names what it is deferring: keep the subject the prose
         # names so a later query can re-measure it, even when the caller passed
         # none. Landed claims are never re-pointed this way (a passing mention
         # of an already-cleaned scratch path must not downgrade a real landing).
-        inferred = subject_from_prose(summary)
+        inferred = subject_from_prose(summary, roots=declared_roots)
         if inferred:
             subject = inferred
-            state = SUBJECT_PRESENT if _resolve_subject(subject, workspace_path) else SUBJECT_ABSENT
+            inferred_cands = _subject_candidates(inferred, workspace_path, declared_roots)
+            state = SUBJECT_PRESENT if inferred_cands else SUBJECT_ABSENT
+            if inferred_cands:
+                resolved = inferred_cands[0]
+    if resolved and subject and not os.path.isabs(os.path.expanduser(subject)):
+        # Record the answer, not the spelling: every later reader (and the
+        # reconcile) then measures the file without needing the root again.
+        subject = resolved
     return {
         "settlement": settlement,
         "source": source,
         "subject_path": subject,
         "subject_sha256": sha_claim,
         "subject_state": state,
+        "subject_root": subject_root,
     }
 
 
 def unsettled_greens(
     conn: sqlite3.Connection, *, days: int = 14, check_disk: bool = True,
-    root: Optional[str] = None,
+    root: Optional[str] = None, roots: Optional[Iterable[str]] = None,
 ) -> list[dict]:
     """Every ``done`` card in the window that is **not** a verified landing.
 
@@ -333,9 +495,19 @@ def unsettled_greens(
     as recorded; legacy rows (``settlement IS NULL``) are classified from their
     closing run's prose, read-only, so no historical card is re-opened or
     rewritten. With ``check_disk`` the recorded ``subject_path`` is re-measured
-    now, which separates "deferred and landed since" from "still absent".
+    now against the declared lane roots (:func:`settlement_roots`), which
+    separates "deferred and landed since" from "still absent".
+
+    A subject this reader cannot re-measure is reported ``unresolved`` — never
+    the (possibly wrong) state recorded at completion, because a reader that
+    echoes a stale ``absent`` for a file that exists is the defect this query
+    exists to catch (t_dc72161c). ``recorded_state`` keeps that old value.
     """
     cutoff = int(time.time()) - max(int(days), 0) * 86400
+    extra_roots = list(roots or ())
+    if root:
+        extra_roots.insert(0, root)
+    search_roots = settlement_roots(extra=extra_roots)
     rows = conn.execute(
         "SELECT id, title, status, completed_at, settlement, subject_path, "
         "subject_sha256, subject_state FROM tasks "
@@ -365,28 +537,39 @@ def unsettled_greens(
         if subject_path is None:
             # Legacy row: the closing prose is the only evidence of what this
             # green was about. Name it, but never write it back.
-            subject_path = subject_from_prose(summary, root=root)
+            subject_path = subject_from_prose(summary, roots=search_roots)
             subject_from = "prose" if subject_path else None
         item = {
             "id": row["id"], "title": row["title"], "completed_at": row["completed_at"],
             "settlement": settlement, "source": source,
             "subject_path": subject_path, "subject_sha256": row["subject_sha256"],
             "subject_from": subject_from,
-            "subject_state": row["subject_state"], "summary": _first_line(summary, 240),
+            "subject_state": row["subject_state"],
+            "recorded_state": row["subject_state"], "summary": _first_line(summary, 240),
         }
         # Re-measure only what we can resolve honestly: a relative path with no
         # root would "read absent" purely because the CLI was run elsewhere.
         raw_subject = str(item["subject_path"]).strip() if item["subject_path"] else ""
         can_check = bool(
             check_disk and raw_subject
-            and (root is not None or os.path.isabs(os.path.expanduser(raw_subject)))
+            and (search_roots or os.path.isabs(os.path.expanduser(raw_subject)))
         )
         if not can_check:
-            if item["subject_path"] and item["subject_state"] is None:
+            if item["subject_path"]:
                 item["subject_state"] = SUBJECT_UNRESOLVED
             out.append(item)
             continue
-        resolved = _resolve_subject(item["subject_path"], root=root)
+        candidates = _subject_candidates(str(item["subject_path"]), None, search_roots)
+        same_bytes = bool(candidates) and len({_file_sha256(c) for c in candidates}) == 1
+        if len(candidates) == 1 or same_bytes:
+            resolved = candidates[0]
+        else:
+            resolved = None
+            if candidates:
+                item["subject_state"] = SUBJECT_AMBIGUOUS
+                item["subject_candidates"] = candidates
+                out.append(item)
+                continue
         if resolved:
             actual = _file_sha256(resolved)
             item["subject_state"] = SUBJECT_PRESENT
@@ -400,6 +583,245 @@ def unsettled_greens(
             item["subject_state"] = SUBJECT_ABSENT
         out.append(item)
     return out
+
+
+def _load_publish_receipts(paths: Iterable[str]) -> dict:
+    """Index a tree's publish ledger (``state/tree_edit.publishes.jsonl``).
+
+    Two indexes, both keyed by what a handoff can prove about itself:
+
+    * ``by_sha``  — ``(rel, sha256)`` -> the receipt row that published those
+      exact bytes (the card's own landing, still in the ledger after a later
+      publish moved the live file on);
+    * ``by_card`` — ``(by_card, rel)`` -> the receipt row a card authored (the
+      only proof available when the handoff recorded no sha).
+
+    The ledger is append-only and lane-owned; a malformed line is skipped, never
+    fatal. Nothing here writes.
+    """
+    by_sha: dict[tuple, dict] = {}
+    by_card: dict[tuple, dict] = {}
+    ledgers: list[str] = []
+    rows_read = 0
+    for path in paths:
+        try:
+            fh = open(os.path.expanduser(str(path)), "r", encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            ledgers.append(str(path))
+            for line in fh:
+                line = line.strip()
+                if not line or '"files"' not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                files = row.get("files")
+                if not isinstance(files, list):
+                    continue
+                rows_read += 1
+                card = str(row.get("by_card") or "").strip() or None
+                for entry in files:
+                    if not isinstance(entry, dict):
+                        continue
+                    rel = entry.get("rel") or entry.get("path")
+                    sha = str(entry.get("sha256") or "").strip().lower()
+                    if not rel or not sha:
+                        continue
+                    info = {
+                        "ledger": str(path), "at_text": row.get("at_text"),
+                        "by_card": card, "rel": str(rel), "sha256": sha,
+                        "path": entry.get("path"), "replaced": entry.get("replaced"),
+                        "size": entry.get("size"),
+                    }
+                    by_sha.setdefault((str(rel), sha), info)
+                    if card:
+                        by_card.setdefault((card, str(rel)), info)
+    return {"by_sha": by_sha, "by_card": by_card, "ledgers": ledgers, "rows_read": rows_read}
+
+
+def _default_receipt_ledgers(roots: Iterable[str]) -> list[str]:
+    """``<root>/state/tree_edit.publishes.jsonl`` for every root that has one."""
+    out: list[str] = []
+    for root in roots:
+        cand = os.path.join(os.path.expanduser(str(root)), "state", "tree_edit.publishes.jsonl")
+        if os.path.isfile(cand):
+            out.append(cand)
+    return out
+
+
+def _closing_settlement_source(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """``settlement_source`` off the card's newest ``completed`` event payload."""
+    row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind='completed' "
+        "ORDER BY id DESC LIMIT 1", (task_id,),
+    ).fetchone()
+    if not row or not row["payload"]:
+        return None
+    try:
+        payload = json.loads(row["payload"])
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return str(payload.get("settlement_source") or "").strip() or None
+
+
+def reconcile_settlements(
+    conn: sqlite3.Connection, *, days: int = 14,
+    roots: Optional[Iterable[str]] = None,
+    receipts: Optional[Iterable[str]] = None,
+    apply: bool = False,
+) -> list[dict]:
+    """Re-verify greens recorded ``deferred`` ONLY because of the spelling bug.
+
+    A completion that named a tree-relative subject could not resolve it and
+    recorded ``deferred/subject_absent`` for bytes that were on disk (t_dc72161c:
+    79 of 79 greens in the window, 14 of them carrying a subject that existed).
+    The completion fix stops new rows; this repairs the ones already written.
+
+    Every gate below NARROWS the set, and a rewrite needs positive proof:
+
+    * ``status='done'``, ``settlement='deferred'``, a recorded subject, and a
+      closing event whose ``settlement_source`` is ``subject_absent``. A card
+      that DECLARED ``deferred`` (or whose prose did) is never touched — a
+      deferral must not become a pass.
+    * the subject resolves on disk now, against the declared roots;
+    * proof of landing, one of:
+      - ``live_sha``     — the live file's sha256 still starts with the recorded one;
+      - ``receipt``      — a publish-ledger row for this rel carries exactly the
+        recorded sha256 (the card's bytes were published; the live file has
+        since moved on, and the superseding publish is named in the event);
+      - ``receipt_by_card`` — no sha was recorded, and a ledger row names this
+        card for this rel (the only proof available, and it is authorship).
+
+    Anything else is left exactly as recorded and returned as ``leave`` with a
+    reason. With ``apply=False`` (the default) nothing is written at all; with
+    ``apply=True`` each rewrite updates ``tasks`` (settlement, the absolute
+    subject path, subject_state) inside one transaction and appends its own
+    ``settlement_reconciled`` event carrying the old value, the basis, both
+    shas and the receipt. Past events and run rows are never edited.
+
+    Returns one decision dict per candidate:
+    ``{id, action, basis, reason, subject_path, resolved, recorded_sha256,
+    live_sha256, receipt, event}``.
+    """
+    cutoff = int(time.time()) - max(int(days), 0) * 86400
+    search_roots = settlement_roots(extra=list(roots or ()))
+    ledger_paths = [str(p) for p in (receipts or ())] or _default_receipt_ledgers(search_roots)
+    index = _load_publish_receipts(ledger_paths)
+    rows = conn.execute(
+        "SELECT id, title, settlement, subject_path, subject_sha256, subject_state, "
+        "completed_at, workspace_path FROM tasks "
+        "WHERE status='done' AND settlement='deferred' AND completed_at IS NOT NULL "
+        "AND completed_at > ? AND subject_path IS NOT NULL AND subject_path != '' "
+        "ORDER BY completed_at DESC",
+        (cutoff,),
+    ).fetchall()
+    decisions: list[dict] = []
+    for row in rows:
+        source = _closing_settlement_source(conn, row["id"])
+        decision = {
+            "id": row["id"], "title": row["title"], "action": "leave",
+            "basis": None, "reason": None,
+            "subject_path": row["subject_path"],
+            "recorded_sha256": row["subject_sha256"],
+            "recorded_state": row["subject_state"],
+            "resolved": None, "live_sha256": None, "receipt": None, "event": None,
+        }
+        if source != "subject_absent":
+            decision["reason"] = f"settlement_source={source or 'unknown'} — not a spelling downgrade"
+            decisions.append(decision)
+            continue
+        candidates = _subject_candidates(str(row["subject_path"]), row["workspace_path"], search_roots)
+        if not candidates:
+            decision["reason"] = "subject does not resolve on disk now"
+            decisions.append(decision)
+            continue
+        if len(candidates) > 1 and len({_file_sha256(c) for c in candidates}) > 1:
+            decision["reason"] = "subject resolves under several roots with different bytes"
+            decisions.append(decision)
+            continue
+        resolved = candidates[0]
+        live_sha = _file_sha256(resolved)
+        decision["resolved"] = resolved
+        decision["live_sha256"] = live_sha
+        recorded = str(row["subject_sha256"] or "").strip().lower() or None
+        rel = str(row["subject_path"])
+        if os.path.isabs(os.path.expanduser(rel)):
+            for root in search_roots:
+                prefix = os.path.realpath(root) + os.sep
+                if os.path.realpath(resolved).startswith(prefix):
+                    rel = os.path.relpath(os.path.realpath(resolved), os.path.realpath(root))
+                    break
+        basis = None
+        if recorded and live_sha and live_sha.startswith(recorded):
+            basis = "live_sha"
+        elif recorded:
+            receipt = index["by_sha"].get((rel, recorded))
+            if receipt and _receipt_under_roots(receipt, search_roots):
+                basis = "receipt"
+                decision["receipt"] = receipt
+        else:
+            receipt = index["by_card"].get((row["id"], rel))
+            if receipt and _receipt_under_roots(receipt, search_roots):
+                basis = "receipt_by_card"
+                decision["receipt"] = receipt
+        if basis is None:
+            decision["reason"] = (
+                "resolved, but no proof of landing: live sha256 "
+                f"{(live_sha or 'unreadable')[:12]} does not match the recorded "
+                f"sha256 {(recorded or 'none')[:12]} and no ledger row does"
+            )
+            decisions.append(decision)
+            continue
+        decision["action"] = "rewrite"
+        decision["basis"] = basis
+        decision["reason"] = "subject present with proof of landing"
+        if apply:
+            payload = {
+                "from": "deferred", "to": "landed", "basis": basis,
+                "settlement_source": source,
+                "recorded_settlement_source": "subject_absent",
+                "subject_path": resolved, "subject_path_recorded": row["subject_path"],
+                "recorded_sha256": recorded, "live_sha256": live_sha,
+                "receipt": decision["receipt"],
+            }
+            with write_txn(conn):
+                cur = conn.execute(
+                    "UPDATE tasks SET settlement='landed', subject_path=?, subject_state=? "
+                    "WHERE id=? AND settlement='deferred' AND status='done'",
+                    (resolved, SUBJECT_PRESENT, row["id"]),
+                )
+                if cur.rowcount == 1:
+                    _append_event(conn, row["id"], "settlement_reconciled", payload)
+                    decision["event"] = "settlement_reconciled"
+                else:
+                    decision["action"] = "leave"
+                    decision["reason"] = "row changed under the reconcile (no longer deferred/done)"
+                    decision["basis"] = None
+        decisions.append(decision)
+    return decisions
+
+
+def _receipt_under_roots(receipt: dict, roots: Iterable[str]) -> bool:
+    """Whether a ledger row's own absolute path sits under a declared root.
+
+    A foreign ledger (another lane's) must not prove this card's landing: the
+    receipt's ``path`` is checked, and a row that carries no path is refused.
+    """
+    path = receipt.get("path")
+    if not path:
+        return False
+    real = os.path.realpath(os.path.expanduser(str(path)))
+    for root in roots:
+        if real.startswith(os.path.realpath(os.path.expanduser(str(root))) + os.sep):
+            return True
+    return False
 
 
 
