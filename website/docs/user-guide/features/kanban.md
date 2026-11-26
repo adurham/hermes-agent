@@ -1519,6 +1519,54 @@ Runs are exposed on the dashboard (Run History section in the drawer, one colour
 
 **Synthetic runs for never-claimed completions.** Completing or blocking a task that was never claimed (e.g. a human closes a `ready` task from the dashboard with a summary, or a CLI user runs `hermes kanban complete <ready-task> --summary X`) would otherwise drop the handoff. Instead the kernel inserts a zero-duration run row (`started_at == ended_at`) carrying the summary / metadata / reason so attempt history stays complete. The `completed` / `blocked` event's `run_id` points at that row.
 
+### Settled vs. deferred: did the subject actually land?
+
+`status='done'` has always carried two meanings — *the bytes are in the tree* and *the work is only
+armed/deferred* — and the only difference used to be prose. Every completion now records a
+machine-readable `settlement` on the task row and in the `completed` event payload:
+
+- `landed` — the named **subject** was verified on disk;
+- `deferred` — the handoff is recorded, the bytes are not in the tree yet.
+
+Pass `settlement` / `subject` / `subject_sha256` (`--settlement`, `--subject`, `--subject-sha256` on
+the CLI). A `landed` claim naming an absent subject is recorded `deferred` (`settlement_source:
+subject_absent`) rather than refused, a sha mismatch **refuses** the completion with nothing written,
+and a handoff whose own words assert non-landing is recorded `deferred` even when no `settlement` is
+passed. Approving a review handoff inherits the implementer's deferral.
+
+**Tree-relative subjects resolve against the lane's tree, not the worker's scratch dir.** Declare the
+directories a relative subject (`harness/link_guard.py`) may resolve against, in order:
+
+```yaml
+kanban:
+  settlement_roots:
+    - /home/adam.durham/ps5-loader   # this lane owns exactly one tree
+```
+
+`$KANBAN_LANE_ROOT` (pathsep/comma separated) and the board's `settlement_roots` /
+`default_workdir` are also consulted; so is the card's own workspace. When a relative spelling
+resolves to the same file under several roots the answer is the same bytes — but when they differ and
+no `subject_sha256` picks one, the completion fails **closed** (`deferred`, `subject_absent` never,
+`subject_ambiguous`). A verified relative subject is recorded as the **absolute** path it resolved to,
+so later readers do not need the root again.
+
+Two surfaces read it back:
+
+```bash
+hermes kanban unsettled --since 14     # every done card that is NOT a verified landing
+hermes kanban reconcile-settlements    # dry run: which of those are provably landings
+hermes kanban reconcile-settlements --apply   # rewrite ONLY the proven ones
+```
+
+`unsettled` re-measures each recorded subject now and reports a subject it cannot resolve as
+`unresolved` — never a stale recorded `absent`. `reconcile-settlements` exists for rows written before
+the roots were declared: it rewrites `settlement='landed'` only for cards whose closing event says the
+deferral came from an unresolved spelling **and** whose bytes are proven — by the live sha256, or by a
+row in the tree's own publish receipt (`<root>/state/tree_edit.publishes.jsonl`, override with
+`--receipts`) naming that exact sha256 or that card. A card that *declared* a deferral is never
+touched, a card whose subject is still absent is never touched, and every rewrite appends its own
+`settlement_reconciled` event carrying the previous value, the basis and both shas.
+
 **Live drawer refresh.** When the dashboard's WebSocket event stream reports new events for the task the user is currently viewing, the drawer reloads itself (via a per-task event counter threaded into its `useEffect` dependency list). Closing and reopening is no longer required to see a run's new row or updated outcome.
 
 ### Forward compatibility
