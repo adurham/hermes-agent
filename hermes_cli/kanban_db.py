@@ -166,9 +166,13 @@ SUBJECT_AMBIGUOUS = "ambiguous"
 
 # Path-shaped tokens a handoff's prose names (legacy rows have no recorded
 # subject). Kept to tree-relative roots so a summary mentioning a URL or a
-# random dotted word does not become a "subject".
+# random dotted word does not become a "subject". ``results`` and ``notes`` are
+# in the set because the door PUBLISHES those trees (5 and 9 rels in the live
+# 400-row ledger): a handoff naming `results/kanban_t_<card>/VERDICT.md` used to
+# read ``no_subject`` — "named no tree path at all" — which was false
+# (t_c24871c4: 2 live rows).
 _PROSE_PATH_RE = re.compile(
-    r"(?<![\w/.-])((?:work|tools|harness|state|deploy|tests|apps|docs|stubs)"
+    r"(?<![\w/.-])((?:work|tools|harness|state|deploy|tests|apps|docs|stubs|results|notes)"
     r"/[A-Za-z0-9_.@+-]+(?:/[A-Za-z0-9_.@+-]+)*)"
 )
 

@@ -445,6 +445,28 @@ def test_a_blind_watch_is_not_evidence_of_a_bypass(
         assert row["door_bypass"] is False
 
 
+def test_a_results_verdict_is_a_tree_path_the_surface_can_see(
+    kanban_home: Path, tree: Path,
+) -> None:
+    """``results/`` and ``notes/`` are published trees: naming one is a subject.
+
+    Two live rows read ``no_subject`` ("named no tree path at all") because the
+    token regex omitted the trees the door publishes but the card's own prose
+    named (``results/kanban_t_<card>/VERDICT.md``). It is a path, and a live one.
+    """
+    rel = "results/kanban_t_abc12345/VERDICT.md"
+    (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+    (tree / rel).write_text("verdict\n", encoding="utf-8")
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="named its verdict", assignee="ps5-pm")
+        _legacy_touched(conn, tid, tree / rel, f"Wrote the verdict to {rel}")
+        row = _by_class(kb.settlement_attribution(
+            conn, days=14, roots=[str(tree)], watch=False))[tid]
+        assert row["subject_rel"] == rel
+        assert row["class"] == kb.ATTRIB_SILENT
+        assert "results/" in row["subject_path"]
+
+
 def test_a_staging_write_is_an_unwatched_path_not_a_bypass(
     kanban_home: Path, tree: Path,
 ) -> None:
