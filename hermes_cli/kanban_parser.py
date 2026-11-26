@@ -279,6 +279,34 @@ _SPECS = [
         _json_flag(help="Emit JSON rows instead of the default table"),
     ], help="List 'done' cards that are NOT proven landings (recorded deferrals, and "
             "pre-settlement rows classified from their own tokens + the publish ledger)"),
+    _cmd("settlement-attribution", [
+        _arg("--since", type=_nonnegative_int, default=14, metavar="DAYS",
+             help="Window in days over completed_at (default: 14)"),
+        _arg("--root", action="append", metavar="DIR",
+             help="Base directory a relative subject resolves against (repeatable; "
+                  "default: $KANBAN_LANE_ROOT, the profile's kanban.settlement_roots, "
+                  "then the board's settlement_roots/default_workdir)"),
+        _arg("--receipts", action="append", metavar="FILE",
+             help="Publish-ledger JSONL to attribute against (repeatable; default: "
+                  "<root>/state/tree_edit.publishes.jsonl)"),
+        _arg("--assignee", action="append", metavar="PROFILE",
+             help="Only attribute cards assigned to this profile (repeatable)"),
+        _arg("--near", type=_nonnegative_int, default=300, metavar="SECONDS",
+             help="How close a ledger row's publish must sit to the file's mtime to "
+                  "be 'near' (default: 300)"),
+        _arg("--watch-log", metavar="FILE",
+             help="The tree's write-watch ring to read (default: the path the watch's "
+                  "own status file names, <root>/state/tree_edit.write_watch.jsonl)"),
+        _arg("--no-watch", dest="watch", action="store_false",
+             help="Do not read the write-watch record (the ledger's silence is then "
+                  "reported as ledger_silent without a path class)"),
+        _arg("--all", dest="include_untouched", action="store_true",
+             help="Also list rows whose subject did NOT change during their own run"),
+        _json_flag(help="Emit the attribution rows as JSON instead of the table"),
+    ], help="Attribute a pre-settlement row whose named file changed INSIDE its own run: "
+            "ledger_saw_it / ledger_attributed_elsewhere (+ attribution_conflict) / "
+            "by_card_ambiguous / ledger_silent, with the path class the tree's own "
+            "write-watch reports (never writes a settlement)"),
     _cmd("reconcile-settlements", [
         _arg("--since", type=_nonnegative_int, default=14, metavar="DAYS",
              help="Window in days over completed_at (default: 14)"),

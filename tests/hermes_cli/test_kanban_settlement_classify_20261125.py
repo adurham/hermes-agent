@@ -63,13 +63,20 @@ def _sha(path: Path) -> str:
 
 
 def _ledger(tree: Path, *, card: str, rel: str, author: str | None = None,
-            ambiguous: bool = False, source: str = "asserted") -> None:
-    """Append one publish receipt naming ``card`` for ``rel`` (as the door does)."""
+            ambiguous: bool = False, source: str = "asserted",
+            tokens: list[str] | None = None) -> None:
+    """Append one publish receipt naming ``card`` for ``rel`` (as the door does).
+
+    ``tokens`` is the ``by`` text's own token list: an ``asserted`` row is exact
+    whatever its prose named, a ``first-token``/``string`` row's identity rests
+    on the prose, so ``ambiguous`` there is a refusal (t_c24871c4).
+    """
     path = tree / rel
     row = {
         "at": 1795600000.0, "at_text": "2026-11-25 21:19:45", "host": "test-host",
         "by": author or f"ps5-pm {card}", "by_card": card, "by_card_ambiguous": ambiguous,
-        "by_card_source": source, "by_tokens": [card],
+        "by_card_source": source, "by_card_rule": source,
+        "by_tokens": tokens if tokens is not None else [card],
         "files": [{"rel": rel, "path": str(path), "sha256": _sha(path), "size": path.stat().st_size}],
     }
     with (tree / "state" / "tree_edit.publishes.jsonl").open("a", encoding="utf-8") as fh:
@@ -231,6 +238,12 @@ def test_deferral_prose_is_not_evidence_either_way(
 def test_ambiguous_attribution_and_foreign_ledger_prove_nothing(
     kanban_home: Path, tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Where the identity RESTS ON THE PROSE, 2+ tokens is not proof.
+
+    (An ``asserted`` row is exempt — the publishing process named the card, so
+    its prose's ambiguity cannot refuse it: see
+    ``test_kanban_settlement_attribution_20261125.py``, t_c24871c4.)
+    """
     other_tree = tmp_path / "other-tree"
     (other_tree / "harness").mkdir(parents=True)
     (other_tree / "state").mkdir(parents=True)
@@ -239,7 +252,8 @@ def test_ambiguous_attribution_and_foreign_ledger_prove_nothing(
     with kbc.connect() as conn:
         ambiguous = kb.create_task(conn, title="attribution the ledger doubts", assignee="w")
         _legacy(conn, ambiguous, "Published harness/live.py")
-        _ledger(tree, card=ambiguous, rel="harness/live.py", ambiguous=True)
+        _ledger(tree, card=ambiguous, rel="harness/live.py", ambiguous=True,
+                source="first-token", tokens=[ambiguous, "t_ffffffff"])
 
         foreign = kb.create_task(conn, title="receipt from another lane's ledger", assignee="w")
         _legacy(conn, foreign, "Published harness/live.py")

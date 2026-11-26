@@ -214,6 +214,38 @@ LEGACY_NO_SUBJECT = "no_subject"      # the handoff named no tree path at all
 LEGACY_SUBJECT_ABSENT = "subject_absent"  # it named a path that no longer exists
 LEGACY_NO_PROOF = "no_proof"          # it named a live path, nothing proves it landed
 
+# WHAT THE TREE'S OWN WATCH SAYS ABOUT AN UNRECEIPTED WRITE (t_c24871c4).
+# 329 of the 1016 pre-settlement rows name a live path with no receipt. 37 of
+# them changed a file INSIDE their own run window — the write is real, the
+# ledger did not attribute it. A touched file is a LEAD, never a landing, so
+# these classes are emitted by ``settlement-attribution`` and never rewrite a
+# settlement; they say why the receipt is missing, which is what tells a door
+# defect apart from a path the receipt mechanism was never meant to cover.
+ATTRIB_SAW_IT = "ledger_saw_it"                    # a near row names THIS card
+ATTRIB_TRIMMED = "ledger_trimmed"                  # the ring forgot it, the floor memory has it
+ATTRIB_SILENT = "ledger_silent"                    # no row for the rel near the mtime
+ATTRIB_ELSEWHERE = "ledger_attributed_elsewhere"   # a near row names ANOTHER card
+ATTRIB_BY_CARD_AMBIGUOUS = "by_card_ambiguous"     # a near row names no task id
+ATTRIB_CONFLICT = "attribution_conflict"           # the mtime is inside BOTH claims
+ATTRIB_BYPASS = "door_bypass"                      # a watched tree, no receipt: a defect
+# Which path class a rel belongs to, read from the watch's own mark table: a
+# write under a WATCHED tree should be receipted; ``state/`` and the staging
+# trees are marked for deletes only, so a receipt was never the mechanism.
+PATH_DOOR = "door_path"
+PATH_UNWATCHED = "unwatched_path"
+PATH_PREDATE = "predate_ledger"
+PATH_UNKNOWN = "unknown"
+ATTRIB_NEAR_S = 300          # ±5 min between a file's mtime and a ledger row
+# A card id, and nothing else, can be proved by a receipt: ``ps5-pm`` is a
+# profile, not a card, and comparing it to a task id is a lookup that can never
+# succeed (t_c24871c4: one live row's subject names ``by_card='ps5-pm'``).
+_CARD_ID_RE = re.compile(r"^t_[0-9a-f]{6,}$")
+
+
+def _is_card_id(text: Any) -> bool:
+    """Whether *text* is a kanban task id (``t_`` + hex) — a proof-capable name."""
+    return bool(text) and bool(_CARD_ID_RE.match(str(text).strip()))
+
 
 class SettlementError(ValueError):
     """``complete_task``/``request_review`` refused: the handoff declares
@@ -542,6 +574,7 @@ def unsettled_greens(
         ledger_paths = [str(p) for p in (receipts or ())] or _default_receipt_ledgers(search_roots)
         if ledger_paths:
             index = _load_publish_receipts(ledger_paths)
+            index["floor"] = _load_floor_memory(search_roots)
     rows = conn.execute(
         "SELECT id, title, status, completed_at, settlement, subject_path, "
         "subject_sha256, subject_state, workspace_path FROM tasks "
@@ -576,6 +609,7 @@ def unsettled_greens(
                 "subject_state": evidence["subject_state"],
                 "recorded_state": None,
                 "receipt": evidence["receipt"],
+                "refusal": evidence.get("refusal"),
                 "live_publisher": evidence["live_publisher"],
                 "summary": _first_line(summary, 240),
             })
@@ -636,24 +670,134 @@ def unsettled_greens(
     return out
 
 
+def _ledger_identity(row: dict) -> dict:
+    """``{card, source, ambiguous, raw, rule, tokens, conflict}`` for a ledger row.
+
+    The ledger freezes the identity it was written with (``tree_edit._by_identity``):
+    ``by_card`` plus the rule that produced it. This reads it the way the tree's
+    own accounting does (``tree_edit._exact_card``, kanban t_60f3ff4c):
+
+    * ``rule == "asserted"`` — the card was asserted by the PUBLISHING PROCESS
+      (``PS5_CARD`` / ``HERMES_KANBAN_TASK`` / a ``work/<card>/`` path). The
+      identity did not rest on the prose, so the prose's ambiguity (``by``
+      naming 2+ cards — every REPAIR row does, because it names the card whose
+      bytes it restored) cannot refuse it. Exact, never ambiguous;
+    * ``first-token`` / ``string`` — the identity WAS inferred from the prose.
+      ``by_card_ambiguous`` there means the text named 2+ cards and the record
+      rested on the publisher writing itself first: no proof, ever;
+    * no card id anywhere (``by="ps5-pm"``, rule ``string``) — a bare profile
+      name is not a card. ``by_tokens`` is the only other place a card can be
+      named; one token can be attributed, zero or 2+ cannot.
+
+    Returns ``card=None`` when nothing can be proved, with ``ambiguous`` True.
+    """
+    raw = str(row.get("by_card") or "").strip()
+    rule = str(row.get("by_card_rule") or row.get("by_card_source") or "").strip()
+    tokens = [str(t).strip() for t in (row.get("by_tokens") or ())
+              if _is_card_id(t)]
+    conflict = bool(row.get("by_card_conflict"))
+    if not row.get("by_card") and not tokens:
+        # History written before the identity fields existed: the only record
+        # is the ``by`` text, and only a SINGLE card token is exact.
+        text_tokens = list(dict.fromkeys(re.findall(r"t_[0-9a-f]{6,}", str(row.get("by") or ""))))
+        if len(text_tokens) == 1:
+            return {"card": text_tokens[0], "source": "by-text", "ambiguous": False,
+                    "raw": text_tokens[0], "rule": "by-text", "tokens": text_tokens,
+                    "conflict": conflict}
+        return {"card": None, "source": "none", "ambiguous": True, "raw": raw,
+                "rule": "by-text", "tokens": text_tokens, "conflict": conflict}
+    if rule == "asserted" and _is_card_id(raw):
+        return {"card": raw, "source": "asserted", "ambiguous": False, "raw": raw,
+                "rule": rule, "tokens": tokens, "conflict": conflict}
+    if _is_card_id(raw):
+        return {"card": raw, "source": rule or "recorded",
+                "ambiguous": bool(row.get("by_card_ambiguous")), "raw": raw,
+                "rule": rule, "tokens": tokens, "conflict": conflict}
+    if len(tokens) == 1:
+        return {"card": tokens[0], "source": "by_tokens", "ambiguous": False,
+                "raw": raw, "rule": rule, "tokens": tokens, "conflict": conflict}
+    return {"card": None, "source": "none", "ambiguous": True, "raw": raw,
+            "rule": rule, "tokens": tokens, "conflict": conflict}
+
+
+def _load_floor_memory(roots: Iterable[str]) -> dict:
+    """``<root>/state/tree_edit.latest.json``: the receipts the ledger RING dropped.
+
+    ``state/tree_edit.publishes.jsonl`` is a WINDOW — the door trims it to its
+    newest 400 rows and, before dropping a row, merges it into this per-path
+    memory (``tree_edit._prune_receipts``, kanban t_8394d25b). So "the ledger has
+    no row for this rel" has two very different meanings: nothing ever
+    published it, or the door published it and forgot the row on purpose. The
+    memory is the door's own answer, and it names the publisher, the publish
+    time and the sha — a receipt in every respect except that it is one entry
+    per path (the NEWEST publish that path ever had).
+
+    Identity comes from the ``by`` text alone (the memory carries no
+    ``by_card``), which is read exactly like pre-field history: one card token
+    is exact, 2+ is ambiguous (:func:`_ledger_identity`). Read-only.
+    """
+    out: dict[str, dict] = {}
+    for root in roots:
+        path = os.path.join(os.path.expanduser(str(root)), "state", "tree_edit.latest.json")
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+        except (OSError, ValueError, TypeError):
+            continue
+        files = loaded.get("files") if isinstance(loaded, dict) else None
+        if not isinstance(files, dict):
+            continue
+        for rel, entry in files.items():
+            if not isinstance(entry, dict):
+                continue
+            identity = _ledger_identity({"by": entry.get("by")})
+            at = entry.get("at")
+            try:
+                at = float(at) if at is not None else None
+            except (TypeError, ValueError):
+                at = None
+            info = {
+                "ledger": path, "at": at, "at_text": entry.get("at_text"),
+                "by_card": identity["card"], "by_card_raw": identity["raw"],
+                "rel": str(rel), "sha256": str(entry.get("sha256") or "").strip().lower(),
+                "author": entry.get("by"), "by_card_source": "floor-memory",
+                "by_card_rule": identity["rule"], "by_tokens": identity["tokens"],
+                "by_card_conflict": identity["conflict"],
+                "by_card_ambiguous": identity["ambiguous"],
+                # The memory is keyed by rel under THIS root; the path the
+                # memory implies is the live one, so the root check holds.
+                "path": os.path.join(os.path.expanduser(str(root)), str(rel)),
+                "replaced": None, "size": entry.get("size"),
+            }
+            out.setdefault(str(rel), info)
+    return out
+
+
 def _load_publish_receipts(paths: Iterable[str]) -> dict:
     """Index a tree's publish ledger (``state/tree_edit.publishes.jsonl``).
 
-    Two indexes, both keyed by what a handoff can prove about itself:
+    Three indexes, all keyed by what a handoff can prove about itself:
 
     * ``by_sha``  — ``(rel, sha256)`` -> the receipt row that published those
       exact bytes (the card's own landing, still in the ledger after a later
       publish moved the live file on);
-    * ``by_card`` — ``(by_card, rel)`` -> the receipt row a card authored (the
-      only proof available when the handoff recorded no sha).
+    * ``by_card`` — ``(card_id, rel)`` -> the receipt row a card authored (the
+      only proof available when the handoff recorded no sha). Keyed on the
+      resolved ``card`` from :func:`_ledger_identity`, so a row whose
+      ``by_card`` is a bare profile name is never filed under a name that
+      could collide with a task id;
+    * ``by_rel``  — ``rel`` -> every row for it, with its epoch ``at``: the
+      attribution surface asks which row is NEAR a file's mtime. Never proof.
 
     The ledger is append-only and lane-owned; a malformed line is skipped, never
     fatal. Nothing here writes.
     """
     by_sha: dict[tuple, dict] = {}
     by_card: dict[tuple, dict] = {}
+    by_rel: dict[str, list] = {}
     ledgers: list[str] = []
     rows_read = 0
+    covers_at: list[float] = []
     for path in paths:
         try:
             fh = open(os.path.expanduser(str(path)), "r", encoding="utf-8", errors="replace")
@@ -675,7 +819,14 @@ def _load_publish_receipts(paths: Iterable[str]) -> dict:
                 if not isinstance(files, list):
                     continue
                 rows_read += 1
-                card = str(row.get("by_card") or "").strip() or None
+                identity = _ledger_identity(row)
+                at = row.get("at")
+                try:
+                    at = float(at) if at is not None else None
+                except (TypeError, ValueError):
+                    at = None
+                if at is not None:
+                    covers_at.append(at)
                 for entry in files:
                     if not isinstance(entry, dict):
                         continue
@@ -684,24 +835,33 @@ def _load_publish_receipts(paths: Iterable[str]) -> dict:
                     if not rel or not sha:
                         continue
                     info = {
-                        "ledger": str(path), "at_text": row.get("at_text"),
-                        "by_card": card, "rel": str(rel), "sha256": sha,
+                        "ledger": str(path), "at": at, "at_text": row.get("at_text"),
+                        # The resolved card the row may prove, and the raw
+                        # spelling it was recorded with (a bare profile name is
+                        # kept visible, never silently dropped).
+                        "by_card": identity["card"], "by_card_raw": identity["raw"],
+                        "rel": str(rel), "sha256": sha,
                         "author": row.get("by"),
-                        "by_card_source": row.get("by_card_source"),
+                        "by_card_source": identity["source"],
+                        "by_card_rule": identity["rule"],
+                        "by_tokens": identity["tokens"],
+                        "by_card_conflict": identity["conflict"],
                         # The tree's own ledger says it could not attribute this
                         # row to one card: that is not proof of authorship.
-                        "by_card_ambiguous": bool(row.get("by_card_ambiguous")),
+                        "by_card_ambiguous": identity["ambiguous"],
                         "path": entry.get("path"), "replaced": entry.get("replaced"),
                         "size": entry.get("size"),
                     }
                     by_sha.setdefault((str(rel), sha), info)
-                    if card:
-                        by_card.setdefault((card, str(rel)), info)
+                    by_rel.setdefault(str(rel), []).append(info)
+                    if identity["card"]:
+                        by_card.setdefault((identity["card"], str(rel)), info)
     ats = [str(i.get("at_text")) for i in list(by_card.values()) + list(by_sha.values())
            if i.get("at_text")]
-    return {"by_sha": by_sha, "by_card": by_card, "ledgers": ledgers,
+    return {"by_sha": by_sha, "by_card": by_card, "by_rel": by_rel, "ledgers": ledgers,
             "rows_read": rows_read, "covers_from": min(ats) if ats else None,
-            "covers_to": max(ats) if ats else None}
+            "covers_to": max(ats) if ats else None,
+            "covers_from_at": min(covers_at) if covers_at else None}
 
 
 def _default_receipt_ledgers(roots: Iterable[str]) -> list[str]:
@@ -744,14 +904,50 @@ def _rel_under_roots(path: str, roots: Iterable[str]) -> Optional[str]:
 def _receipt_proves(receipt: Optional[dict], roots: Iterable[str]) -> bool:
     """Whether a publish-ledger row proves THIS card put these bytes in THIS tree.
 
-    The row must name a card (a ``by_sha`` hit alone is anonymous authorship: it
-    proves the bytes were published by *somebody*, not by the card being
-    classified), must sit under a declared root (a foreign lane's ledger proves
-    nothing), and must not be one the ledger itself marks ``by_card_ambiguous``.
+    Four invariants, each of which has silently failed at least once:
+
+    * the row must name a CARD ID. ``by_card='ps5-pm'`` is a profile name, and a
+      lookup keyed on a task id could never match it — the row was refused by
+      accident, not by rule, and read as if no row existed (t_c24871c4);
+    * the identity must not be ambiguous *where it rested on the prose*. An
+      ``asserted`` row is exempt: the publishing process named the card, and
+      every repair row's ``by`` text names 2+ cards by construction
+      (``tree_edit._exact_card``, kanban t_60f3ff4c). Reading that flag as a
+      refusal is what made three live rows unprovable while their own receipt
+      named them (t_97e4a641 and two siblings);
+    * it must sit under a declared root (a foreign lane's ledger proves
+      nothing);
+    * and the row's own account of its ambiguity is already resolved by
+      :func:`_ledger_identity` into ``by_card_ambiguous``.
     """
-    if not receipt or receipt.get("by_card_ambiguous"):
+    if not receipt:
+        return False
+    if not _is_card_id(receipt.get("by_card")):
+        return False
+    if receipt.get("by_card_ambiguous"):
         return False
     return _receipt_under_roots(receipt, roots)
+
+
+def _receipt_refusal(receipt: Optional[dict], roots: Iterable[str]) -> Optional[str]:
+    """Why a row that NAMES this card still did not prove it (``None``: no such row).
+
+    "No receipt" and "a receipt our own rule refused" are different defects: the
+    first is a tree write nobody recorded, the second is a rule that would not
+    read the record. Collapsing them is how three live rows sat unproven while
+    their own receipt named them (t_c24871c4).
+    """
+    if not receipt:
+        return None
+    if not _is_card_id(receipt.get("by_card")):
+        return (f"by_card_ambiguous: this row's by_card {receipt.get('by_card_raw') or '?'!r} "
+                "is not a task id, so no card can be proved by it")
+    if receipt.get("by_card_ambiguous"):
+        return ("by_card_ambiguous: this row's identity rested on its prose, which named "
+                f"{len(receipt.get('by_tokens') or ())} cards — not proof of authorship")
+    if not _receipt_under_roots(receipt, roots):
+        return "foreign_root: this row's own path is not under a declared root"
+    return None
 
 
 def _legacy_settlement_evidence(
@@ -774,7 +970,8 @@ def _legacy_settlement_evidence(
     tokens = prose_path_tokens(summary)
     blank = {"reason": LEGACY_NO_SUBJECT, "subject_state": SUBJECT_NONE,
              "subject_path": None, "subject_rel": None, "named_path": None,
-             "receipt": None, "named_paths": [], "live_publisher": None}
+             "receipt": None, "named_paths": [], "live_publisher": None,
+             "refusal": None}
     if not tokens:
         return blank
     if not check_disk:
@@ -783,6 +980,8 @@ def _legacy_settlement_evidence(
         return {**blank, "reason": LEGACY_NO_PROOF, "subject_state": SUBJECT_UNRESOLVED,
                 "subject_path": tokens[0], "named_path": tokens[0], "named_paths": tokens}
     present: Optional[tuple] = None
+    refused: Optional[dict] = None
+    floor = (index or {}).get("floor") or {}
     for token in tokens:
         for cand in _subject_candidates(token, workspace_path, roots):
             rel = _rel_under_roots(cand, roots)
@@ -790,7 +989,23 @@ def _legacy_settlement_evidence(
             if _receipt_proves(receipt, roots):
                 return {"reason": LEGACY_PROVABLE, "subject_state": SUBJECT_PRESENT,
                         "subject_path": cand, "subject_rel": rel, "named_path": token,
-                        "receipt": receipt, "named_paths": tokens, "live_publisher": None}
+                        "receipt": receipt, "named_paths": tokens, "live_publisher": None,
+                        "refusal": None}
+            # THE RING IS A WINDOW: a receipt the door TRIMMED is still a receipt,
+            # kept in its floor memory one entry per path (t_c24871c4). Asked
+            # second, so an exact ring row always wins.
+            trimmed = floor.get(str(rel)) if rel else None
+            if (trimmed is not None and trimmed.get("by_card") == task_id
+                    and _receipt_proves(trimmed, roots)):
+                return {"reason": LEGACY_PROVABLE, "subject_state": SUBJECT_PRESENT,
+                        "subject_path": cand, "subject_rel": rel, "named_path": token,
+                        "receipt": trimmed, "named_paths": tokens, "live_publisher": None,
+                        "refusal": None}
+            if receipt is not None and refused is None:
+                # A row NAMES this card and rel but could not prove it. Never
+                # drop that: "no receipt" and "a receipt the rule refused" are
+                # different defects (t_c24871c4).
+                refused = receipt
             if present is None:
                 live_publisher = None
                 live = _file_sha256(cand)
@@ -801,7 +1016,8 @@ def _legacy_settlement_evidence(
         token, cand, rel, live_publisher = present
         return {"reason": LEGACY_NO_PROOF, "subject_state": SUBJECT_UNRESOLVED,
                 "subject_path": cand, "subject_rel": rel, "named_path": token,
-                "receipt": None, "named_paths": tokens, "live_publisher": live_publisher}
+                "receipt": None, "named_paths": tokens, "live_publisher": live_publisher,
+                "refusal": _receipt_refusal(refused, roots)}
     return {**blank, "reason": LEGACY_SUBJECT_ABSENT, "subject_state": SUBJECT_ABSENT,
             "subject_path": tokens[0], "named_path": tokens[0], "named_paths": tokens}
 
@@ -844,6 +1060,7 @@ def classify_settlements(
     search_roots = settlement_roots(extra=list(roots or ()))
     ledger_paths = [str(p) for p in (receipts or ())] or _default_receipt_ledgers(search_roots)
     index = _load_publish_receipts(ledger_paths)
+    index["floor"] = _load_floor_memory(search_roots)
     sql = ("SELECT id, title, completed_at, workspace_path FROM tasks "
            "WHERE status='done' AND settlement IS NULL AND completed_at IS NOT NULL "
            "AND completed_at > ?")
@@ -872,6 +1089,7 @@ def classify_settlements(
             "subject_rel": evidence["subject_rel"],
             "named_path": evidence["named_path"],
             "receipt": evidence["receipt"],
+            "refusal": evidence.get("refusal"),
             "named_paths": evidence["named_paths"],
             "live_publisher": evidence["live_publisher"],
             "ledger_covers_from": index["covers_from"],
@@ -1045,6 +1263,379 @@ def reconcile_settlements(
                     decision["basis"] = None
         decisions.append(decision)
     return decisions
+
+
+def _watch_record(root: str) -> dict:
+    """What the tree's OWN write-watch says it marks (t_c24871c4).
+
+    ``state/tree_edit.write_watch.status.json`` is the watch's own account of
+    the channels it runs: ``dirs`` are marked for WRITES (fanotify write masks
+    per file), ``delete_dirs`` are marked for DELETES only. That distinction is
+    the answer to "should this path have produced a receipt?": a write under a
+    ``dirs`` tree is inside the receipt mechanism's beat, a write under
+    ``state/`` or the staging trees never was — the ledger records PUBLISHES,
+    and nothing ever published a ``state/`` file (0 of the live ledger's rels).
+    """
+    status_path = os.path.join(root, "state", "tree_edit.write_watch.status.json")
+    data: dict = {}
+    try:
+        with open(status_path, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            data = loaded
+    except (OSError, ValueError, TypeError):
+        data = {}
+
+    def _rels(key: str) -> list[str]:
+        out: list[str] = []
+        for value in (data.get(key) or ()):
+            rel = _rel_under_roots(str(value), [root])
+            if rel and rel not in out:
+                out.append(rel)
+        return out
+
+    ring_raw = data.get("ring")
+    ring: dict = ring_raw if isinstance(ring_raw, dict) else {}
+    return {
+        "declared": bool(data),
+        "status_path": status_path,
+        # The paths are the watch's own statement; the log is where a witness
+        # of the actual write would be.
+        "write": _rels("dirs"),
+        "delete": _rels("delete_dirs"),
+        "log": str(ring.get("path") or os.path.join(root, "state", "tree_edit.write_watch.jsonl")),
+        "verdict": data.get("verdict"),
+        "beat_s": data.get("beat_s"),
+        "degraded": list(data.get("degraded") or ()),
+    }
+
+
+def _scan_watch_log(path: Optional[str], targets: Iterable[str]) -> dict:
+    """One streaming pass over the watch ring: its beats, and rows for *targets*.
+
+    A ``beat`` row is the watch saying "I was alive at this instant"; the write
+    rows are it saying "this pid wrote this path". Together they answer the only
+    question an unreceipted write leaves open: did anything SEE it? Reading the
+    whole ring is the price (51 MB on the live tree) and it is paid once, only
+    when someone asks for an attribution.
+    """
+    out = {"rows": {}, "beats": [], "rows_read": 0, "error": None,
+           "covers": (None, None)}
+    wanted = [str(t) for t in targets if t]
+    if not path or not wanted:
+        return out
+    pattern = re.compile("|".join(re.escape(t) for t in wanted))
+    try:
+        fh = open(os.path.expanduser(str(path)), "r", encoding="utf-8", errors="replace")
+    except OSError as exc:
+        out["error"] = f"no watch log readable: {exc.__class__.__name__}"
+        return out
+    low, high = None, None
+    with fh:
+        for line in fh:
+            is_beat = '"beat"' in line
+            if not is_beat and not pattern.search(line):
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            ts = row.get("ts")
+            try:
+                ts = float(ts) if ts is not None else None
+            except (TypeError, ValueError):
+                ts = None
+            if ts is not None:
+                low = ts if low is None else min(low, ts)
+                high = ts if high is None else max(high, ts)
+            if is_beat:
+                if ts is not None:
+                    out["beats"].append(ts)
+                continue
+            here = row.get("path") or row.get("live_path")
+            if here and str(here) in wanted:
+                out["rows_read"] += 1
+                out["rows"].setdefault(str(here), []).append({
+                    "event": row.get("event"), "ts": ts,
+                    "pid": row.get("pid"), "path": str(here),
+                })
+    out["covers"] = (low, high)
+    return out
+
+
+def _watch_alive_at(scan: dict, when: float) -> Optional[bool]:
+    """Did the watch have a beat near *when*? ``None`` when it cannot be said."""
+    beat_s = float(scan.get("beat_s") or 30.0)
+    beats = scan.get("beats") or ()
+    if not beats:
+        return None
+    window = max(beat_s * 3.0, 60.0)
+    return any(abs(float(b) - when) <= window for b in beats)
+
+
+def _attribution_path_class(rel: str, mtime: float, watch: dict, index: dict) -> str:
+    """Which class of path a rel is, from the watch's own mark table.
+
+    ``door_path``    — a tree the watch marks for writes, i.e. a tree publishes
+                       land in: a write here should have produced a receipt;
+    ``predate_ledger`` — same class, but the mtime is older than the ledger's
+                       first row, so no receipt could have existed yet;
+    ``unwatched_path`` — a tree the watch marks for DELETES only (``state/``,
+                       the staging trees): the receipt was never the mechanism;
+    ``unknown``      — the tree made no statement about this path.
+    """
+    first = str(rel or "").split("/")[0]
+    in_write = first in set(watch.get("write") or ())
+    in_delete = first in set(watch.get("delete") or ())
+    if in_write:
+        covers_from = index.get("covers_from_at")
+        if covers_from is None:
+            # The ledger exists but cannot be dated: "no receipt" would be a
+            # claim about a window we cannot place in time. Fail closed.
+            return PATH_UNKNOWN
+        if mtime <= float(covers_from):
+            return PATH_PREDATE
+        return PATH_DOOR
+    if in_delete:
+        return PATH_UNWATCHED
+    return PATH_UNKNOWN if not watch.get("declared") else PATH_UNWATCHED
+
+
+def _near_ledger_rows(index: dict, rel: Optional[str], cand: str, mtime: float,
+                      near_s: float) -> list:
+    """Ledger rows for THIS file whose publish sits within *near_s* of its mtime."""
+    if not rel or not index:
+        return []
+    real = os.path.realpath(cand)
+    out = []
+    for info in index.get("by_rel", {}).get(str(rel), ()):
+        at = info.get("at")
+        if at is None or abs(float(at) - mtime) > near_s:
+            continue
+        path = info.get("path")
+        if path and os.path.realpath(os.path.expanduser(str(path))) != real:
+            continue
+        out.append(info)
+    return out
+
+
+def settlement_attribution(
+    conn: sqlite3.Connection, *, days: int = 14,
+    roots: Optional[Iterable[str]] = None,
+    receipts: Optional[Iterable[str]] = None,
+    assignees: Optional[Iterable[str]] = None,
+    near_s: float = ATTRIB_NEAR_S,
+    watch_log: Optional[str] = None,
+    watch: bool = True,
+    include_untouched: bool = False,
+) -> list[dict]:
+    """Attribute an UNRECEIPTED tree write: what the ledger saw, and why it is silent.
+
+    The settlement classifier's only proof is a ledger row naming the card, so a
+    row whose subject changed INSIDE its own run window and still has no
+    receipt is invisible to it by construction (t_c24871c4: 37 such rows, 23
+    with no row anywhere near the mtime). This asks the tree's own records why:
+
+    * ``ledger_saw_it`` — a row for that rel names THIS card and proves it
+      (the classifier should have settled it: run ``classify-settlements``);
+    * ``ledger_attributed_elsewhere`` — a row names ANOTHER card. Because the
+      mtime sits inside the completing card's own run window, that is an
+      ``attribution_conflict``: both cards' windows contain the write, and the
+      row is recorded, never dropped;
+    * ``by_card_ambiguous`` — a row for that rel names no task id (a bare
+      profile name like ``ps5-pm``, or a prose-resting row the text made
+      ambiguous). It can never prove anything;
+    * ``ledger_silent`` — no row for the rel within ``near_s``. The tree's own
+      watch then says whether that silence means anything: a watched tree
+      (``door_path``) whose watch SAW the write is a ``door_bypass``; a staging
+      or ``state/`` path was never watched for writes at all
+      (``unwatched_path``); a write older than the ledger's first row is
+      ``predate_ledger`` and the tree cannot speak for it.
+
+    A touched file is a LEAD, never a landing: this writes NOTHING, ever — no
+    settlement, no event — and a ``door_bypass`` refuses by being named, not by
+    settling. Read-only.
+    """
+    cutoff = int(time.time()) - max(int(days), 0) * 86400
+    search_roots = settlement_roots(extra=list(roots or ()))
+    ledger_paths = [str(p) for p in (receipts or ())] or _default_receipt_ledgers(search_roots)
+    index = _load_publish_receipts(ledger_paths)
+    index["floor"] = _load_floor_memory(search_roots)
+    sql = ("SELECT id, title, completed_at, workspace_path FROM tasks "
+           "WHERE status='done' AND settlement IS NULL AND completed_at IS NOT NULL "
+           "AND completed_at > ?")
+    params: list = [cutoff]
+    wanted = [str(a).strip() for a in (assignees or ()) if str(a).strip()]
+    if wanted:
+        sql += f" AND assignee IN ({','.join('?' * len(wanted))})"
+        params.extend(wanted)
+    rows = conn.execute(sql + " ORDER BY completed_at DESC", tuple(params)).fetchall()
+
+    # Resolve every card's subject first, so the watch ring is scanned ONCE for
+    # all of them (the live ring is 51 MB).
+    staged: list[dict] = []
+    for row in rows:
+        run = conn.execute(
+            "SELECT id, started_at, ended_at, summary FROM task_runs "
+            "WHERE task_id=? AND outcome='completed' ORDER BY id DESC LIMIT 1",
+            (row["id"],),
+        ).fetchone()
+        if not run:
+            continue
+        tokens = prose_path_tokens(run["summary"])
+        if not tokens:
+            continue
+        found = None
+        for token in tokens:
+            cands = _subject_candidates(token, row["workspace_path"], search_roots)
+            if cands:
+                found = (token, cands[0])
+                break
+        if not found:
+            continue
+        token, cand = found
+        rel = _rel_under_roots(cand, search_roots)
+        try:
+            mtime = os.path.getmtime(cand)
+        except OSError:
+            continue
+        start = float(run["started_at"] or 0)
+        end = float(run["ended_at"] or row["completed_at"] or 0)
+        during = bool(start and start <= mtime <= end)
+        if not during and not include_untouched:
+            continue
+        staged.append({
+            "id": row["id"], "title": row["title"], "token": token, "cand": cand,
+            "rel": rel, "mtime": mtime, "run": (start, end), "during_run": during,
+        })
+
+    watch_roots = {}
+    targets = {s["cand"] for s in staged}
+    for root in search_roots:
+        record = _watch_record(root)
+        if record["declared"] or os.path.isfile(record["log"]):
+            watch_roots[root] = record
+    scan: dict = {"rows": {}, "beats": [], "error": None}
+    if watch and targets:
+        logs = ([watch_log] if watch_log else
+                list(dict.fromkeys(r["log"] for r in watch_roots.values() if r.get("log"))))
+        merged = {"rows": {}, "beats": [], "rows_read": 0, "error": None}
+        for path in logs:
+            one = _scan_watch_log(path, targets)
+            for key, value in (one.get("rows") or {}).items():
+                merged["rows"].setdefault(key, []).extend(value)
+            merged["beats"].extend(one.get("beats") or ())
+            merged["rows_read"] += int(one.get("rows_read") or 0)
+            if one.get("error") and not merged.get("error"):
+                merged["error"] = one["error"]
+        scan = merged
+    scan["beat_s"] = next((r.get("beat_s") for r in watch_roots.values() if r.get("beat_s")), None)
+
+    out: list[dict] = []
+    for item in staged:
+        card = item["id"]
+        near = _near_ledger_rows(index, item["rel"], item["cand"], item["mtime"], near_s)
+        proof = next((r for r in near
+                      if r.get("by_card") == card and _receipt_proves(r, search_roots)), None)
+        others = [r for r in near if r.get("by_card") and r.get("by_card") != card]
+        nameless = [r for r in near if not r.get("by_card")]
+        refused_own = [r for r in near if r.get("by_card") == card and r is not proof]
+        # The door's floor memory: the receipt it TRIMMED out of the ring. Its
+        # one entry per path is the NEWEST publish of that rel, so it speaks for
+        # the write whose mtime it matches and not for an older one.
+        floor_row = (index.get("floor") or {}).get(str(item["rel"])) if item["rel"] else None
+        floor_near = None
+        if floor_row and floor_row.get("at") is not None:
+            if abs(float(floor_row["at"]) - item["mtime"]) <= near_s:
+                floor_near = floor_row
+        conflict = False
+        if proof:
+            klass = ATTRIB_SAW_IT
+        elif others:
+            klass = ATTRIB_ELSEWHERE
+            # The mtime is inside THIS card's own run window (that is the
+            # population), so the other card's claim is a contradiction, not a
+            # detail: record it with the card it names.
+            conflict = item["during_run"]
+        elif floor_near is not None and floor_near.get("by_card") == card \
+                and _receipt_proves(floor_near, search_roots):
+            klass = ATTRIB_TRIMMED
+        elif nameless or refused_own:
+            klass = ATTRIB_BY_CARD_AMBIGUOUS
+        else:
+            klass = ATTRIB_SILENT
+
+        watch_row = None
+        path_class = PATH_UNKNOWN
+        watch_saw = []
+        alive = None
+        root_here = next((r for r in search_roots
+                          if item["rel"] and _rel_under_roots(item["cand"], [r])), None)
+        record = watch_roots.get(root_here) if root_here else None
+        if record:
+            path_class = _attribution_path_class(item["rel"], item["mtime"], record, index)
+            watch_saw = list((scan.get("rows") or {}).get(item["cand"], ()))
+            alive = _watch_alive_at(scan, item["mtime"])
+        bypass = False
+        if klass == ATTRIB_SILENT:
+            if path_class == PATH_PREDATE:
+                klass_note = ("the mtime is older than the ledger's first row "
+                              f"({index.get('covers_from') or 'unknown'}), so no receipt could exist")
+            elif path_class == PATH_UNWATCHED:
+                klass_note = ("the watch marks this tree for deletes only — the publish "
+                              "ledger was never the mechanism for it")
+            elif path_class == PATH_DOOR:
+                # A bypass is a claim about the WATCH, so it needs the watch's
+                # own word: a write row near the mtime, or a beat saying it was
+                # looking. Absence of both is silence, not evidence.
+                if watch_saw or _watch_alive_at(scan, item["mtime"]) is True:
+                    bypass = True
+                    klass_note = ("a watched tree, a live ledger and no receipt: the write "
+                                  "went around the door (or its receipt was lost) — this is a "
+                                  "door defect, not a settlement")
+                else:
+                    klass_note = ("a watched tree with no receipt, but the watch has no beat "
+                                  "or row at that instant — its silence is not evidence")
+            else:
+                klass_note = "the tree made no statement about this path"
+            if watch_saw:
+                watch_row = next((w for w in watch_saw
+                                  if w.get("ts") and abs(float(w["ts"]) - item["mtime"]) <= near_s),
+                                 watch_saw[0])
+        elif klass == ATTRIB_TRIMMED:
+            klass_note = ("the ledger ring has no row, but the door's floor memory names this "
+                          f"card for this rel at {(floor_near or {}).get('at_text')} — the receipt "
+                          "was TRIMMED out of the newest-400 window, not missing")
+        else:
+            klass_note = {
+                ATTRIB_SAW_IT: "a receipt names this card: `classify-settlements` will settle it",
+                ATTRIB_ELSEWHERE: "the ledger filed this write under another card",
+                ATTRIB_BY_CARD_AMBIGUOUS: "a row exists for this rel but names no task id",
+            }.get(klass, "")
+        refusal = _receipt_refusal(
+            (refused_own or nameless or ([floor_row] if floor_row and floor_near is None else []) or [None])[0],
+            search_roots)
+        out.append({
+            "id": card, "title": item["title"], "class": klass,
+            "attribution_conflict": conflict,
+            "subject_path": item["cand"], "subject_rel": item["rel"],
+            "token": item["token"], "mtime": item["mtime"],
+            "mtime_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(item["mtime"])),
+            "run_start": item["run"][0], "run_end": item["run"][1],
+            "during_run": item["during_run"],
+            "path_class": path_class, "door_bypass": bypass,
+            "other_card": (others[0].get("by_card") if others else None),
+            "other_by_card_raw": (others[0].get("by_card_raw") if others else None),
+            "near_rows": near, "floor_receipt": floor_near,
+            "watch_saw": watch_row, "watch_saw_rows": watch_saw,
+            "watch_alive_at_mtime": alive,
+            "watch_error": scan.get("error"),
+            "refusal": refusal,
+            "note": klass_note,
+        })
+    return out
 
 
 def _receipt_under_roots(receipt: dict, roots: Iterable[str]) -> bool:

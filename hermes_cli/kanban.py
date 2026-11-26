@@ -532,6 +532,8 @@ def _cmd_unsettled(args: argparse.Namespace) -> int:
             if live:
                 detail += (f"; live bytes published by "
                            f"{live.get('author') or live.get('by_card')} at {live.get('at_text')}")
+            if row.get("refusal"):
+                detail += f"; a receipt WAS found and refused — {row['refusal']}"
         else:
             detail = "the handoff named no tree path"
         print(f"{row['id']}  {stamp}  unsettled  {reason}  {subject} ({detail})")
@@ -572,8 +574,10 @@ def _cmd_classify_settlements(args: argparse.Namespace) -> int:
         return 0
     for d in rewrites:
         receipt = d["receipt"] or {}
+        source = receipt.get("by_card_source") or "ledger"
+        where = "floor memory" if source == "floor-memory" else "ledger"
         print(f"REWRITE {d['id']}  {d['basis']}  {d['subject_rel']} -> landed  "
-              f"(ledger {receipt.get('at_text')} by {receipt.get('author') or receipt.get('by_card')}"
+              f"({where} {receipt.get('at_text')} by {receipt.get('author') or receipt.get('by_card')}"
               f", sha {str(receipt.get('sha256'))[:12]}…)")
     if getattr(args, "verbose", False):
         for d in decisions:
@@ -581,6 +585,92 @@ def _cmd_classify_settlements(args: argparse.Namespace) -> int:
                 print(f"LEAVE   {d['id']}  {d['reason']}  {d['subject_path'] or '-'}")
     print(f"{mode}: {len(rewrites)} rewrite(s) with a publish receipt, "
           f"{sum(reasons.values())} left unsettled ({_fmt_counts(reasons)})")
+    return 0
+
+
+def _cmd_settlement_attribution(args: argparse.Namespace) -> int:
+    """Attribute an unreceipted tree write: what the ledger saw, and why it is silent.
+
+    Read-only, always: the settlement classifier's proof is a receipt naming the
+    card, and a file whose mtime sits inside the card's own run window is a
+    LEAD, never a landing. This prints the split the board could not answer —
+    ``ledger_saw_it`` (a receipt names the card: settle it), 
+    ``ledger_attributed_elsewhere`` (+ ``attribution_conflict`` and the card the
+    row names), ``by_card_ambiguous`` (a ``by_card`` that is not a task id can
+    never prove anything) and ``ledger_silent`` (with the path class the tree's
+    own write-watch reports: a watched door path that no receipt covers is a
+    ``door_bypass``; staging/``state`` writes were never receipted).
+    """
+    days = int(getattr(args, "since", 14) or 0)
+    roots = list(getattr(args, "root", None) or [])
+    receipts = list(getattr(args, "receipts", None) or [])
+    assignees = list(getattr(args, "assignee", None) or [])
+    with kbc.connect_closing() as conn:
+        rows = kb.settlement_attribution(
+            conn, days=days, roots=roots or None, receipts=receipts or None,
+            assignees=assignees or None,
+            near_s=float(getattr(args, "near", kb.ATTRIB_NEAR_S) or 0),
+            watch_log=getattr(args, "watch_log", None),
+            watch=bool(getattr(args, "watch", True)),
+            include_untouched=bool(getattr(args, "include_untouched", False)),
+        )
+    if _json_out(args, rows):
+        return 0
+    if not rows:
+        print(f"(no pre-settlement row in the last {days}d changed its own subject "
+              "inside its own run window)")
+        return 0
+    classes: dict[str, int] = {}
+    paths: dict[str, int] = {}
+    conflicts = bypasses = 0
+    for row in rows:
+        classes[row["class"]] = classes.get(row["class"], 0) + 1
+        if row["class"] == kb.ATTRIB_SILENT:
+            paths[row["path_class"]] = paths.get(row["path_class"], 0) + 1
+        conflicts += 1 if row["attribution_conflict"] else 0
+        bypasses += 1 if row["door_bypass"] else 0
+    print(f"{len(rows)} pre-settlement row(s) in the last {days}d changed their named "
+          f"file INSIDE their own run window")
+    print(f"  {_fmt_counts(classes)}")
+    ring_silent = classes.get(kb.ATTRIB_SILENT, 0) + classes.get(kb.ATTRIB_TRIMMED, 0)
+    if ring_silent:
+        print(f"  {ring_silent} of them had NO ledger row near the mtime: "
+              f"{classes.get(kb.ATTRIB_TRIMMED, 0)} are receipts the newest-400 window TRIMMED "
+              f"(the door's floor memory still names the card), "
+              f"{classes.get(kb.ATTRIB_SILENT, 0)} have no receipt anywhere "
+              f"({_fmt_counts(paths)})")
+    if conflicts:
+        print(f"  {conflicts} attribution_conflict: the mtime sits inside a second card's claim")
+    if bypasses:
+        print(f"  {bypasses} door_bypass: a watched tree changed and no receipt covers it")
+    for row in rows:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["mtime"]))
+        line = f"{row['id']}  {stamp}  {row['class']:<26}  {row['subject_rel'] or row['subject_path']}"
+        if row["class"] == kb.ATTRIB_ELSEWHERE:
+            line += f"  other_card={row['other_card']}"
+            if row["attribution_conflict"]:
+                line += f"  {kb.ATTRIB_CONFLICT}"
+        elif row["class"] == kb.ATTRIB_BY_CARD_AMBIGUOUS:
+            line += f"  {row.get('refusal') or 'by_card names no task id'}"
+        elif row["class"] == kb.ATTRIB_SAW_IT:
+            receipt = (row["near_rows"] or [{}])[0]
+            line += (f"  receipt {receipt.get('at_text')} via {receipt.get('by_card_source')}"
+                     " (run `classify-settlements --apply`)")
+        elif row["class"] == kb.ATTRIB_TRIMMED:
+            receipt = row.get("floor_receipt") or {}
+            line += (f"  floor memory {receipt.get('at_text')} by {receipt.get('author')}"
+                     " (receipt trimmed from the ledger window)")
+        elif row["door_bypass"]:
+            line += f"  {kb.ATTRIB_BYPASS} — a watched tree, no receipt"
+        elif row["path_class"]:
+            line += f"  {row['path_class']}"
+        if row.get("note") and row["class"] == kb.ATTRIB_SILENT:
+            line += f"  ({row['note']})"
+        print(line)
+    if bypasses:
+        print(f"\n{bypasses} row(s) are a door bypass: a watched tree changed with no publish "
+              "receipt. Settlement must NOT absorb these — fix the door (an unreceipted write), "
+              "not the settlement.")
     return 0
 
 
@@ -1580,6 +1670,7 @@ _HANDLERS = {
     "unsettled": _cmd_unsettled,
     "reconcile-settlements": _cmd_reconcile_settlements,
     "classify-settlements": _cmd_classify_settlements,
+    "settlement-attribution": _cmd_settlement_attribution,
     "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,
     "resume-capacity": _cmd_resume_capacity,
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,

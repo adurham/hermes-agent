@@ -1558,6 +1558,7 @@ hermes kanban reconcile-settlements    # dry run: which deferred rows are provab
 hermes kanban reconcile-settlements --apply   # rewrite ONLY the proven ones
 hermes kanban classify-settlements     # dry run: settle PRE-SETTLEMENT rows from the tree's ledger
 hermes kanban classify-settlements --apply    # rewrite ONLY the rows a receipt proves
+hermes kanban settlement-attribution   # read-only: why an unreceipted write has no proof
 ```
 
 `unsettled` re-measures each recorded subject now and reports a subject it cannot resolve as
@@ -1590,6 +1591,41 @@ reason** (`--reason provable|no_proof|subject_absent|no_subject` to filter, `--l
 its headline is the size of that genuinely unprovable set — not zero, and no longer a keyword count.
 The ledger only covers the window since its first row: a card that closed earlier can never be
 `provable`, and is listed as `no_proof` like any other.
+
+Two attribution rules decide the word `no_proof` (t_c24871c4):
+
+* **a `by_card` that is not a task id is not a card.** `by_card='ps5-pm'` is a profile name: keyed
+  against a task id it could never match, so it used to fail *silently* as "no receipt at all". It
+  is now resolved from `by_tokens` when they name exactly one card, and otherwise surfaced as
+  `by_card_ambiguous` — never counted as proof;
+* **an `asserted` row is exact whatever its prose named.** The publishing process named the card
+  (`PS5_CARD` / `HERMES_KANBAN_TASK` / a `work/<card>/` path), so `by_card_ambiguous` — which is a
+  statement about the `by` TEXT — cannot refuse it. Every repair publish names the card whose bytes
+  it restored and is ambiguous by construction; refusing those left rows unproven while their own
+  receipt named them.
+
+The ledger is also a **window**: it keeps its newest 400 rows. Before dropping one, the door merges
+it into `state/tree_edit.latest.json` (one entry per path — the newest publish that path ever had),
+and `classify-settlements` reads that floor memory as a receipt too, so a trimmed row still proves
+the card it names. A card whose only record is older than both is honestly `no_proof`.
+
+**Which greens changed a file and were not attributed?** `hermes kanban settlement-attribution`
+answers that read-only, and never writes a settlement:
+
+```
+hermes kanban settlement-attribution --since 14 --root ~/my-tree
+```
+
+For every pre-settlement row whose named file's mtime falls inside its own run window it prints one
+class per card: `ledger_saw_it` (a receipt names the card — run `classify-settlements --apply`),
+`ledger_trimmed` (the ring forgot it, the floor memory still names the card),
+`ledger_attributed_elsewhere` with the `other_card` it names and `attribution_conflict` when the
+mtime also sits inside this card's own window, `by_card_ambiguous` (a row exists and names no task
+id), and `ledger_silent` — where the tree's own write-watch decides what silence means: a watched
+tree the watch SAW change is a `door_bypass` (a door defect, never a settlement), a staging or
+`state/` path was never watched for writes (`unwatched_path`), and a write older than the ledger is
+`predate_ledger`. A touched file is a lead, never a landing: passing `--all` also lists rows whose
+subject did not change during the run.
 
 **Live drawer refresh.** When the dashboard's WebSocket event stream reports new events for the task the user is currently viewing, the drawer reloads itself (via a per-task event counter threaded into its `useEffect` dependency list). Closing and reopening is no longer required to see a run's new row or updated outcome.
 
