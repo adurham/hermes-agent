@@ -518,12 +518,23 @@ def seed_config_file(config_path: Path, template: Optional[Path] = None) -> bool
     Returns True when the template was copied (the fallback, like save_config, writes get_config_path())."""
     template = template or get_project_root() / "cli-config.yaml.example"
     config_path.parent.mkdir(parents=True, exist_ok=True)
+    copied = False
     if template.exists():
         shutil.copy2(template, config_path)
         _secure_file(config_path)
-        return True
-    save_config(DEFAULT_CONFIG)
-    return False
+        copied = True
+    else:
+        save_config(DEFAULT_CONFIG)
+    # A NEW home must not start with the policy missing: the template carries no ``approvals.deny``
+    # and ``DEFAULT_CONFIG``'s is empty, so without this union a fresh home decides
+    # ``systemctl [--user] stop ps5-deploy*`` by smart-approval model call (kanban t_a532000e).
+    # Union only — a value already in the file is never replaced.
+    try:
+        from hermes_cli.approval_policy_floor import seed_floor_config
+        seed_floor_config(config_path)
+    except Exception:
+        logger.warning("could not seed the approval floor into %s", config_path, exc_info=True)
+    return copied
 
 
 def _ensure_default_soul_md(home: Path) -> None:

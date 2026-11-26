@@ -763,18 +763,27 @@ def _read_config_model(profile_dir: Path) -> tuple:
 
 def _seed_model_config(profile_dir: Path) -> None:
     """Copy (not link) the active profile's model block into a fresh profile so it is usable;
-    profiles stay independent islands afterwards."""
+    profiles stay independent islands afterwards.
+
+    Also seeds the HOST'S APPROVAL FLOOR (``hermes_cli.approval_policy_floor``) into the new
+    ``config.yaml``, whether or not a model block was seeded: a home created here must already
+    refuse ``systemctl [--user] stop|restart ps5-deploy*`` instead of leaving that decision to a
+    smart-approval model call (kanban t_a532000e; measured 2026-11-25 — the created home carried the
+    model block and neither ``approvals`` nor ``command_allowlist``).
+    """
     config_path = profile_dir / "config.yaml"
-    if config_exists(config_path):
-        return
-    with contextlib.suppress(Exception):  # creation must not fail over this; `hermes model` sets it later
-        from hermes_constants import get_hermes_home
-        from hermes_cli.config import atomic_config_write, read_user_config_raw
-        from hermes_cli.profile_model_seed import launch_model_seed
-        source = get_hermes_home() / "config.yaml"
-        seed = launch_model_seed(read_user_config_raw(source)) if config_exists(source) else {}
-        if seed:
-            atomic_config_write(config_path, seed)
+    if not config_exists(config_path):
+        with contextlib.suppress(Exception):  # creation must not fail over this; `hermes model` sets it later
+            from hermes_constants import get_hermes_home
+            from hermes_cli.config import atomic_config_write, read_user_config_raw
+            from hermes_cli.profile_model_seed import launch_model_seed
+            source = get_hermes_home() / "config.yaml"
+            seed = launch_model_seed(read_user_config_raw(source)) if config_exists(source) else {}
+            if seed:
+                atomic_config_write(config_path, seed)
+    with contextlib.suppress(Exception):      # same rule: a profile is usable without the floor
+        from hermes_cli.approval_policy_floor import seed_floor_config
+        seed_floor_config(config_path)
 
 
 def _check_gateway_running(profile_dir: Path) -> bool:
