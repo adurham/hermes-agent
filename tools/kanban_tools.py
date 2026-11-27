@@ -1267,6 +1267,47 @@ def _resolve_notify_target() -> Optional[dict[str, Any]]:
         delivery_metadata=delivery_metadata or None)
 
 
+def _lane_channel_target(profile: str) -> Optional[dict[str, Any]]:
+    """The lane PM's OWN channel, resolved from ``gateway.profile_routes``.
+
+    A card minted by a ``<lane>-pm`` worker belongs to that lane, so its
+    notifications belong in the lane's channel — not in whatever chat the
+    worker inherited (a DM, a TUI session, an orchestrator's thread). Returns
+    ``None`` for any other profile or when no route names it, so the caller
+    keeps the session target unchanged.
+    """
+    if not profile or not profile.endswith("-pm"):
+        return None
+    try:
+        routes = cfg_get(load_config(), "gateway", "profile_routes", default=[]) or []
+    except Exception:
+        return None
+    for route in routes:
+        try:
+            if not isinstance(route, dict):
+                continue
+            if str(route.get("profile") or "") != profile:
+                continue
+            chat_id = str(route.get("chat_id") or "")
+            platform = str(route.get("platform") or "")
+            if not chat_id or not platform:
+                continue
+            metadata: dict[str, Any] = {}
+            if route.get("guild_id"):
+                metadata["guild_id"] = str(route["guild_id"])
+            return dict(
+                platform=platform, chat_id=chat_id, chat_type="channel",
+                thread_id=None, user_id=None, user_id_alt=None,
+                notifier_profile=profile,
+                # A lane channel is a passive destination: a completion there
+                # must not turn into a self-wake loop for the lane's own PM.
+                delivery_mode="notify",
+                delivery_metadata=metadata or None)
+        except Exception:
+            continue
+    return None
+
+
 def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
     """Subscribe the calling session to completion/block events; True iff a row was
     written (surfaced as ``subscribed`` so an orchestrator can fall back to explicit
@@ -1279,7 +1320,17 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
         pass  # unreadable config keeps the user-friendly default (True)
     target = None
     try:
-        target = _resolve_notify_target()
+        session_target = _resolve_notify_target()
+        profile = (session_target or {}).get("notifier_profile") or ""
+        if not profile:
+            try:
+                from hermes_cli.profiles import current_profile_name
+                profile = str(current_profile_name("default") or "")
+            except Exception:
+                profile = ""
+        # A lane PM files onto its lane: prefer the lane channel over the chat
+        # the worker happens to be running in (owner rule, 2026-11-27).
+        target = _lane_channel_target(profile) or session_target
         if target is None:
             return False  # CLI / cron / test — no persistent channel
         from hermes_cli import kanban_db_notify as _kbn

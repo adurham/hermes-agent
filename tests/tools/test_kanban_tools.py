@@ -1294,6 +1294,76 @@ def test_create_respects_auto_subscribe_on_create_false(monkeypatch, worker_env,
     assert _list_subs_for_task(d["task_id"]) == []
 
 
+_LANE_ROUTE_CFG = (
+    "kanban:\n  auto_subscribe_on_create: true\n"
+    "gateway:\n  profile_routes:\n"
+    "    - name: ps5-lane\n      platform: discord\n"
+    "      guild_id: '1502886762392064060'\n      chat_id: '1574488013289955399'\n"
+    "      profile: ps5-pm\n"
+)
+
+
+def test_lane_pm_create_subscribes_its_own_channel(monkeypatch, worker_env, tmp_path):
+    """A card minted by a lane PM puts its updates in the lane's channel, never in
+    the chat the worker inherited (owner rule, 2026-11-27)."""
+    home = tmp_path / "lane-home" / ".hermes"
+    home.mkdir(parents=True)
+    (home / "config.yaml").write_text(_LANE_ROUTE_CFG)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "discord")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "owner-dm-1")
+    monkeypatch.setenv("HERMES_SESSION_PROFILE", "ps5-pm")
+
+    from tools import kanban_tools as kt
+    d = json.loads(kt._handle_create({"title": "lane pm card", "assignee": "ps5-pm"}))
+    assert d["ok"] is True and d["subscribed"] is True, d
+
+    by_key = {(s["platform"], s["chat_id"]): s for s in _sub_index(_list_subs_for_task(d["task_id"]))}
+    assert ("discord", "1574488013289955399") in by_key, by_key
+    assert ("discord", "owner-dm-1") not in by_key, by_key
+    lane = by_key[("discord", "1574488013289955399")]
+    assert (lane.get("chat_type") or "") == "channel"
+    assert (lane.get("delivery_mode") or "") == "notify"
+    assert lane.get("notifier_profile") == "ps5-pm"
+
+
+def test_lane_pm_without_a_route_keeps_the_session_target(monkeypatch, worker_env, tmp_path):
+    """No route for the profile -> unchanged behaviour: subscribe where the card was
+    minted, so a lane PM can still be reached from a chat before its route exists."""
+    home = tmp_path / "lane-noroute" / ".hermes"
+    home.mkdir(parents=True)
+    (home / "config.yaml").write_text("kanban:\n  auto_subscribe_on_create: true\n")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "discord")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "channel-9")
+    monkeypatch.setenv("HERMES_SESSION_PROFILE", "ps5-pm")
+
+    from tools import kanban_tools as kt
+    d = json.loads(kt._handle_create({"title": "no route", "assignee": "ps5-pm"}))
+    assert d["ok"] is True and d["subscribed"] is True, d
+
+    keys = {(s["platform"], s["chat_id"]) for s in _sub_index(_list_subs_for_task(d["task_id"]))}
+    assert ("discord", "channel-9") in keys, keys
+
+
+def test_non_pm_profile_ignores_lane_routes(monkeypatch, worker_env, tmp_path):
+    """Only ``<lane>-pm`` profiles are re-pointed: an ordinary profile that happens to
+    share a channel id in another route keeps its session target."""
+    home = tmp_path / "lane-other" / ".hermes"
+    home.mkdir(parents=True)
+    (home / "config.yaml").write_text(_LANE_ROUTE_CFG)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "discord")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "channel-7")
+    monkeypatch.setenv("HERMES_SESSION_PROFILE", "default")
+
+    from tools import kanban_tools as kt
+    d = json.loads(kt._handle_create({"title": "plain profile", "assignee": "peer"}))
+    keys = {(s["platform"], s["chat_id"]) for s in _sub_index(_list_subs_for_task(d["task_id"]))}
+    assert ("discord", "channel-7") in keys, keys
+    assert ("discord", "1574488013289955399") not in keys, keys
+
+
 def test_maybe_auto_subscribe_swallows_add_notify_sub_failure(monkeypatch, worker_env):
     """If add_notify_sub itself raises (e.g. DB locked, schema drift),
     _maybe_auto_subscribe must NOT bubble that up and fail the parent
