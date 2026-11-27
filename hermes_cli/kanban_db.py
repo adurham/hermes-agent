@@ -5699,8 +5699,35 @@ def specify_triage_task(
     return True
 
 
-def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> bool:
+def _archived_event_payload(
+    actor: Optional[str], reason: Optional[str], declared_by: Optional[str],
+) -> Optional[dict]:
+    """The ``archived`` event payload: WHO retired the card and WHY.
+
+    ``None`` when the caller supplied no audit fields (the CLI and the dashboard
+    keep their historical payload-less record). Every orchestrator surface added
+    with the retirement path passes both, so a retirement is auditable from the
+    card's own event log.
+    """
+    payload = {
+        key: value
+        for key, value in (("actor", actor), ("reason", reason), ("declared_by", declared_by))
+        if value
+    }
+    return payload or None
+
+
+def archive_task(
+    conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
+    actor: Optional[str] = None, declared_by: Optional[str] = None, signal_fn=None,
+) -> bool:
     """Archive a task; a *running* task's host-local worker is terminated.
+
+    ``reason``/``actor``/``declared_by`` are the audit trail for an ORCHESTRATOR
+    retirement (``kanban_archive``, a declared retire-list entry): they land in
+    the ``archived`` event so the durable record names the acting identity, why
+    the card was retired, and — for a declared retirement — who asked. Omit them
+    for the legacy payload-less event.
 
     Clearing ``worker_pid`` in the DB alone left the OS process running past its
     own archive — it kept executing (and pushing work) against a task nothing
@@ -5734,7 +5761,10 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
             conn, task_id, outcome="reclaimed", status="reclaimed",
             summary="task archived with run still active",
         )
-        _append_event(conn, task_id, "archived", None, run_id=run_id)
+        _append_event(
+            conn, task_id, "archived",
+            _archived_event_payload(actor, reason, declared_by), run_id=run_id,
+        )
     if was_running:
         termination = _terminate_reclaimed_worker(prev_pid, prev_lock, signal_fn=signal_fn, started_at=prev_started)
         with write_txn(conn):

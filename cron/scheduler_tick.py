@@ -87,6 +87,19 @@ def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:
     except Exception as _legacy_exc:
         _sched.logger.warning("Legacy Bot Chat pending drain failed: %s", _legacy_exc, exc_info=True)
     _sched._maybe_reap_dead_owners()
+    # Declared board retirements (``kanban_retire`` -> ``archived``). This ticker is a
+    # FRESH PROCESS on every tick, so a board's retirement queue lands without
+    # restarting the gateway that owns the dispatcher (a restart would kill every
+    # in-flight worker run). Acts only on boards that actually have a queue file.
+    try:
+        from hermes_cli.kanban_retire import apply_all_boards
+        applied = apply_all_boards(actor="cron-tick")
+        if applied:
+            _sched.logger.info(
+                "cron tick: applied %d declared board retirement(s)", len(applied))
+    except Exception as _retire_exc:
+        _sched.logger.warning(
+            "Declared board retirement pass failed: %s", _retire_exc, exc_info=True)
 
 
 def _tick_admitted(

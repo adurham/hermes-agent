@@ -267,6 +267,10 @@ class DispatchResult:
     """Task ids returned to ``ready`` from a ``parked_capacity`` deferral because
     their lane drained below the ceiling recorded at park time. NOT a failure
     and NOT an operator action — the automatic undo of a capacity park."""
+    declared_retired: list[dict] = field(default_factory=list)
+    """Declared retirements applied this tick (``kanban_retire`` -> ``archived``):
+    one outcome dict per declaration with ``task_id``, ``outcome``, ``reason``,
+    ``declared_by`` and ``source_card``. Orchestrator work, not a failure."""
     respawn_guarded: list[tuple[str, str]] = field(default_factory=list)
     """``(task_id, reason)`` skipped by the respawn guard: ``"blocker_auth"``
     (quota/auth error — also auto-blocked), ``"recent_success"`` (completed run
@@ -3119,6 +3123,16 @@ def _dispatch_once_locked(
                 result.capacity_resumed = resume_capacity(conn)
             except Exception as exc:      # a capacity resume must never cost the tick
                 _kb._log.warning("kanban dispatcher: capacity resume failed: %s", exc)
+    # Declared retirements first: a card a lane worker PROVED junk (kanban_retire)
+    # is archived here, by the orchestrator identity, with an ``archived`` event
+    # naming the actor, the reason and the declaring card. Before the spawn budget
+    # so a card retired this tick can never be claimed this tick.
+    if not dry_run:
+        try:
+            from hermes_cli import kanban_retire as _retire
+            result.declared_retired = _retire.apply_declared_retirements(conn, actor="dispatcher")
+        except Exception as exc:      # a retirement must never cost the tick
+            _kb._log.warning("kanban dispatcher: declared retirement failed: %s", exc)
     # Recovery before spawning: a card that gave up on a HOST fault (no D-Bus scope, silent board
     # owner) goes back to its runnable phase as soon as the host probes healthy, so the ladder
     # resumes without a human noticing it stopped (measured 2026-11-11: ~6 h dead lane).

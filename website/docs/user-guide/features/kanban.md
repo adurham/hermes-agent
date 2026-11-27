@@ -545,6 +545,8 @@ Dispatcher-owned workers receive their task lifecycle tools automatically.
 | `kanban_create` | (Orchestrators) fan out into child tasks with an `assignee`, optional `parents`, `skills`, etc. Returns `gated: true` + `gated_by` when an open parent parked the new card in `todo`. | `title`, `assignee` |
 | `kanban_link` | (Orchestrators) add a `parent_id → child_id` dependency edge after the fact. Returns `gated: true` when the child was `ready` and got demoted back to `todo` because the parent is not done — the child will only run after the parent completes. Refused with `child is already running` when the child is already claimed — an edge added after the claim cannot serialise the run (a worker may still link its *own* running card ahead of a `kind=dependency` block). | `parent_id`, `child_id` |
 | `kanban_unblock` | (Orchestrators) restore a blocked task to its source phase (`review` or `ready`), or `todo` while a parent remains open. | `task_id` |
+| `kanban_retire` | Declare sibling tasks for retirement when you have proven they are junk but are scoped to your own card. Nothing is archived: the declaration is queued on the board and recorded as a `retirement_declared` event on your own card. | `task_ids`, `reason` |
+| `kanban_archive` | (Orchestrators) retire tasks for good. The `archived` event names the acting identity and the required `reason`. Refused for a dispatched worker and for a `delegate_task` child. | `task_ids`, `reason` |
 
 A typical worker turn looks like:
 
@@ -581,7 +583,36 @@ kanban_create(
 kanban_complete(summary="decomposed into 2 research tasks + 1 writer; linked dependencies")
 ```
 
-The "(Orchestrators)" tools — `kanban_list`, `kanban_create`, `kanban_link`, `kanban_unblock`, and `kanban_comment` on foreign tasks — are available through the same toolset; the convention (encoded in the auto-injected kanban guidance) is that worker profiles don't fan out or route unrelated work, and orchestrator profiles don't execute implementation work. Dispatcher-spawned workers are still task-scoped for destructive lifecycle operations and cannot mutate unrelated tasks.
+The "(Orchestrators)" tools — `kanban_list`, `kanban_create`, `kanban_link`, `kanban_unblock`, `kanban_archive`, and `kanban_comment` on foreign tasks — are available through the same toolset; the convention (encoded in the auto-injected kanban guidance) is that worker profiles don't fan out or route unrelated work, and orchestrator profiles don't execute implementation work. Dispatcher-spawned workers are still task-scoped for destructive lifecycle operations and cannot mutate unrelated tasks.
+
+### Retiring a card you do not own
+
+A worker owns exactly one card, and that scoping is load-bearing: it is what stops a
+prompt-injected worker from corrupting a sibling run, so `kanban_block`, `kanban_complete`
+and `kanban_archive` all refuse a foreign task id. But a lane worker sometimes *proves*
+that a sibling card is junk — a leaked fixture mint, a duplicate, a card whose premise a
+measurement just killed — and previously had no sanctioned way to retire it: the tool
+surface refused the sibling id, and the `hermes kanban archive` CLI refuses every mutation
+from an agent shell (the `HERMES_DELEGATED_CHILD_CONTEXT` fence). Stripping that fence or
+writing the DB directly destroys the attribution it protects, so it is never the answer.
+
+The sanctioned path is one line:
+
+```
+kanban_retire(task_ids=["t_sibling"], reason="<the measurement that proves it>")
+```
+
+`kanban_retire` archives nothing. It queues the declaration on the board
+(`retirement-queue.json` beside the board's `kanban.db`) and appends a
+`retirement_declared` event to the *caller's own* card, so the evidence stays on the
+record. An orchestrator identity applies the queue — the dispatcher tick, or the cron
+tick's housekeeping pass (a fresh process per tick, so a deployed change needs no gateway
+restart) — and each target then gets an `archived` event carrying `actor` (who applied
+it), `reason`, and `declared_by` (which card/profile asked). A declaration never archives
+a `running` card: it waits until that card stops running, so a declaration can never kill
+a live worker. An orchestrator that wants the retirement applied immediately calls
+`kanban_archive(task_ids=[...], reason="...")` instead; it writes the same audited
+`archived` event.
 
 ### Why tools instead of shelling to `hermes kanban`
 

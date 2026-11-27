@@ -21,11 +21,12 @@ from hermes_cli.goals import judge_goal
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
 from tools.kanban_tools_schemas import (
+    KANBAN_ARCHIVE_SCHEMA,
     KANBAN_ATTACH_SCHEMA,
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
     KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA, KANBAN_LINK_SCHEMA,
     KANBAN_LIST_SCHEMA, KANBAN_REQUEST_CHANGES_SCHEMA, KANBAN_REQUEST_REVIEW_SCHEMA,
-    KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
+    KANBAN_RETIRE_SCHEMA, KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
 
 logger = logging.getLogger(__name__)
 
@@ -1371,6 +1372,79 @@ def _handle_unblock(args: dict, **kw) -> str:
         return _ok(task_id=tid, **_fields(kb.get_task(conn, tid), ("status",)))
 
 
+@_kanban_handler("kanban_archive")
+def _handle_archive(args: dict, **kw) -> str:
+    """Retire sibling cards as an ORCHESTRATOR: archive now, with audit.
+
+    Refused for a dispatched worker (``HERMES_KANBAN_TASK`` in this process) and
+    for a delegate_task child — that is the whole point: a prompt-injected worker
+    must not be able to retire a sibling card. A worker's sanctioned route is
+    ``kanban_retire`` (a declaration an orchestrator applies).
+    """
+    _reject_delegated_child_mutation("kanban_archive")
+    _require_orchestrator_tool("kanban_archive")
+    ids = [str(x) for x in (_coerce_str_list(args.get("task_ids"), "task_ids", "task id", strip=True) or [])]
+    _check(ids, "task_ids is required")
+    reason = str(_require_text(
+        args, "reason",
+        "reason is required: the archived event is the only durable record of WHY "
+        "a card was retired, so an unexplained retirement is refused.") or "").strip()
+    actor = _persisted_identity()
+    archived: list[str] = []
+    skipped: list[dict[str, str]] = []
+    with _board(args.get("board")) as (kb, conn):
+        for tid in dict.fromkeys(ids):
+            task = kb.get_task(conn, tid)
+            if task is None:
+                skipped.append({"task_id": tid, "why": "not found"})
+                continue
+            if str(task.status) == "archived":
+                skipped.append({"task_id": tid, "why": "already archived"})
+                continue
+            if kb.archive_task(conn, tid, reason=reason, actor=actor):
+                archived.append(tid)
+            else:
+                skipped.append({"task_id": tid, "why": "archive refused (already archived)"})
+        return _ok(task_ids=list(dict.fromkeys(ids)), archived=archived, skipped=skipped,
+                   actor=actor, reason=reason)
+
+
+@_kanban_handler("kanban_retire")
+def _handle_retire(args: dict, **kw) -> str:
+    """Declare sibling cards for retirement; an orchestrator identity applies it.
+
+    This is the worker-facing handoff: it touches no sibling row. It queues the
+    declaration on this board plus a ``retirement_declared`` event on the
+    caller's own card, and the dispatcher/cron tick archives each target with an
+    ``archived`` event naming the acting identity, the reason and the declarer.
+    """
+    from hermes_cli import kanban_retire as kr
+
+    _reject_delegated_child_mutation("kanban_retire")
+    ids = [str(x) for x in (_coerce_str_list(args.get("task_ids"), "task_ids", "task id", strip=True) or [])]
+    _check(ids, "task_ids is required")
+    reason = str(_require_text(
+        args, "reason",
+        "reason is required: cite the measurement that proves the cards are junk; "
+        "it is the reason written to each archived event.") or "").strip()
+    declaring_card = owned_kanban_task() or ""
+    if declaring_card and declaring_card in ids:
+        raise _Reject(
+            f"kanban_retire: {declaring_card} is YOUR card — a run ends itself with "
+            "kanban_complete (done), kanban_block, kanban_schedule or "
+            "kanban_request_changes, never by declaring its own retirement.")
+    declared_by = _persisted_identity()
+    with _board(args.get("board")) as (_kb, conn):
+        result = kr.declare_retirements(
+            conn, ids, reason=reason, requested_by=declared_by,
+            source_card=declaring_card or None)
+        if declaring_card:
+            kr.record_declaration(
+                conn, declaring_card, task_ids=result["queued"], reason=reason,
+                queue=result.get("queue"))
+        return _ok(**result, declared_by=declared_by, source_card=declaring_card or None)
+
+
 @_kanban_handler("kanban_link")
 def _handle_link(args: dict, **kw) -> str:
     """Add a parent→child dependency edge after the fact (cycles/self-links/running
@@ -1390,8 +1464,9 @@ def _handle_link(args: dict, **kw) -> str:
 
 # --- Registration (order preserved: it is the order tools appear in the schema) ---
 
-# kanban_list / kanban_unblock route the board and are hidden from task workers.
-_ORCHESTRATOR_TOOLS = frozenset({"kanban_list", "kanban_unblock"})
+# kanban_list / kanban_unblock / kanban_archive route the board and are hidden from
+# task workers. kanban_retire is deliberately NOT here: it is the worker's handoff.
+_ORCHESTRATOR_TOOLS = frozenset({"kanban_list", "kanban_unblock", "kanban_archive"})
 _TOOLS = (
     ("kanban_show", KANBAN_SHOW_SCHEMA, _handle_show, "📋"),
     ("kanban_list", KANBAN_LIST_SCHEMA, _handle_list, "📋"),
@@ -1407,6 +1482,8 @@ _TOOLS = (
     ("kanban_attachments", KANBAN_ATTACHMENTS_SCHEMA, _handle_attachments, "📎"),
     ("kanban_create", KANBAN_CREATE_SCHEMA, _handle_create, "➕"),
     ("kanban_unblock", KANBAN_UNBLOCK_SCHEMA, _handle_unblock, "▶"),
+    ("kanban_retire", KANBAN_RETIRE_SCHEMA, _handle_retire, "🪦"),
+    ("kanban_archive", KANBAN_ARCHIVE_SCHEMA, _handle_archive, "🗄"),
     ("kanban_link", KANBAN_LINK_SCHEMA, _handle_link, "🔗"))
 
 for _name, _sch, _handler, _emoji in _TOOLS:

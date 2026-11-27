@@ -570,6 +570,66 @@ KANBAN_CREATE_SCHEMA = _schema(
     ["title", "assignee"],
 )
 
+KANBAN_ARCHIVE_SCHEMA = _schema(
+    "kanban_archive",
+    (
+        "Retire (archive) one or more Kanban tasks for good, recording WHO did it "
+        "and WHY in each task's ``archived`` event. Orchestrator-only: a "
+        "dispatched task worker and a delegate_task child are both refused, "
+        "because a prompt-injected worker must not be able to retire a sibling "
+        "card. A worker that has PROVEN a sibling card is junk calls "
+        "``kanban_retire`` instead — that only declares the retirement, and an "
+        "orchestrator identity applies it. ``reason`` is required and lands on "
+        "the durable record; archiving is terminal (the card's workspace is "
+        "reaped, and a running card's worker is terminated)."
+    ),
+    {
+        "task_ids": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Task ids to retire. Batch related cards (the same defect family) "
+                "into one call so the reason covers all of them."
+            ),
+        },
+        "reason": _prop(
+            "string",
+            "Why these cards are being retired. Required: it is written to each "
+            "archived event, which is the only durable record of the decision.",
+        ),
+    },
+    ["task_ids", "reason"],
+)
+
+KANBAN_RETIRE_SCHEMA = _schema(
+    "kanban_retire",
+    (
+        "Declare one or more sibling tasks for retirement when you have PROVEN "
+        "they are junk (leaked fixture mints, duplicates, a premise a measurement "
+        "killed) but you are a dispatched worker scoped to your own card. The "
+        "declaration is queued on this board and applied by an orchestrator "
+        "identity (the dispatcher tick / the cron ticker) with an ``archived`` "
+        "event naming the actor, the reason and your card. Nothing is archived "
+        "by this call; the declaration is also recorded as a "
+        "``retirement_declared`` event on YOUR task, so your evidence is on the "
+        "record. Use ``kanban_archive`` instead when you are an orchestrator "
+        "(no dispatcher task in scope) and want the retirement applied now."
+    ),
+    {
+        "task_ids": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Task ids (other than your own) to declare for retirement.",
+        },
+        "reason": _prop(
+            "string",
+            "Why these cards are junk — cite the measurement, not an opinion. "
+            "Required; it is the reason written to the archived event.",
+        ),
+    },
+    ["task_ids", "reason"],
+)
+
 KANBAN_UNBLOCK_SCHEMA = _schema(
     "kanban_unblock",
     (
