@@ -1321,11 +1321,19 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
     target = None
     try:
         session_target = _resolve_notify_target()
-        profile = (session_target or {}).get("notifier_profile") or ""
+        # The identity the task runs FOR (a dispatcher-pinned <lane>-pm on a worker)
+        # matters more than the inherited chat's profile: a lane worker often runs
+        # inside a session labelled with the host profile.
+        try:
+            from hermes_cli.profiles import current_profile_name
+            identity = str(current_profile_name("") or "")
+        except Exception:
+            identity = ""
+        profile = identity or (session_target or {}).get("notifier_profile") or ""
         if not profile:
             try:
-                from hermes_cli.profiles import current_profile_name
-                profile = str(current_profile_name("default") or "")
+                from hermes_cli.profiles import current_profile_name as _cpn
+                profile = str(_cpn("default") or "")
             except Exception:
                 profile = ""
         # A lane PM files onto its lane: prefer the lane channel over the chat

@@ -1312,7 +1312,8 @@ def test_lane_pm_create_subscribes_its_own_channel(monkeypatch, worker_env, tmp_
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "discord")
     monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "owner-dm-1")
-    monkeypatch.setenv("HERMES_SESSION_PROFILE", "ps5-pm")
+    monkeypatch.setenv("HERMES_SESSION_PROFILE", "default")
+    monkeypatch.setenv("HERMES_PROFILE_NAME", "ps5-pm")
 
     from tools import kanban_tools as kt
     d = json.loads(kt._handle_create({"title": "lane pm card", "assignee": "ps5-pm"}))
@@ -1336,7 +1337,8 @@ def test_lane_pm_without_a_route_keeps_the_session_target(monkeypatch, worker_en
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "discord")
     monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "channel-9")
-    monkeypatch.setenv("HERMES_SESSION_PROFILE", "ps5-pm")
+    monkeypatch.setenv("HERMES_SESSION_PROFILE", "default")
+    monkeypatch.setenv("HERMES_PROFILE_NAME", "ps5-pm")
 
     from tools import kanban_tools as kt
     d = json.loads(kt._handle_create({"title": "no route", "assignee": "ps5-pm"}))
