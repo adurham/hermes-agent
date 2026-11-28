@@ -63,7 +63,9 @@ vi.mock('@/store/session-focus', async () => {
     $focusedSessionIsTile: computed($focusedTreePaneId, active => Boolean(active?.startsWith(TILE_PANE_PREFIX))),
     $focusedStoredSessionId: computed([$focusedTreePaneId, $selectedStoredSessionId], (active, selected) =>
       active?.startsWith(TILE_PANE_PREFIX) ? active.slice(TILE_PANE_PREFIX.length) : selected
-    )
+    ),
+    // The real module exports this and the layout-tree order helpers read it.
+    TILE_PANE_PREFIX
   }
 })
 
