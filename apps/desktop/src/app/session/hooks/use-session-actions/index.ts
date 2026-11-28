@@ -1041,33 +1041,59 @@ export function useSessionActions({
         // `/resume`, and reachable only while their tab stayed open, since the
         // bot row opens the canonical chat and "Open recent session" reads
         // `last_session`, which never reports a hidden row.
-        const params = {
-          ...(await desktopSessionCreateParams(
-            cwd,
-            capturedRoute,
-            requestedProfile,
-            options?.route === null || defaultTarget?.route === null,
-            workspaceScope.workspaceMode !== 'bots'
-          )),
-          request_id: randomUuid()
-        }
+        // `session.create` params from the live composer + profile handshake.
+        // Kept as a promise so it can run WHILE the owner lease dials (both are
+        // round trips; serializing them was most of the new-tab wait).
+        const createParamsPromise = desktopSessionCreateParams(
+          cwd,
+          capturedRoute,
+          requestedProfile,
+          options?.route === null || defaultTarget?.route === null,
+          workspaceScope.workspaceMode !== 'bots'
+        )
 
         // Same lease chain as createBackendSessionForSend: owner socket held
         // across the create, then the foreground hold carries it until the
         // tile is mounted ($sessionTiles names the owner from then on). Same
         // 'foreground' spawn priority too: "New session" / tab-strip "+" is a
         // direct user click, not background hydration.
-        const releaseCreateLease = capturedRoute
-          ? await retainGatewayForAgent(capturedRoute.connectionId, capturedRoute.profile, {
+        //
+        // The lease and the create params are INDEPENDENT (the params resolve
+        // the profile handshake, the lease dials the owner socket), so they
+        // start together — two serial round trips before the tab could exist
+        // was most of the "opening a new tab takes a moment" wait. The lease
+        // is released in the finally below even when the params path throws.
+        const leasePromise = capturedRoute
+          ? retainGatewayForAgent(capturedRoute.connectionId, capturedRoute.profile, {
               spawnPriority: 'foreground'
             })
-          : () => undefined
+          : Promise.resolve(() => undefined)
+
+        let leaseReleased = false
+
+        const releaseCreateLease = () => {
+          if (leaseReleased) {
+            return
+          }
+
+          leaseReleased = true
+          void leasePromise.then(
+            release => release(),
+            () => undefined
+          )
+        }
 
         let created: SessionCreateResponse
         let stored: string | undefined
 
         try {
-          created = await createGatewaySession(capturedRoute, params, requestGateway)
+          const [createParams] = await Promise.all([createParamsPromise, leasePromise])
+
+          created = await createGatewaySession(
+            capturedRoute,
+            { ...createParams, request_id: randomUuid() },
+            requestGateway
+          )
 
           stored = created.stored_session_id
 
@@ -2061,7 +2087,12 @@ export function useSessionActions({
             : viewMessagesForReconcile()
 
           // Tail page + previously backfilled prefix (same-session re-resume).
-          prefetchedPage = await graftTranscriptPage(prefetchedResult, previousMessages, storedSessionId, sessionRestScope)
+          prefetchedPage = await graftTranscriptPage(
+            prefetchedResult,
+            previousMessages,
+            storedSessionId,
+            sessionRestScope
+          )
           prefetchedTranscriptMessages = prefetchedPage.transcript
           localSnapshot = prefetchedPage.snapshot
           prefetchApplied = true
