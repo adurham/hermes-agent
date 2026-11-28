@@ -13,6 +13,7 @@ import { setTreePaneParked } from '@/components/pane-shell/tree/parked-panes'
 import type { TabActionsMenu } from '@/components/pane-shell/tree/renderer/track-model'
 import {
   adoptContributedPanes,
+  type DockBefore,
   registerPaneCloser,
   removeTreePane,
   treePanesWithPrefix
@@ -22,7 +23,7 @@ import { registry } from '@/contrib/registry'
 import type { TileDock } from '@/store/session-states'
 
 interface DockHint {
-  before: null | string | undefined
+  before: DockBefore
   pane: string
   pos: TileDock
 }
@@ -40,8 +41,9 @@ export interface PaneMirror<T> {
   dir?: (tile: T) => TileDock | undefined
   /** Pane to dock against (default `workspace`) — a drop's target zone. */
   anchor?: (tile: T) => string | undefined
-  /** Center docks: the strip slot (stack before this pane id). */
-  before?: (tile: T) => null | string | undefined
+  /** Center docks: the strip slot (a pane id, or a resolver evaluated at
+   *  insertion — see DockBefore). */
+  before?: (tile: T) => DockBefore
   minWidth: string
   title: (key: string) => string
   /** Custom lead NODE for the tile's tab (rendered before the label). A live,

@@ -27,7 +27,7 @@ import { ModelMenuPanel } from '@/app/shell/model-menu-panel'
 import { ReasoningMenuPanel } from '@/app/shell/reasoning-menu-panel'
 import { formatRefValue } from '@/components/assistant-ui/directive-text'
 import { CenteredThreadSpinner } from '@/components/assistant-ui/thread/status'
-import { findGroupOfPane } from '@/components/pane-shell/tree/model'
+import { findGroupOfPane, type LayoutNode } from '@/components/pane-shell/tree/model'
 import type { TabActionsMenu, TabActionsMenuProps } from '@/components/pane-shell/tree/renderer/track-model'
 import { $layoutTree, closeTreePane, moveTreePane, setTreeGroupTabStrip } from '@/components/pane-shell/tree/store'
 import {
@@ -72,6 +72,7 @@ import {
   type SessionTile,
   sessionTileDelegate
 } from '@/store/session-states'
+import { stripSlotBefore } from '@/store/session-tile-order'
 import type { SessionInfo } from '@/types/hermes'
 
 import type { SessionDragPayload } from './composer/inline-refs'
@@ -994,6 +995,12 @@ const tileTabTarget = (storedSessionId: string): SessionTabMenuTarget => ({
   tabPaneId: `session-tile:${storedSessionId}`
 })
 
+/** The strip slot a tile re-adopts into — see `stripSlotBefore`. */
+const tileStripSlot =
+  (storedSessionId: string) =>
+  (tree: LayoutNode, groupId: string): null | string | undefined =>
+    stripSlotBefore($sessionTiles.get(), storedSessionId, tree, groupId)
+
 /** Keep pane contributions mirroring `$sessionTiles` (+ titles from
  *  `$sessions`). Tiles dock against main on the chosen edge, flex width. */
 export const watchSessionTiles = paneMirror<SessionTile>({
@@ -1011,7 +1018,7 @@ export const watchSessionTiles = paneMirror<SessionTile>({
   prefix: 'session-tile',
   dir: t => t.dir,
   anchor: t => t.anchor,
-  before: t => t.before,
+  before: t => tileStripSlot(t.storedSessionId),
   minWidth: '20rem',
   title: tileCaption,
   // The tab's status dot — the SAME primitive the sidebar row renders, keyed by

@@ -269,6 +269,13 @@ export function beginLayoutHydration(): void {
   layoutHydrating = true
 }
 
+/** True while the boot pass is still reconciling the persisted tree. Tile-order
+ *  bookkeeping skips these commits: a hydration prune is not a user edit, and
+ *  persisting its intermediate array is how a dragged tab's slot got lost. */
+export function isLayoutHydrating(): boolean {
+  return layoutHydrating
+}
+
 /** Resume share recording after hydration settles. */
 export function endLayoutHydration(): void {
   layoutHydrating = false
@@ -1395,6 +1402,14 @@ export function declareDefaultTree(tree: LayoutNode, simpleTree: LayoutNode = tr
   }
 }
 
+/** Center docks: the strip slot, either a pane id or a RESOLVER evaluated at
+ *  INSERT time. An array-ordered mirror (session tiles) can only name its slot
+ *  once the siblings adopted before it are already in the tree — capturing the
+ *  slot at registration (or, worse, persisting it from an earlier drag) is how
+ *  a re-adopted tab came back at the END of the strip instead of its place. */
+export type DockBeforeResolver = (tree: LayoutNode, groupId: string) => null | string | undefined
+export type DockBefore = DockBeforeResolver | null | string | undefined
+
 /**
  * LIVE pane adoption — a `panes` contribution that isn't in the tree yet
  * (a plugin registered after boot, incl. runtime-loaded ones) joins the
@@ -1415,13 +1430,19 @@ interface PaneDockHint {
   pane: string
   pos: DropPosition
   /** Center docks: stack BEFORE this pane id (the strip divider's slot). */
-  before?: null | string
+  before?: DockBefore
   /** Enforced dock invariant: the pane is re-homed onto this hint's anchor
    *  on EVERY boot when it isn't already in the declared relationship —
    *  no one-time token, and user placement does not exempt it. Once per
    *  adoption lifetime (per boot), so an intra-session drag sticks until the
    *  next boot. See `enforceDockedPanes`. */
   enforce?: boolean
+}
+
+/** The pane id a center dock lands before, resolved NOW against the tree the
+ *  insert is about to touch (see `DockBeforeResolver`). */
+function resolveDockBefore(before: DockBefore, tree: LayoutNode, groupId: string): null | string | undefined {
+  return typeof before === 'function' ? before(tree, groupId) : before
 }
 
 // The retired one-time dock-heal ledger (`heal: '<token>'` hints). Its guards
@@ -1502,7 +1523,7 @@ function enforceDockedPanes(
       const moved = movePaneOp(next, pane.id, {
         groupId: anchor.id,
         pos: dock.pos,
-        before: dock.before
+        before: resolveDockBefore(dock.before, next, anchor.id)
       })
 
       if (moved !== next) {
@@ -1519,7 +1540,8 @@ function enforceDockedPanes(
       continue
     }
 
-    next = insertAtGroup(without, target, pane.id, 'center', dock.before, false) ?? next
+    next =
+      insertAtGroup(without, target, pane.id, 'center', resolveDockBefore(dock.before, without, target), false) ?? next
   }
 
   return next
@@ -1593,7 +1615,7 @@ export function adoptContributedPanes(): void {
           target,
           pane.id,
           dock?.pos ?? 'center',
-          dock?.before,
+          resolveDockBefore(dock?.before, next, target),
           false,
           recalledEdgeWeights(pane.id, anchor)
         ) ?? next

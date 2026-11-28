@@ -1086,10 +1086,12 @@ describe('orderTilesByTree', () => {
     expect(orderTilesByTree(tree, [tile('b'), tile('a')])).toBeNull()
   })
 
-  it('sorts not-yet-adopted tiles after placed ones, stably', () => {
+  // A tile the tree does not place is UNRANKED, not "last": sorting it to the
+  // end of the array used to persist a dragged tab at the end of the strip.
+  it('leaves not-yet-adopted tiles in their slots', () => {
     const tree = group(['workspace', tilePane('b')])
 
-    expect(orderTilesByTree(tree, [tile('a'), tile('b'), tile('c')])).toEqual([tile('b'), tile('a'), tile('c')])
+    expect(orderTilesByTree(tree, [tile('a'), tile('b'), tile('c')])).toBeNull()
   })
 })
 
@@ -1896,11 +1898,7 @@ describe('rekeySessionTile (#98622 — pane identity across compression tip rota
 // back as a reshuffled strip on the next launch.
 describe('a strip drag keeps the replayed tab order in step with the tree', () => {
   it('re-orders the persisted tile array when a tab is dragged', () => {
-    $sessionTiles.set([
-      { storedSessionId: 'a' },
-      { storedSessionId: 'b' },
-      { storedSessionId: 'c' }
-    ])
+    $sessionTiles.set([{ storedSessionId: 'a' }, { storedSessionId: 'b' }, { storedSessionId: 'c' }])
     $layoutTree.set(
       group(['workspace', tilePane('a'), tilePane('b'), tilePane('c')], { active: 'workspace', id: 'main' })
     )
@@ -1926,5 +1924,48 @@ describe('a strip drag keeps the replayed tab order in step with the tree', () =
     $layoutTree.set(group(['workspace', tilePane('a'), tilePane('b')], { active: tilePane('b'), id: 'main' }))
 
     expect($sessionTiles.get()).toBe(before)
+  })
+
+  // Array order can't say "left of the main tab" (the workspace pane is not a
+  // tile), so that slot has to live on the tile. Without it a tab parked
+  // before main re-adopted at the END of the strip.
+  it('records a tab parked left of the main tab, and clears it when it moves away', () => {
+    $sessionTiles.set([{ storedSessionId: 'a' }, { storedSessionId: 'b' }])
+    $layoutTree.set(group(['workspace', tilePane('a'), tilePane('b')], { active: 'workspace', id: 'main' }))
+
+    // Drag b to the front of the strip (left of the main tab).
+    reorderTreePanes('main', [tilePane('b')], 0)
+
+    expect($sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['b', 'a'])
+    expect($sessionTiles.get()[0].before).toBe('workspace')
+
+    // Drag it back behind main: its neighbour is a TILE now, so the slot is
+    // implied by the array and the stale main-tab hint must go.
+    reorderTreePanes('main', [tilePane('b')], 1)
+
+    expect($sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['b', 'a'])
+    expect($sessionTiles.get()[0].before).toBeUndefined()
+  })
+
+  // Two tabs parked left of main: BOTH anchor to the main tab, so replaying
+  // them in array order rebuilds the run on the correct side of it (anchoring
+  // only the tab nearest main would leave the other appending behind it).
+  it('anchors every tab in a run parked left of the main tab', () => {
+    $sessionTiles.set([{ storedSessionId: 'a' }, { storedSessionId: 'b' }, { storedSessionId: 'c' }])
+    $layoutTree.set(
+      group(['workspace', tilePane('a'), tilePane('b'), tilePane('c')], { active: 'workspace', id: 'main' })
+    )
+
+    reorderTreePanes('main', [tilePane('c')], 0)
+    reorderTreePanes('main', [tilePane('b')], 0)
+
+    expect(findGroupOfPane($layoutTree.get()!, 'workspace')?.panes.map(id => id.replace('session-tile:', ''))).toEqual([
+      'b',
+      'c',
+      'workspace',
+      'a'
+    ])
+    expect($sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['b', 'c', 'a'])
+    expect($sessionTiles.get().map(tile => tile.before)).toEqual(['workspace', 'workspace', undefined])
   })
 })
