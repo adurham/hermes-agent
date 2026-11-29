@@ -13,6 +13,10 @@ the routing — e.g. collapsing it to a declarative ``RoleSpec`` table — is a 
 The routing precedence it implements (load-bearing, see tools/delegation_router.py):
 explicit ``model=`` -> explicit ``agent_type`` role-map -> auto-route persona pick -> auto-route
 tier->role->model -> ``delegation.model``/``by_provider`` -> parent's model.
+
+Under ``delegation.auto_route.mandatory`` the model-facing caller may not state a role or a model
+at all: ``_resolve_task_routes(..., caller="agent")`` refuses such a batch (unless the role is in
+``mandatory_allow``) before routing, and internal callers keep their deliberately-set route.
 """
 
 import logging
@@ -20,10 +24,20 @@ from typing import Any, Optional
 
 from tools.delegate_tool_config import _resolve_delegation_credentials
 from tools.delegate_tool_progress import _quiet
+from utils import is_truthy_value
 
 # Same logger name the routing code logged under before the move, so log filtering by logger
 # (``tools.delegate_tool``) keeps working for operators and for tests that assert on records.
 logger = logging.getLogger("tools.delegate_tool")
+
+# The literal agent_type meaning "auto-route this task", imported from the router (single
+# source of truth) with a literal fallback so a partially-loaded router module can never
+# break dispatch.
+try:
+    from tools.delegation_router import AUTO_AGENT_TYPE
+except Exception:  # pragma: no cover - import guard
+    logger.debug("delegate_task: delegation_router import failed; using literal 'auto'", exc_info=True)
+    AUTO_AGENT_TYPE = "auto"
 
 
 _ROLES = frozenset({"leaf", "orchestrator"})
@@ -277,7 +291,7 @@ def _resolve_role_route_creds(
     return task_creds, task_fallback_chain, role_map_model, None
 
 
-def _warn_unrouted_task(i, route, effective_task_model, auto_route_diag, roster_warnings) -> None:
+def _warn_unrouted_task(i, route, effective_task_model, auto_route_diag, roster_warnings, mandatory=False) -> None:
     """Notice for a task that stated NEITHER model= nor agent_type=: name who chose its model."""
     if route:
         decision = (
@@ -300,16 +314,116 @@ def _warn_unrouted_task(i, route, effective_task_model, auto_route_diag, roster_
         cause = _auto_route_skip_cause(auto_route_diag)
         if cause:
             decision += f" (auto-route did not run: {cause})"
-    roster_warnings.append(
-        f"Task {i}: no agent_type= and no model= were given, so the model was chosen for "
-        f"you: {decision}. To route deliberately, pass agent_type=<role> (resolved through "
-        f"delegation.model_by_role) or model=<model>; pass agent_type='auto' to opt into "
-        f"automatic routing explicitly and silence this notice."
-    )
+    if mandatory:
+        # Mandatory mode: the old "pass agent_type=/model= to route deliberately" advice
+        # would now be refused. Name the router's decision and the one allowed form.
+        roster_warnings.append(
+            f"Task {i}: no agent_type= and no model= were given, so the router chose for you: "
+            f"{decision}. {_MANDATORY_KEY} is on — do not pass a role or a model to change it, "
+            f"that is refused; pass agent_type=\"auto\" explicitly to silence this notice."
+        )
+    else:
+        roster_warnings.append(
+            f"Task {i}: no agent_type= and no model= were given, so the model was chosen for "
+            f"you: {decision}. To route deliberately, pass agent_type=<role> (resolved through "
+            f"delegation.model_by_role) or model=<model>; pass agent_type='auto' to opt into "
+            f"automatic routing explicitly and silence this notice."
+        )
     logger.info(
         "delegate_task: task %d dispatched with no agent_type= and no model=; routing decision: %s",
         i, decision,
     )
+
+
+#: ``delegation.auto_route.mandatory`` — when true, an agent-facing delegation call may
+#: not name a role or a model; the router decides. Off by default (upstream-compatible).
+_MANDATORY_KEY = "delegation.auto_route.mandatory"
+_MANDATORY_ALLOW_KEY = "delegation.auto_route.mandatory_allow"
+
+
+def _mandatory_choice_limits(cfg: Any) -> tuple[bool, frozenset[str]]:
+    """``(mandatory, allowed_roles)`` from ``delegation.auto_route.mandatory[_allow]``.
+
+    ``allowed_roles`` is the owner's escape hatch: roles named there may still be
+    requested explicitly while mandatory mode is on. Comparison is case-insensitive
+    (role names in config are lower-case, but a caller should not have to know that).
+    """
+    auto_route = cfg.get("auto_route") if isinstance(cfg, dict) else None
+    ar = auto_route if isinstance(auto_route, dict) else {}
+    if not is_truthy_value(ar.get("mandatory"), default=False):
+        return False, frozenset()
+    raw = ar.get("mandatory_allow")
+    if not isinstance(raw, (list, tuple)):
+        return True, frozenset()
+    return True, frozenset(
+        str(role).strip().lower() for role in raw
+        if isinstance(role, str) and role.strip()
+    )
+
+
+def _mandatory_refusal(offending: str) -> str:
+    """Actionable refusal for one offending role/model/provider choice."""
+    return (
+        f"Refused before any child was spawned: {_MANDATORY_KEY} is on, so the router chooses "
+        f"every child's role and model and this call may not. Offending field: {offending}. "
+        f"Retry with agent_type=\"auto\" (or omit agent_type=, model= and provider=) and let the "
+        f"router decide; a specific role may only be requested explicitly once it is listed in "
+        f"{_MANDATORY_ALLOW_KEY} in config.yaml."
+    )
+
+
+def _mandatory_choice_refusal(
+    cfg: Any, task_list: Any, *, caller: str = "internal",
+    call_level: Optional[dict[str, Any]] = None,
+) -> Optional[str]:
+    """Refusal for an explicit role/model/provider under mandatory mode, else None.
+
+    AGENT-FACING ONLY: ``caller="agent"`` is passed by the ``delegate_task`` tool entry;
+    every other caller (the continue/lifecycle path, internal ``credentials_cfg`` owners
+    such as /review) defaults to ``"internal"`` and keeps whatever route it deliberately
+    set. This is the single implementation behind both enforcement points — the tool
+    entry (early, before route resolution or live transcripts) and
+    :func:`_resolve_task_routes` (defense in depth, for any future spawn path).
+
+    ``call_level`` carries the tool's own top-level ``agent_type``/``model`` (and
+    ``provider``, should a caller-facing one ever exist). It is checked BEFORE the tasks
+    because ``delegate_task`` seeds those values onto every task, so a per-task scan
+    alone would blame task 0 for a call-level choice.
+
+    ``agent_type="auto"`` is the allowed form and is not an offence; neither is a role
+    named in ``delegation.auto_route.mandatory_allow``. An explicit ``model``/``provider``
+    is always an offence: the escape hatch is role-shaped on purpose.
+    """
+    if caller != "agent":
+        return None
+    mandatory, allowed = _mandatory_choice_limits(cfg)
+    if not mandatory:
+        return None
+
+    def _stated_offence(field: str, value: Any) -> Optional[str]:
+        """The stripped offending value, or None when this field is allowed/absent."""
+        if not isinstance(value, str) or not value.strip():
+            return None
+        stated = value.strip()
+        if field != "agent_type":
+            return stated
+        lowered = stated.lower()
+        return None if (lowered == AUTO_AGENT_TYPE or lowered in allowed) else stated
+
+    for field in ("agent_type", "model", "provider"):
+        value = call_level.get(field) if isinstance(call_level, dict) else None
+        stated = _stated_offence(field, value)
+        if stated is not None:
+            return _mandatory_refusal(f"{field}={stated!r} (call-level {field})")
+
+    for i, task in enumerate(task_list or []):
+        if not isinstance(task, dict):
+            continue
+        for field in ("agent_type", "model", "provider"):
+            stated = _stated_offence(field, task.get(field))
+            if stated is not None:
+                return _mandatory_refusal(f"{field}={stated!r} (task {i})")
+    return None
 
 
 def _route_info(route: Optional[dict[str, Any]], advisory: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -331,6 +445,7 @@ def _route_info(route: Optional[dict[str, Any]], advisory: Optional[dict[str, An
 
 def _resolve_task_routes(
     task_list, creds, *, cfg, parent_agent, top_role, roster_warnings,
+    caller: str = "internal", call_level: Optional[dict[str, Any]] = None,
 ) -> tuple[list[dict[str, Any]], Optional[str]]:
     """Per-task routing decisions for a whole batch, resolved BEFORE any child is built.
 
@@ -340,20 +455,24 @@ def _resolve_task_routes(
     resolved. Resolving every task up front is deliberate: a bad role pin on task 3 must
     refuse the WHOLE spawn, not leave children 1-2 already built and running.
 
+    ``caller`` is ``"agent"`` only for the model-facing ``delegate_task`` entry. Under
+    ``delegation.auto_route.mandatory`` that caller may not choose a role or a model
+    (unless the role is in ``mandatory_allow``), and the whole batch is refused before
+    routing — atomically, including when only one task offends. Every other caller keeps
+    the safe ``"internal"`` default and whatever route it deliberately set (the
+    continue/lifecycle path, internal ``credentials_cfg`` owners such as /review, tests).
+
     Precedence per task (load-bearing, see tools/delegation_router.py):
       explicit ``model=`` → explicit ``agent_type`` role-map → auto-route persona pick
       → auto-route tier→role→model → ``delegation.model``/``by_provider`` → parent's model
     """
+    refusal = _mandatory_choice_refusal(cfg, task_list, caller=caller, call_level=call_level)
+    if refusal:
+        return [], refusal
+    mandatory_mode = caller == "agent" and _mandatory_choice_limits(cfg)[0]
     role_model_map, role_entry_map = _load_role_maps()
     auto_route_diag: dict[str, Any] = {}
     auto_routes = _auto_route_batch(task_list, role_model_map, cfg, creds, parent_agent, auto_route_diag)
-    # The literal agent_type meaning "auto-route this task" — imported from the router
-    # (single source of truth) with a literal fallback so a partially-loaded router
-    # module can never break dispatch.
-    try:
-        from tools.delegation_router import AUTO_AGENT_TYPE
-    except Exception:
-        AUTO_AGENT_TYPE = "auto"
 
     role_creds_cache: dict[tuple, dict] = {}
     routes: list[dict[str, Any]] = []
@@ -494,7 +613,7 @@ def _resolve_task_routes(
         # got its model chosen by something the caller never named. agent_type="auto" is
         # an explicit opt-in and is deliberately exempt.
         if agent_type_omitted and task_model_explicit is None and not agent_type_is_auto:
-            _warn_unrouted_task(i, route, effective_task_model, auto_route_diag, roster_warnings)
+            _warn_unrouted_task(i, route, effective_task_model, auto_route_diag, roster_warnings, mandatory_mode)
 
         route_info = _route_info(route, advisory)
 

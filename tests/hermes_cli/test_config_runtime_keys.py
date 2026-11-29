@@ -142,6 +142,14 @@ def test_computer_use_backend_set_is_what_the_selector_reads(hermes_home, capsys
     assert configured_backend_name() == "widget-driver"
 
 
+def test_delegation_auto_route_mandatory_is_settable(hermes_home, capsys):
+    """The fork's router reads delegation.auto_route.*; DEFAULT_CONFIG omits the section."""
+    from hermes_cli.config import load_config
+
+    assert not _set_notice("delegation.auto_route.mandatory", "true", capsys)
+    assert load_config()["delegation"]["auto_route"]["mandatory"] is True
+
+
 def test_plugin_config_keys_count_only_while_the_plugin_is_enabled(hermes_home, capsys):
     _plugin(hermes_home / "plugins", "widget-plugin", ["display.widget"])
 
