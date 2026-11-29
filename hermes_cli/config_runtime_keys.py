@@ -29,6 +29,10 @@ logger = logging.getLogger(__name__)
 
 # Core-owned keys read at runtime but deliberately absent from DEFAULT_CONFIG -> their reader.
 CORE_RUNTIME_KEYS: dict[str, str] = {
+    # The fork's delegation router (tools/delegation_router.py::_auto_route_cfg):
+    # enabled/providers/tier_roles/escalate_only/classify_persona/max_chars/timeout, plus the
+    # code-enforced delegation.auto_route.mandatory[_allow] gate in tools/delegate_tool_routing.py.
+    "delegation.auto_route": "tools/delegation_router.py _auto_route_cfg()",
     "computer_use.backend": "plugins/computer_use/__init__.py configured_backend_name() (unset = cua)",
     "dashboard.kanban": "plugins/kanban/dashboard/plugin_api.py (bundled dashboard tab preferences)",
 }

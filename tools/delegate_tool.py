@@ -57,7 +57,7 @@ from tools.delegate_tool_tasks import (
 from tools.delegate_tool_tuning import pin_child_service_tier
 from tools.delegate_tool_routing import (
     _ROLES, _auto_route_batch, _auto_route_skip_cause, _build_model_roster, _guard_task_models,
-    _load_role_maps, _normalize_role, _normalize_roster_model, _persona_exists,
+    _load_role_maps, _mandatory_choice_refusal, _normalize_role, _normalize_roster_model, _persona_exists,
     _resolve_role_credentials, _resolve_role_route_creds, _resolve_task_routes,
     _route_advisory, _route_info, _warn_unrouted_task,
 )
@@ -651,10 +651,13 @@ def _build_children(
     live_deleg_id: Optional[str], live_writers: list, task_images: Optional[list[Optional[list[str]]]] = None,
     cfg: Optional[dict[str, Any]] = None, roster_warnings: Optional[list[str]] = None,
     creds: Optional[dict[str, Any]] = None, rebuild: Optional[list[dict[str, Any]]] = None,
+    caller: str = "internal", call_level: Optional[dict[str, Any]] = None,
 ) -> tuple[list[tuple], Optional[str]]:
     """Build every child on the main thread (construction is not thread-safe), each on its task's route;
     ``(children, None)`` or ``([], error)`` on an explicit-pin preflight failure. ``rebuild`` (action='continue')
-    gives per-task builder kwargs (toolsets, model, subagent_id, session_id) that replace the spawn defaults."""
+    gives per-task builder kwargs (toolsets, model, subagent_id, session_id) that replace the spawn defaults.
+    ``caller="agent"`` marks the model-facing ``delegate_task`` entry, the only caller the
+    ``delegation.auto_route.mandatory`` gate constrains."""
     from tools.delegation_live_log import wrap_progress_callback
     from tools.delegation_output_schema import append_output_contract
     # FORK: per-task role routing (agent_type role map, auto-route, per-role provider pins +
@@ -666,6 +669,7 @@ def _build_children(
     role_routes, err = _resolve_task_routes(
         task_list, creds, cfg=cfg if cfg is not None else delegate_tool_config._load_config(), parent_agent=parent_agent,
         top_role=top_role, roster_warnings=roster_warnings if roster_warnings is not None else [],
+        caller=caller, call_level=call_level,
     )
     if err:
         return [], err
@@ -755,6 +759,28 @@ def _build_children(
 
 
 
+
+
+def _gate_caller(credentials_cfg: Optional[dict[str, Any]]) -> str:
+    """Who owns a delegate_task call: ``"internal"`` for a caller passing ``credentials_cfg``
+    (/review → auxiliary.review owns its route deliberately) or ``"agent"`` for the model-facing
+    entry. Only ``"agent"`` is constrained by ``delegation.auto_route.mandatory``."""
+    return "internal" if credentials_cfg is not None else "agent"
+
+
+def _normalize_tasks_for_caller(
+    goal, context, tasks, output_schema, top_role, max_children, *,
+    cfg: dict[str, Any], caller: str, call_level: dict[str, Any],
+) -> tuple[Optional[list[dict[str, Any]]], Optional[str]]:
+    """Normalize the task list, then refuse an agent-chosen role/model under mandatory routing.
+
+    The refusal happens here — before route resolution, live transcripts or any child
+    construction — so a batch with one offending task starts nothing at all.
+    """
+    task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
+    if err:
+        return None, err
+    return task_list, _mandatory_choice_refusal(cfg, task_list, caller=caller, call_level=call_level)
 
 
 def _routes_for(task_list: list[dict[str, Any]], cfg: dict[str, Any], credentials_cfg: Optional[dict[str, Any]],
@@ -925,7 +951,11 @@ def delegate_task(
         if _role_cap is not None:
             effective_max_iter = _role_cap
     max_children = _get_max_concurrent_children()
-    task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
+    gate_caller = _gate_caller(credentials_cfg)
+    task_list, err = _normalize_tasks_for_caller(
+        goal, context, tasks, output_schema, top_role, max_children,
+        cfg=cfg, caller=gate_caller, call_level={"agent_type": agent_type, "model": model},
+    )
     if not err:
         task_schemas, err = _coerce_task_schemas(task_list, output_schema)
     if not err:
@@ -1012,6 +1042,7 @@ def delegate_task(
         task_list, task_schemas, routes, creds=creds, top_role=top_role, max_iterations=effective_max_iter,
         parent_agent=parent_agent, live_deleg_id=live_deleg_id, live_writers=live_writers, task_images=task_images,
         cfg=cfg, roster_warnings=_roster_warnings,
+        caller=gate_caller, call_level={"agent_type": agent_type, "model": model},
     )
     if err:
         return tool_error(err)

@@ -1998,6 +1998,18 @@ delegation:
   # fallback_providers:                       # Fallback chain for delegated children (same entry format as the
   #   - provider: "openrouter"                # top-level list). Pinned children use only a declared child chain;
   #     model: "deepseek/deepseek-chat"       # unpinned children inherit when unset. [] disables fallback (#65038).
+  # auto_route:                               # Classifier-based routing of delegated tasks (fork).
+  #   enabled: true                           # false = no classification; the keys below still apply.
+  #   providers: ["anthropic"]                # Providers whose sessions want auto-routing (default: anthropic).
+  #   tier_roles: {light: researcher, standard: coder, deep: system-architect}
+  #   classify_persona: true                  # Let the classifier also pick a persona (agent_type).
+  #   escalate_only: true                     # false = explicit agent_type tasks are not even classified.
+  #   mandatory: false                        # true = the AGENT MAY NOT CHOOSE: an explicit agent_type=
+  #                                           # (other than "auto"), model= or provider= refuses the whole
+  #                                           # delegation call before anything spawns; the router always
+  #                                           # decides. Internal callers (continue, /review) are exempt.
+  #   mandatory_allow: ["mid-coder"]          # Roles that may still be requested explicitly while
+  #                                           # mandatory is on (the owner's escape hatch). Default: [].
 
 # =============================================================================
 # Display
