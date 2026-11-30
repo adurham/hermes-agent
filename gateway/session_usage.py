@@ -239,11 +239,14 @@ def _account_window_gauge(provider: str) -> dict | None:
     elif session:
         window, reset_ms, used = session[0]
     elif rolled_session is not None:
-        # The session allowance just reset: its new window starts empty, and until the provider
-        # reports it there is no reset time to show. Keeping the bar on that window — rather than
-        # falling through to a fuller weekly one — is the whole point of the session-first rule.
-        return {"id": "session", "label": getattr(rolled_session, "label", "Current session"),
-                "used_bp": 0, "resets_at_ms": None, "provider": provider}
+        # The session allowance just ended and the snapshot still describes it: the provider keeps
+        # handing back the window that just finished until a fetch re-anchors it. Keep the bar on
+        # that window — never promote the weekly one — but report NOTHING rather than a fabricated
+        # 0%. A 0% with no reset is indistinguishable from a real empty window, and a status bar
+        # that caches it has no reset instant to expire it: the number stuck at 0% while the
+        # account was 16% used, until the app restarted (2026-11-30). The refresh requested above
+        # answers with the new window's real number on the next tick, usually within seconds.
+        return None
     else:
         window, reset_ms, used = max(live, key=lambda row: row[2])
     return {"id": _window_gauge_id(getattr(window, "label", "")), "label": getattr(window, "label", ""),

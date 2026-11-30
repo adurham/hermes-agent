@@ -540,12 +540,13 @@ def test_resume_snapshot_carries_the_resident_agents_own_readouts():
     assert snapshot_usage(authority, SimpleNamespace(session_id='gone'), None) is None
 
 
-def test_a_rolled_over_session_window_keeps_the_bar_on_the_session(monkeypatch):
+def test_a_rolled_over_session_window_never_fabricates_a_zero_percent(monkeypatch):
     """Claude's 5-hour window resets several times a day, and until a fetch re-anchors it the cached
-    snapshot still holds the window that just ended. Dropping it for being spent promoted the weekly
-    window onto the bar, so the one glanceable number flipped to "week 12%" the moment a fresh session
-    started. The session window is the one to keep — at 0% until the provider reports the new one — and
-    the stale snapshot must ask for a refresh rather than wait out the 15-minute staleness clock."""
+    snapshot still holds the window that just ended. That window must never be promoted to the week,
+    and it must never be reported as a 0% either: a 0 with no reset is indistinguishable from a real
+    empty window, and a status bar that caches it has no reset instant to expire it — on 2026-11-30
+    the bar sat on `Current session 0%` while the account was 16% used, until the app restarted.
+    No gauge keeps the bar on that window's last honest number instead."""
     from datetime import UTC, datetime, timedelta
 
     from agent import account_usage_cache
@@ -570,8 +571,8 @@ def test_a_rolled_over_session_window_keeps_the_bar_on_the_session(monkeypatch):
     agent._credits_state = None
     agent._fallback_activated = False
 
-    assert plan_gauge(agent) == {'id': 'session', 'label': 'Current session', 'used_bp': 0,
-                                 'resets_at_ms': None, 'provider': provider}
+    # Neither the rolled-over session window nor the weekly one: the bar keeps its last honest read.
+    assert plan_gauge(agent) is None
     assert refreshes == [[provider]]
 
     # A full window still blocks the bar whatever the session window is doing.

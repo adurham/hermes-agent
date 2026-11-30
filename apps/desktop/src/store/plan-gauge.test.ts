@@ -5,6 +5,7 @@ import {
   $planGauges,
   forgetPlanGauge,
   notePlanGauge,
+  PLACEHOLDER_TTL_MS,
   planGaugeFor,
   planGaugeSlot,
   planScopeFor,
@@ -143,6 +144,48 @@ describe('the plan allowance is an account fact', () => {
     // a moment later; with two owners (previous test) no guess is made.
     expect(planGaugeFor($planGauges.get(), scope)?.used_bp).toBe(4_200)
     expect(planGaugeFor($planGauges.get(), scope, 'claude-subscription-directsdk-experimental')?.used_bp).toBe(4_200)
+  })
+
+  it('treats a sub-second reset wobble as the same window, not a new one', () => {
+    // Claude re-derives the window's reset on every fetch: 20:10:00.068 → .226 → .243 → .343 →
+    // .505 for ONE window. Reading that as a new window rejected most observations of the window
+    // already on the bar, so the number sat a fetch or two behind the account.
+    const scope = planScopeFor('runtimeA')
+
+    notePlanGauge(scope, gauge(1_900, WINDOW_RESET + 437), 'runtimeA')
+    notePlanGauge(scope, gauge(1_200, WINDOW_RESET), 'runtimeB')
+
+    expect(planGaugeFor($planGauges.get(), scope, 'nous')?.used_bp).toBe(1_900)
+
+    // A higher reading of the same window still moves the bar forward...
+    notePlanGauge(scope, gauge(2_400, WINDOW_RESET + 120), 'runtimeB')
+    expect(planGaugeFor($planGauges.get(), scope, 'nous')?.used_bp).toBe(2_400)
+
+    // ...while a window that really moved (hours later) still wins with a lower counter.
+    notePlanGauge(scope, gauge(300, WINDOW_RESET + 5 * 3_600_000), 'runtimeA')
+    expect(planGaugeFor($planGauges.get(), scope, 'nous')?.used_bp).toBe(300)
+  })
+
+  it('drops an observation that carries no reset instead of pinning it forever', () => {
+    // A 0% with no reset cannot be told from a real empty window and has no reset to expire it: it
+    // pinned the bar at "Current session 0%" while the account was 16% used (2026-11-30).
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000_000)
+    const scope = planScopeFor('runtimeA')
+
+    notePlanGauge(scope, claudeGauge(0, null), 'runtimeA')
+    expect(planGaugeFor($planGauges.get(), scope, 'claude-subscription-directsdk-experimental')?.used_bp).toBe(0)
+
+    vi.advanceTimersByTime(PLACEHOLDER_TTL_MS + 1)
+
+    expect($planGauges.get()[planGaugeSlot(scope, 'claude-subscription-directsdk-experimental')]).toBeUndefined()
+
+    // A real window replacing it before the bound re-arms the normal reset timer.
+    notePlanGauge(scope, claudeGauge(0, null), 'runtimeA')
+    notePlanGauge(scope, claudeGauge(1_900, Date.now() + 3_600_000), 'runtimeB')
+    vi.advanceTimersByTime(PLACEHOLDER_TTL_MS + 1)
+
+    expect(planGaugeFor($planGauges.get(), scope, 'claude-subscription-directsdk-experimental')?.used_bp).toBe(1_900)
   })
 
   it('drops the slot once the allowance window it describes has reset', () => {

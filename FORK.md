@@ -412,6 +412,41 @@ one, and the no-reset form can never drag a known number backwards).
 `hermes update` or the app's Update) before the bar changes; no desktop rebuild. Until then the
 running process keeps the old selection.
 
+### Fork-only fix — 2026-11-30 (desktop/gateway): `Current session 0%` stuck while the account was 16% used
+
+**Symptom.** The bar read `Claude Subscription · Current session 0%` (no "resets in") all morning
+while claude.ai showed 16% — it never moved. Owner: "the session usage isn't updating; it says 0%
+but claude says 16%".
+
+**Root cause.** The 2026-11-19 rule below answers a rolled-over session window with a fabricated
+`used_bp: 0`, `resets_at_ms: None` until a fetch re-anchors it. That 0 is indistinguishable from a
+real empty window, and a status bar that caches it has no reset instant to expire it — so if the
+cached snapshot stays on the window that just ended (the provider keeps handing it back, and in the
+live process the 120 s refresh claim can keep failing or throttling), the fabricated 0 stays on the
+bar for the rest of the day. A `0` with no reset is a fact that can never be checked.
+
+**Fix.** The pick order is unchanged — never promote the weekly window — but the rolled-over case now
+returns **no gauge** instead of a fabricated 0%: the bar keeps the last honest number (and drops it
+when that window's own reset passes) rather than inventing a fresh one. The client store also stops
+trusting such an observation for long: a reset-less gauge is dropped after
+`PLACEHOLDER_TTL_MS` (10 min), and a reset that wobbles by < 1 s between two fetches of one window
+is the same window (`RESET_SAME_WINDOW_MS`) — a strict `after > before` used to reject roughly half
+of the observations of the window already on the bar, because Claude re-derives `resets_at` per
+fetch (observed 20:10:00.068 → .226 → .243 → .343 → .505).
+
+**Files.** `gateway/session_usage.py` (`_account_window_gauge`);
+`apps/desktop/src/store/plan-gauge.ts` (+ `.test.ts`); tests
+`tests/gateway/test_local_viewer_usage.py::test_a_rolled_over_session_window_never_fabricates_a_zero_percent`,
+`plan-gauge.test.ts::treats a sub-second reset wobble…`, `::drops an observation that carries no reset…`.
+
+**Evidence.** 22 passed in `tests/gateway/test_local_viewer_usage.py`; 12 passed in
+`plan-gauge.test.ts`. Live: `/api/model/options` on the running serve reported the account's real
+`Current session` 18–19% / `Current week` 27% throughout, so the account-usage cache was healthy —
+it was the gauge, not the fetch, that was lying.
+
+**Deploy.** Gateway-side only for the gauge (`hermes-desktop-serve` restart); the client half needs
+the renderer rebuilt with the app's normal build.
+
 ### Fork-only fix — 2026-11-19 (empty-response ladder): thinking-only retries were byte-identical replays
 
 **Symptom.** A long `claude-sonnet-5-5` / `xhigh` turn (~137K context) committed a change, then

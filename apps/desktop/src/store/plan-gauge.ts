@@ -82,6 +82,20 @@ export function planGaugeFor(
 
 const isFull = (gauge: PlanGauge): boolean => gauge.used_bp >= 10_000
 
+/** Two reset instants this close are the SAME window. The provider re-derives the window's reset on
+ *  every fetch, and the sub-second part moves by a few hundred ms between two reads of one window
+ *  (observed: 20:10:00.068 → .226 → .243 → .343 → .505). A strict `after > before` read that wobble
+ *  as a new window and REJECTED roughly half of the observations of the window already on the bar,
+ *  so the number sat a fetch or two behind. */
+const RESET_SAME_WINDOW_MS = 1_000
+
+/** How long an observation with NO reset instant may stand. It is a transitional fact (the
+ *  provider has not reported the new window yet), and a 0% one is indistinguishable from a real
+ *  empty window on screen; without a reset there is nothing to expire it, so one of these used to
+ *  pin the bar at 0% while the account was 16% used. Past this bound the slot is dropped and the
+ *  bar shows nothing rather than a number that cannot be checked. */
+export const PLACEHOLDER_TTL_MS = 10 * 60_000
+
 /**
  * Whether `next` may displace `previous`. Within one window (same reset instant) only a HIGHER
  * used_bp moves the number: usage accrues monotonically, so a session resumed from an older
@@ -111,6 +125,10 @@ function supersedes(previous: PlanGauge, next: PlanGauge): boolean {
   }
 
   if (before !== after) {
+    if (before !== null && after !== null && Math.abs(after - before) <= RESET_SAME_WINDOW_MS) {
+      return next.used_bp > previous.used_bp
+    }
+
     return after !== null && (before === null || after > before)
   }
 
@@ -155,6 +173,11 @@ function armExpiry(slotKey: string, gauge: PlanGauge): void {
   const reset = gauge.resets_at_ms
 
   if (typeof reset !== 'number' || reset <= 0) {
+    // No reset to expire it: arm the placeholder bound instead, on THIS observation (`at`), so a
+    // real window that replaces it clears the timer like any other.
+    const observedAt = $planGauges.get()[slotKey]?.at
+    expiryTimers.set(slotKey, setTimeout(() => expirePlaceholder(slotKey, observedAt), PLACEHOLDER_TTL_MS))
+
     return
   }
 
@@ -170,6 +193,24 @@ function armExpiry(slotKey: string, gauge: PlanGauge): void {
     slotKey,
     setTimeout(() => expireSlot(slotKey), Math.min(delay + 1_000, MAX_TIMER_MS))
   )
+}
+
+/** The placeholder bound fired: drop the slot only if it still holds the same reset-less observation. */
+function expirePlaceholder(slotKey: string, observedAt: number | undefined): void {
+  expiryTimers.delete(slotKey)
+  const current = $planGauges.get()[slotKey]
+
+  if (!current || current.at !== observedAt) {
+    return
+  }
+
+  const reset = current.gauge.resets_at_ms
+
+  if (typeof reset === 'number' && reset > 0) {
+    return
+  }
+
+  forgetSlot(slotKey)
 }
 
 /** A timer fired: drop the slot if the CURRENT observation's window has ended, else re-arm (the cap). */
