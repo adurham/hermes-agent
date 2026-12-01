@@ -215,6 +215,14 @@ def _entry_model(value: Any) -> str:
     return ""
 
 
+def _entry_provider(value: Any) -> str:
+    """Provider declared by a dict-form ``model_by_role`` entry, else ""."""
+    if isinstance(value, dict):
+        provider = value.get("provider")
+        return provider if isinstance(provider, str) else ""
+    return ""
+
+
 def _persona_catalog(role_model_map: dict[str, Any]) -> list[tuple[str, str, str]]:
     """Return ``(name, category, description)`` tuples for classifiable personas.
 
@@ -510,6 +518,7 @@ def _full_route(
     role: str,
     model: str,
     persona_names: set[str],
+    role_model_map: Optional[dict[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
     """Full tier→role→model route for a pending task, or None when its role is unmapped."""
     if not model:
@@ -526,11 +535,27 @@ def _full_route(
         "role": role,
         "reason": reason,
     }
+    logger.info(
+        "delegation auto-route: task %s tier=%s role=%s model=%s",
+        idx, tier, role, model,
+    )
     # Validate the persona pick against the actual catalog offered —
     # a hallucinated/unrecognized name is dropped, never passed
     # through blindly (falls back to tier/model-only routing).
     if agent_type and agent_type in persona_names:
         route["agent_type"] = agent_type
+        # A persona is a role: it carries its own model and provider. Without
+        # this the pick only injected a prompt while the tier role's model did
+        # the work — so a persona pinned to a local endpoint was never honoured.
+        if role_model_map:
+            persona_entry = role_model_map.get(agent_type)
+            persona_model = _entry_model(persona_entry)
+            if persona_model:
+                route["model"] = persona_model
+                persona_provider = _entry_provider(persona_entry)
+                if persona_provider:
+                    route["provider"] = persona_provider
+                route["reason"] = f"{reason} [persona {agent_type}]"
     elif agent_type:
         logger.debug(
             "delegation auto-route: task %s classifier picked unknown "
@@ -597,6 +622,7 @@ def route_task_models(
         produces no entry at all.
     """
     def _skip(reason: str, **extra: Any) -> dict[int, dict[str, Any]]:
+        logger.debug("delegation auto-route skipped: %s %s", reason, extra or "")
         if diagnostics is not None:
             diagnostics.clear()
             diagnostics.update({"skipped": reason, **extra})
@@ -677,7 +703,7 @@ def route_task_models(
                     role_model_map, _anthropic_ranks, _local_ranks,
                 )
             elif idx in pending:  # else: classifier hallucinated an index
-                entry = _full_route(idx, tier, reason, agent_type, role, model, persona_names)
+                entry = _full_route(idx, tier, reason, agent_type, role, model, persona_names, role_model_map)
             else:
                 entry = None
             if entry is not None:
