@@ -44,6 +44,7 @@ logs_router = APIRouter()
 _collect_profile_gateway_topology_cached = late("_collect_profile_gateway_topology_cached", "hermes_cli.web_server_gateway")
 _config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_profiles")
 _dashboard_local_update_managed_externally = late("_dashboard_local_update_managed_externally", "hermes_cli.web_server_files")
+_default_hermes_root_is_opt_data = late("_default_hermes_root_is_opt_data", "hermes_cli.web_server_files")
 _load_configured_gateway_platforms = late("_load_configured_gateway_platforms", "hermes_cli.web_server_gateway")
 _probe_gateway_health = late("_probe_gateway_health", "hermes_cli.web_server_gateway")
 _require_token = late("_require_token")
@@ -121,21 +122,17 @@ async def get_ssh_ownership(request: Request):
 
 
 @router.get("/api/health")
-async def get_health(request: Request):
+async def get_health():
     """Lightweight process liveness for desktop/backend readiness probes.
 
     ``commit`` is the code this process BOOTED from (``get_version_info`` is cached at
     ``web_server`` import): Desktop refuses to attach to a backend whose commit differs from
-    its checkout, so a serve that outlived ``hermes update`` is never re-adopted. On the
-    gateway's private listener a caller without a credential gets liveness only, as on
-    ``/api/status``; Desktop's ticketed version read there keeps the full body.
+    its checkout, so a serve that outlived ``hermes update`` is never re-adopted.
     """
-    auth_required = bool(getattr(app.state, "auth_required", False))
-    if await _gateway_caller_uncredentialed(request):
-        return {"ok": True, "auth_required": auth_required}
     info = get_version_info()
     return {"ok": True, "version": info.base_version, "displayVersion": info.display_version,
-            "commit": info.commit, "auth_required": auth_required}
+            "commit": info.commit,
+            "auth_required": bool(getattr(app.state, "auth_required", False))}
 
 
 @router.get("/api/host/identity")
@@ -199,15 +196,19 @@ async def post_health_retirement(request: Request):
     return getattr(retirement, action)(token)
 
 
-# Profile segment mirrors hermes_cli.profiles._PROFILE_ID_RE. Platform segment mirrors the
-# Platform enum's normalized values: built-in members plus plugin directory names
-# (lowercased), which allow hyphens as well as underscores (e.g. ``reviewer:foo-bar``).
-_PROFILE_PLATFORM_STATUS_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$")
+# Platform segment mirrors the Platform enum's normalized values: built-in members plus plugin
+# directory names (lowercased), which allow hyphens as well as underscores (``reviewer:foo-bar``).
+_STATUS_KEY_PLATFORM_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
 def _is_profile_platform_status_key(key: object) -> bool:
     """Accept only the runner's public ``<profile>:<platform>`` key grammar."""
-    return isinstance(key, str) and bool(_PROFILE_PLATFORM_STATUS_KEY_RE.fullmatch(key))
+    from hermes_constants import PROFILE_ID_RE
+
+    if not isinstance(key, str):
+        return False
+    profile, sep, platform = key.partition(":")
+    return bool(sep and PROFILE_ID_RE.fullmatch(profile) and _STATUS_KEY_PLATFORM_RE.fullmatch(platform))
 
 
 def _status_platform_key_allowed(key: object, configured: set[str] | None) -> bool:
@@ -511,6 +512,34 @@ def _status_local_reads() -> dict[str, Any]:
             "nous_session_valid": _nous_session_validity()}
 
 
+#: What the Portal stamps on every agent it runs (``HERMES_HOSTING``).
+_NOUS_CLOUD_HOSTING = "nous_cloud"
+
+
+def _hosted_webapp_move() -> Optional[dict[str, Optional[str]]]:
+    """Where a Hermes Cloud agent's dashboard is moving: the Webapp's ``state`` and, once the
+    gateway serves it, its public ``url``. None anywhere else.
+
+    ``ready`` is the gateway serving the Webapp its config asks for, ``starting`` one still coming
+    up or not yet restarted onto that config, ``down`` one that is stopped or cannot serve it, and
+    ``not_available`` an agent whose Webapp the Portal has not turned on. Cloud is the Portal's own
+    stamp, or the hosted ``/opt/data`` layout with the Webapp the Portal seeds: the Docker image
+    shares that layout, so there the layout alone says nothing."""
+    # health: allow HX002 -- read-only deployment stamp the Portal sets on its agents, not a setting; DigitalOcean agents keep their home outside /opt/data, so nothing else marks them
+    stamped = os.environ.get("HERMES_HOSTING", "").strip() == _NOUS_CLOUD_HOSTING
+    if not stamped and not _default_hermes_root_is_opt_data():
+        return None
+    from hermes_cli import webapp_access
+    access = webapp_access.access_status()
+    url = access["public_url"] or None
+    if not access["enabled"] or not url:
+        return {"state": "not_available", "url": None} if stamped else None
+    if webapp_access.serves_config(access):
+        return {"state": "ready", "url": url}
+    coming_up = access["gateway"].get("state") in ("starting", "serving")
+    return {"state": "starting" if coming_up else "down", "url": None}
+
+
 def _fts_rebuild_status() -> Optional[dict[str, Any]]:
     """Deferred FTS rebuild progress of this home's state.db (read-only open), or None."""
     from persistence_assembly import open_persistence_reader, profile_scope, store_exists
@@ -535,32 +564,16 @@ _WEBAPP_SIGNED_OUT_STATUS_KEYS = frozenset({
     "auth_required", "auth_providers", "auth_flows"})
 
 
-#: What the gateway's private listener for native clients answers a caller that sent no credential
-#: its other routes accept: liveness and the auth shape, nothing else. Native clients send a ticket
-#: on every request (Desktop's ``fetchJson``), so they get the full body; any other local process
-#: (any OS user on the host) gets no version, host paths, PID, install id or profile names.
-_GATEWAY_UNAUTHENTICATED_STATUS_KEYS = frozenset({
-    "gateway_running", "gateway_state", "overall", "auth_required", "auth_providers", "auth_flows"})
-
-
-async def _status_caller_verified(request: Optional[Request]) -> bool:
-    """True when this request carries a credential the listener's gated routes would accept (a
-    native ticket, a hosted grant, a sign-in session, or the session token). Public paths skip
-    both auth gates, so nothing has verified one yet. A fault in the session check reads as no
-    session: a public liveness probe answers the trimmed body, never a 500. ``None`` is an
-    in-process caller, not a network one."""
+async def _status_caller_verified(request: Request) -> bool:
+    """True when the caller carries a credential the auth gate would accept on a gated route
+    (session cookie/bearer, native principal, or the loopback session token). ``/api/status`` is
+    public, so the gate never verified one. ``None`` is an in-process caller, not a network one."""
+    from hermes_cli.web_server import _require_token
     if request is None:
         return True
-    from hermes_cli.web_server import _require_token
-    if getattr(request.app.state, "auth_required", False) \
-            and getattr(request.state, "session", None) is None:
+    if getattr(request.app.state, "auth_required", False) and getattr(request.state, "session", None) is None:
         from hermes_cli.dashboard_auth.middleware import peek_session
-        try:
-            request.state.session = await run_in_threadpool(peek_session, request)
-        except Exception:  # health: allow BLE001 -- a fault reads as "not signed in", not a 500
-            _log.debug("public status: session check failed; caller read as uncredentialed",
-                       exc_info=True)
-            request.state.session = None
+        request.state.session = await run_in_threadpool(peek_session, request)
     try:
         _require_token(request)
     except HTTPException:
@@ -568,30 +581,11 @@ async def _status_caller_verified(request: Optional[Request]) -> bool:
     return True
 
 
-async def _status_unauthenticated_keys(request: Request, *, verified: Optional[bool] = None) -> Optional[frozenset]:
-    """The allowlist this caller's public ``/api/status`` body is cut to, or None for the full
-    body: the Webapp behind its sign-in gate and the gateway's private listener trim a caller
-    without a credential; the standalone dashboard keeps its public body."""
+def _webapp_caller_signed_out(request: Request, verified: bool) -> bool:
+    """True when this request reached the gateway's Webapp behind its sign-in gate unverified."""
     from hermes_cli.web_server_surface import surface
-    if request is None:  # awaited in-process
-        return None
-    serving = surface(request.app.state)
-    if serving == "webapp" and getattr(request.app.state, "auth_required", False):
-        allowed = _WEBAPP_SIGNED_OUT_STATUS_KEYS
-    elif serving == "gateway":
-        allowed = _GATEWAY_UNAUTHENTICATED_STATUS_KEYS
-    else:
-        return None
-    if verified is None:
-        verified = await _status_caller_verified(request)
-    return None if verified else allowed
-
-
-async def _gateway_caller_uncredentialed(request: Optional[Request]) -> bool:
-    """True for a request on the gateway's private listener that carries no credential."""
-    from hermes_cli.web_server_surface import surface
-    return request is not None and surface(request.app.state) == "gateway" \
-        and not await _status_caller_verified(request)
+    return (not verified and surface(request.app.state) == "webapp"
+            and bool(getattr(request.app.state, "auth_required", False)))
 
 
 @router.get("/api/status")
@@ -599,8 +593,6 @@ async def get_status(profile: Optional[str] = None,
                      request: Request = None):  # type: ignore[assignment]  # None when awaited in-process
     """Public machine-level liveness probe (``PUBLIC_API_PATHS``): version, gateway state,
     active session count and the auth-gate shape — no bodies, no session content, no secrets.
-    A caller without a credential gets an allowlisted subset on the Webapp behind its sign-in
-    gate and on the gateway's private listener (``_status_unauthenticated_keys``).
 
     ``?profile=`` (dashboard management switcher) uses the config-only contextvar scope, NOT
     _profile_scope: this handler awaits the remote health probe, and _profile_scope holds a
@@ -608,10 +600,10 @@ async def get_status(profile: Optional[str] = None,
     """
     from hermes_cli.web_server import _GATEWAY_HEALTH_URL
     verified = await _status_caller_verified(request)
-    signed_out_keys = await _status_unauthenticated_keys(request, verified=verified)
+    signed_out = _webapp_caller_signed_out(request, verified)
     status_scope = None
     # A signed-out caller's ``?profile=`` is ignored: an unknown name's 404 would tell it which exist.
-    requested_profile = "" if signed_out_keys is not None else (profile or "").strip()
+    requested_profile = "" if signed_out else (profile or "").strip()
     profile_dir: Optional[Path] = None
     if requested_profile and requested_profile.lower() != "current":
         profile_dir = _resolve_profile_dir(requested_profile)
@@ -702,13 +694,23 @@ async def get_status(profile: Optional[str] = None,
                 "env_path": str(get_env_path()), "gateway_pid": gateway["gateway_pid"],
                 "gateway_health_url": _GATEWAY_HEALTH_URL, "gateways": topology["gateways"]})
 
-        # Upstream's field-level redaction (#90700) applies to every unverified caller, the
-        # standalone dashboard included: it keeps its public body (no allowlist), but never the
-        # adapters' free-text diagnostics.
+        # The standalone dashboard of a Hermes Cloud agent is being replaced by its Webapp: a
+        # signed-in caller there gets the Webapp's state and, once it serves, the address to move to
+        # (the SPA's "dashboard is moving" modal). Never on a loopback bind, and never from the
+        # Webapp itself. Asked only for such a caller: it queries the gateway, which the anonymous
+        # health probes must not pay for.
+        from hermes_cli.web_server_surface import surface
+        if (verified and auth["auth_required"] and request is not None
+                and surface(request.app.state) == "dashboard"):
+            if move := await run_in_threadpool(_hosted_webapp_move):
+                status["webapp_state"] = move["state"]
+                if move["url"]:
+                    status["webapp_url"] = move["url"]
+
         if not verified:
             redact_status_for_unverified(status)
-        if signed_out_keys is not None:
-            return {key: value for key, value in status.items() if key in signed_out_keys}
+        if signed_out:
+            return {key: value for key, value in status.items() if key in _WEBAPP_SIGNED_OUT_STATUS_KEYS}
         return status
     finally:
         if status_scope is not None:

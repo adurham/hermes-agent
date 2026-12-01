@@ -218,14 +218,14 @@ describe('useMessageStream composed with the real useSessionStateCache', () => {
     render(<ComposedHarness />)
     expect(appendAssistantDelta).not.toBeNull()
 
-    // Mid-turn state: busy keeps subsequent view syncs on the deferred rAF
-    // path (terminal/needing-input states flush synchronously instead). This
-    // seed is the session's FIRST paint — a session switch — so the cache
-    // flushes it synchronously (no rAF) and the flush below starts clean.
+    // Mid-turn state: busy keeps the view sync on the deferred rAF path
+    // (terminal/needing-input states flush synchronously instead).
     act(() => {
       cache!.updateSessionState(SID, state => ({ ...state, busy: true }))
     })
-    expect(rafCallbacks).toHaveLength(0)
+    expect(rafCallbacks).toHaveLength(1)
+    // Drain the seed's own view-sync rAF so the flush below starts clean.
+    act(() => rafCallbacks.shift()!(now))
 
     act(() => appendAssistantDelta!(SID, 'first'))
     await act(async () => {
@@ -309,44 +309,35 @@ describe('useMessageStream composed with the real useSessionStateCache', () => {
       appendAssistantDelta!(SID, 'first')
     })
 
-    // The fork's floor is 200 ms while the window is unfocused (100 ms focused;
-    // see streamDeltaFlushFloorMs), so a delta arriving inside the floor waits
-    // for its wake-up. Every `now` below lands past the floor: the point here
-    // is that the DELTA is the delivery point, not the parked timer.
-    now = 250
+    now = 41
     act(() => appendAssistantDelta!(SID, ' second'))
     expect(cachedText()).toBe('first second')
     expect(readInFlightTurnJournal(storedId)).toBeNull()
 
     // Neither timer nor rAF callbacks run. Data delivery must carry progress
     // through both production buffers, not just journal an empty cached tail.
-    // Below the floor again (50 ms after the last paint, unfocused floor is
-    // 200 ms): the delta is queued and nothing reaches the cache. This is the
-    // fork's contract — an unfocused window does not repaint per token.
-    now = 300
+    now = 401
     act(() => appendAssistantDelta!(SID, ' third'))
-    expect(cachedText()).toBe('first second')
-
-    now = 550
+    now = 402
     act(() => appendAssistantDelta!(SID, ' fourth'))
-    expect(cachedText()).toBe('first second third fourth')
     const recovered = recoverInFlightTurnJournal(storedId, [prompt])
     expect(recovered.applied).toBe(true)
     expect(recovered.messages.at(-1)?.parts).toEqual([
       expect.objectContaining({ type: 'text', text: 'first second third fourth' })
     ])
+    expect(publishedText()).toBe('')
+
     // A session switch must not strand the old session's final quiet chunk.
-    now = 1000
+    now = 410
     act(() => appendAssistantDelta!(SID, ' quiet'))
     cache!.activeSessionIdRef.current = 'another-session'
-    // An off-screen pane's floor is the max flush gap; land past it so the
-    // switch's final chunk is delivered by the delta, as above.
-    now = 6000
+    now = 450
     act(() => appendAssistantDelta!(SID, ' tail'))
     expect(cachedText()).toBe('first second third fourth quiet tail')
     act(() => vi.advanceTimersByTime(400))
     expect(readInFlightTurnJournal(storedId)?.messages.at(-1)?.parts).toEqual([
       expect.objectContaining({ type: 'text', text: 'first second third fourth quiet tail' })
     ])
+    expect(publishedText()).toBe('')
   })
 })

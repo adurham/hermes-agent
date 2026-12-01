@@ -31,7 +31,9 @@ import {
   stripGeneratedImageEchoes
 } from '@/lib/generated-images'
 import { scheduleStreamWork } from '@/lib/stream-work-clock'
+import { anySttLeaseActive } from '@/lib/stt-lease'
 import { isTodoToolName, nextTodosFromToolEvent, parseTodoRevision } from '@/lib/todos'
+import { anyTtsLeaseActive } from '@/lib/tts-lease'
 import { turnDoneNotificationBody } from '@/lib/turn-done-notification-body'
 import type { ScopedServerRequest } from '@/store/gateway'
 import { dispatchNativeNotification } from '@/store/native-notifications'
@@ -41,6 +43,9 @@ import { registerStreamDeltaFlush } from '@/store/stream-delta-flush'
 import { upsertSubagent } from '@/store/subagents'
 import { $todosBySession, setSessionTodos } from '@/store/todos'
 import { broadcastTranscriptChanged } from '@/store/transcript-sync'
+import { $voicePlayback } from '@/store/voice-playback'
+import { $autoSpeakReplies } from '@/store/voice-prefs'
+import { $voiceStreamPaintOwners } from '@/store/voice-stream-paint'
 
 import type { ClientSessionState } from '../../../types'
 
@@ -54,17 +59,9 @@ import { terminalCompletionState } from './completion-terminal-state'
 import { useGatewayEventHandler } from './gateway-event'
 import { handleServerRequest as dispatchServerRequest } from './gateway-event/server-requests'
 import { bindReceiptUserRows } from './receipt-user-rows'
-import { currentResponseParts, mergeCurrentResponseText, replaceDraftResponseText } from './response-parts'
+import { currentResponseParts, mergeCurrentResponseText } from './response-parts'
 import { admitSegmentDelta, admitSegmentSeal, type SegmentCursor, type SegmentStamp } from './segment-identity'
-import { streamSessionPaneVisibility, subscribeStreamPaneVisibility } from './session-pane-visibility'
-import {
-  completionErrorText,
-  delegateTaskPayloads,
-  MAX_STREAM_FLUSH_GAP_MS,
-  streamDeltaFlushFloorForVisibility,
-  streamDeltaFlushFloorMs,
-  type StreamPaneVisibility
-} from './utils'
+import { completionErrorText, delegateTaskPayloads, streamFlushFloor } from './utils'
 
 interface MessageStreamOptions {
   activeGatewayProfile?: string
@@ -81,7 +78,8 @@ interface MessageStreamOptions {
   updateSessionState: (
     sessionId: string,
     updater: (state: ClientSessionState) => ClientSessionState,
-    storedSessionId?: string | null
+    storedSessionId?: string | null,
+    liveDelta?: boolean
   ) => ClientSessionState
 }
 
@@ -99,6 +97,15 @@ interface QueuedStreamDelta {
 let streamMessageSeq = 0
 
 const nextStreamMessageId = (prefix: string) => `${prefix}-${Date.now()}-${++streamMessageSeq}`
+
+function streamMessageIndex(messages: readonly ChatMessage[], streamId: string): number {
+  // Live output almost always owns the tail; late tool events may own a sealed row.
+  const tailIndex = messages.length - 1
+
+  return tailIndex >= 0 && messages[tailIndex].id === streamId
+    ? tailIndex
+    : messages.findIndex(message => message.id === streamId)
+}
 
 /**
  * A sealed stream can lose a few characters while the authoritative final
@@ -191,73 +198,88 @@ export function useMessageStream({
       occurredAt = Date.now() / 1000
     ) => {
       const apply = () => {
-        updateSessionState(sessionId, state => {
-          // After a stop, drop any late deltas / tool events for the
-          // cancelled turn so they don't keep growing the (now finalized)
-          // assistant bubble or, worse, seed a brand-new bubble that
-          // appears to belong to the next user message.
-          if (state.interrupted || opts.skip?.(state)) {
-            return state
-          }
+        updateSessionState(
+          sessionId,
+          state => {
+            // After a stop, drop any late deltas / tool events for the
+            // cancelled turn so they don't keep growing the (now finalized)
+            // assistant bubble or, worse, seed a brand-new bubble that
+            // appears to belong to the next user message.
+            if (state.interrupted || opts.skip?.(state)) {
+              return state
+            }
 
-          const reconciledId = opts.eventTarget?.(state) ?? null
-          const streamId = reconciledId ?? state.streamId ?? nextStreamMessageId('assistant-stream')
-          // The event landed on a bubble that is NOT the live stream (sealed
-          // by interim commentary, a mid-turn user message, or turn settle).
-          // It is a patch to history: the bubble keeps its own pending bit
-          // and the turn's stream bookkeeping is neither consulted nor changed.
-          const patchesSealedBubble = reconciledId !== null && reconciledId !== state.streamId
-          const groupId = state.pendingBranchGroup ?? undefined
-          const prev = state.messages
-          let nextMessages: ChatMessage[]
+            const reconciledId = opts.eventTarget?.(state) ?? null
+            const streamId = reconciledId ?? state.streamId ?? nextStreamMessageId('assistant-stream')
+            // The event landed on a bubble that is NOT the live stream (sealed
+            // by interim commentary, a mid-turn user message, or turn settle).
+            // It is a patch to history: the bubble keeps its own pending bit
+            // and the turn's stream bookkeeping is neither consulted nor changed.
+            const patchesSealedBubble = reconciledId !== null && reconciledId !== state.streamId
+            const groupId = state.pendingBranchGroup ?? undefined
+            const prev = state.messages
+            let nextMessages: ChatMessage[]
 
-          if (!prev.some(m => m.id === streamId)) {
-            nextMessages = [
-              ...prev,
-              {
-                id: streamId,
-                role: 'assistant',
-                parts: seed(),
-                timestamp: occurredAt,
-                pending: true,
-                branchGroupId: groupId
-              }
-            ]
-          } else {
-            nextMessages = prev.map(m => {
-              if (m.id !== streamId) {
-                return m
-              }
+            // Copy the transcript once and patch only the owning row.
+            const streamIndex = streamMessageIndex(prev, streamId)
 
-              const patched = { ...m, parts: transform(m.parts, m) }
+            if (streamIndex === -1) {
+              nextMessages = [
+                ...prev,
+                {
+                  id: streamId,
+                  role: 'assistant',
+                  parts: seed(),
+                  timestamp: occurredAt,
+                  pending: true,
+                  branchGroupId: groupId
+                }
+              ]
+            } else {
+              const message = prev[streamIndex]
+              const parts = transform(message.parts, message)
+              const patched = { ...message, parts }
 
               // A bubble a steer sealed stays pending only while its own tools run.
-              return {
-                ...patched,
-                pending: patchesSealedBubble
-                  ? Boolean(m.pending) && hasUnresolvedToolCall(patched)
-                  : opts.pending
-                    ? opts.pending(m)
-                    : true
+              const pending = patchesSealedBubble
+                ? Boolean(message.pending) && hasUnresolvedToolCall(patched)
+                : opts.pending
+                  ? opts.pending(message)
+                  : true
+
+              // A no-op event (e.g. a reasoning replace that lands after answer
+              // text) must not publish a fresh transcript: the live view path
+              // compares rows by reference, so a new wrapper would repaint.
+              const turnUnchanged =
+                patchesSealedBubble ||
+                (state.streamId === streamId && state.sawAssistantPayload && !state.awaitingResponse)
+
+              if (parts === message.parts && pending === Boolean(message.pending) && turnUnchanged) {
+                return state
               }
-            })
-          }
 
-          if (patchesSealedBubble) {
-            // Later deltas must not append into the bubble the late event
-            // just updated, and a late event from an earlier phase must not
-            // clear the wait state of the turn now in flight.
-            return { ...state, messages: nextMessages }
-          }
+              nextMessages = prev.slice()
+              nextMessages[streamIndex] = { ...patched, pending }
+            }
 
-          return {
-            ...state,
-            messages: nextMessages,
-            streamId,
-            sawAssistantPayload: true,
-            awaitingResponse: false
-          }
-        })
+            if (patchesSealedBubble) {
+              // Later deltas must not append into the bubble the late event
+              // just updated, and a late event from an earlier phase must not
+              // clear the wait state of the turn now in flight.
+              return { ...state, messages: nextMessages }
+            }
+
+            return {
+              ...state,
+              messages: nextMessages,
+              streamId,
+              sawAssistantPayload: true,
+              awaitingResponse: false
+            }
+          },
+          undefined,
+          true
+        )
       }
 
       apply()
@@ -307,10 +329,6 @@ export function useMessageStream({
 
   const queuedDeltasRef = useRef<Map<string, QueuedStreamDelta[]>>(new Map())
   const flushHandleRef = useRef<(() => void) | null>(null)
-  // Absolute time (performance.now clock) the armed wake-up is meant to fire at,
-  // so a newly queued session due SOONER can re-arm it instead of inheriting a
-  // parked session's later wake-up.
-  const flushDeadlineRef = useRef<number | null>(null)
   const lastFlushAtRef = useRef<number>(0)
   // What the previous flush cost on the main thread — drives the adaptive
   // flush floor in scheduleDeltaFlush so multi-stream load yields to input.
@@ -318,11 +336,6 @@ export function useMessageStream({
   // The pending commit-cost measurement rAF, so a newer flush (or unmount)
   // can cancel it instead of letting parked callbacks pile up while hidden.
   const measureRafRef = useRef<number | null>(null)
-  // When each session's queue was last drained. A session whose chat surface
-  // is off screen is only allowed to paint once per
-  // STREAM_DELTA_FLUSH_HIDDEN_PANE_MS, so the scheduler needs a per-session
-  // clock — the global `lastFlushAtRef` says when ANY session painted.
-  const lastSessionFlushAtRef = useRef<Map<string, number>>(new Map())
   const nativeSubagentSessionsRef = useRef<Set<string>>(new Set())
   // Turns that auto-compacted: skip post-turn hydrate so live scrollback survives.
   const compactedTurnRef = useRef<Set<string>>(new Set())
@@ -333,70 +346,35 @@ export function useMessageStream({
   // relocating the SAME session (follow it) from a session switch (don't yank).
   const lastCwdInfoSessionRef = useRef<null | string>(null)
 
-  // Drain ONE session's queued bytes into the store. Split out of
-  // flushQueuedDeltas so the scheduler can paint only the sessions that are
-  // due and leave an off-screen one queued for its own later tick.
-  const drainSessionDeltas = useCallback(
-    (id: string) => {
-      const queue = queuedDeltasRef.current
-      const queued = queue.get(id)
-
-      if (!queued) {
-        return
-      }
-
-      queue.delete(id)
-      lastSessionFlushAtRef.current.set(id, performance.now())
-
-      const applyQueued = (parts: ChatMessagePart[]) =>
-        queued.reduce(
-          (next, delta) =>
-            delta.type === 'assistant'
-              ? dedupeGeneratedImageEchoesInParts(
-                  appendAssistantTextPart(next, delta.text, delta.occurredAt, delta.offset)
-                )
-              : appendReasoningPart(next, delta.text, delta.occurredAt),
-          parts
-        )
-
-      mutateStream(id, applyQueued, () => applyQueued([]), {}, queued[0]?.occurredAt)
-    },
-    [mutateStream]
-  )
-
-  // FORCED drain — every caller outside the scheduler (event seals, steers,
-  // focus/visibility handlers, unmount) means "these bytes must land NOW",
-  // so this path never applies the off-screen floor.
   const flushQueuedDeltas = useCallback(
     (sessionId?: string) => {
-      const ids = sessionId ? [sessionId] : [...queuedDeltasRef.current.keys()]
+      const queue = queuedDeltasRef.current
+      const ids = sessionId ? [sessionId] : [...queue.keys()]
 
       for (const id of ids) {
-        drainSessionDeltas(id)
+        const queued = queue.get(id)
+
+        if (!queued) {
+          continue
+        }
+
+        queue.delete(id)
+
+        const applyQueued = (parts: ChatMessagePart[]) =>
+          queued.reduce(
+            (next, delta) =>
+              delta.type === 'assistant'
+                ? dedupeGeneratedImageEchoesInParts(
+                    appendAssistantTextPart(next, delta.text, delta.occurredAt, delta.offset)
+                  )
+                : appendReasoningPart(next, delta.text, delta.occurredAt),
+            parts
+          )
+
+        mutateStream(id, applyQueued, () => applyQueued([]), {}, queued[0]?.occurredAt)
       }
     },
-    [drainSessionDeltas]
-  )
-
-  /** Which pane — if any — is showing this session right now. */
-  const sessionPaneVisibility = useCallback(
-    (sessionId: string): StreamPaneVisibility =>
-      streamSessionPaneVisibility(sessionId, activeSessionIdRef.current),
-    [activeSessionIdRef]
-  )
-
-  /** The floor this session's queue must respect, given its pane's visibility. */
-  const sessionFlushFloor = useCallback(
-    (sessionId: string) => streamDeltaFlushFloorForVisibility(sessionPaneVisibility(sessionId)),
-    [sessionPaneVisibility]
-  )
-
-  /** May this session's queue paint at `now`? A visible session paints on every
-   *  tick the adaptive floor allows (unchanged behaviour); an off-screen one
-   *  waits out its own hidden-pane budget. */
-  const sessionFlushDue = useCallback(
-    (sessionId: string, now: number) => now - (lastSessionFlushAtRef.current.get(sessionId) ?? 0) >= sessionFlushFloor(sessionId),
-    [sessionFlushFloor]
+    [mutateStream]
   )
 
   // Turn-boundary orphan drop (#119543): discard queued bytes without
@@ -432,95 +410,42 @@ export function useMessageStream({
     // ADAPTIVE: the floor scales with what the last flush actually cost.
     // With several sessions streaming at once (split tiles), one flush carries
     // every stream's commit + markdown re-parse; when that work approaches or
-    // exceeds the fixed 33ms budget, back-to-back flushes leave the main
+    // exceeds the 40ms base floor, back-to-back flushes leave the main
     // thread no idle frames and every interaction (typing, resize, hover)
     // stutters even though no render is wasted. Yielding 3x the measured cost
     // keeps the thread ~75% idle for input at any load: cheap flushes stay at
-    // 30fps of text growth, expensive multi-stream flushes degrade text fps
+    // 25fps of text growth, expensive multi-stream flushes degrade text fps
     // instead of interactivity — capped so text never updates slower than 4/s.
     // The cost has to include the deferred view-sync frame where the commit
     // actually happens; see runFlush below.
-    //
-    // PER SESSION: this is ONE scheduler for every session (the hook is mounted
-    // once, in wiring.tsx) with a queue per session id, so a tick used to paint
-    // every streaming session — including ones whose chat surface is an
-    // inactive keep-alive tab nobody is looking at. Those ride the
-    // STREAM_DELTA_FLUSH_HIDDEN_PANE_MS floor instead (see
-    // sessionFlushDue / drainSessionDeltas) and only the visible ones paint per
-    // tick.
-    const nextFlushDelay = (now: number): null | number => {
-      const queued = queuedDeltasRef.current
+    const sinceLast = performance.now() - lastFlushAtRef.current
+    const hidden = typeof document !== 'undefined' && document.visibilityState !== 'visible'
 
-      if (queued.size === 0) {
-        return null
-      }
+    // Any voice consumer reads the transcript off-screen; never slow its feed.
+    const voiceBusy =
+      $autoSpeakReplies.get() ||
+      $voicePlayback.get().status !== 'idle' ||
+      $voiceStreamPaintOwners.get() > 0 ||
+      anySttLeaseActive() ||
+      anyTtsLeaseActive()
 
-      const sinceLast = now - lastFlushAtRef.current
+    const adaptiveFloor = streamFlushFloor(lastFlushCostRef.current, hidden, voiceBusy)
 
-      // A backgrounded-but-visible window is not throttled by Chromium, so the
-      // only thing keeping its flush rate honest is this floor. Text nobody is
-      // looking at does not need 30fps of commits (see STREAM_DELTA_FLUSH_UNFOCUSED_MS);
-      // the focus/visibility handlers flush the queue the moment it comes back.
-      const baseFloor = streamDeltaFlushFloorMs()
-
-      const adaptiveFloor = Math.min(
-        Math.max(baseFloor, lastFlushCostRef.current * 3),
-        MAX_STREAM_FLUSH_GAP_MS
-      )
-
-      const delay = Math.max(0, adaptiveFloor - sinceLast)
-      let paintable = false
-      let soonest = Number.POSITIVE_INFINITY
-
-      for (const id of queued.keys()) {
-        const floor = sessionFlushFloor(id)
-        const elapsed = now - (lastSessionFlushAtRef.current.get(id) ?? 0)
-
-        if (elapsed >= floor) {
-          paintable = true
-
-          continue
-        }
-
-        // Still inside its own floor window (an off-screen session's 250ms
-        // budget is the interesting case): the next wake-up has to be when the
-        // SOONEST of those turns due. Rounded UP when armed so a tick landing a
-        // hair early does not re-arm as a 0ms no-op spin.
-        soonest = Math.min(soonest, floor - elapsed)
-      }
-
-      // Nothing may paint on this tick: wake exactly when the nearest parked
-      // session's budget expires instead of spinning at the visible floor.
-      return paintable ? delay : Math.max(delay, Math.ceil(soonest))
+    if (flushHandleRef.current !== null && sinceLast < adaptiveFloor) {
+      return
     }
-
 
     const runFlush = () => {
       flushHandleRef.current = null
-      flushDeadlineRef.current = null
       const startedAt = performance.now()
       lastFlushAtRef.current = startedAt
-
-      // Paint every session that is due; leave an off-screen session's bytes
-      // queued (order preserved — queueDelta appends to the same tail array)
-      // for its own tick. A forced flush from an event handler still drains
-      // them immediately; this is only the scheduler's normal cadence.
-      let parked = 0
-
-      for (const id of [...queuedDeltasRef.current.keys()]) {
-        if (sessionFlushDue(id, startedAt)) {
-          drainSessionDeltas(id)
-        } else {
-          parked += 1
-        }
-      }
-
+      flushQueuedDeltas()
       // The store write above is only the cheap half of a flush. While a
       // session streams, syncSessionStateToView defers the $messages publish
       // (and with it the React commit + Streamdown re-parse the floor is meant
       // to account for) to its own rAF inside updateSessionState, which runs
       // after this timer task. Stopping the clock here pins lastFlushCostRef
-      // near zero and collapses the adaptive floor to 33ms no matter the load.
+      // near zero and collapses the adaptive floor to its base no matter the load.
       // Our rAF is registered after the view-sync one, so it runs in the same
       // frame right after that commit; its timestamp marks frame start, so
       // (now - frameStart) counts only work done inside the frame, not the
@@ -548,61 +473,19 @@ export function useMessageStream({
 
         lastFlushCostRef.current = writeCost + Math.max(0, performance.now() - frameStart)
       })
-
-      // Sessions still parked need their own wake-up: the timer that just
-      // fired would otherwise leave their bytes queued until the next delta.
-      if (parked > 0) {
-        armFlushTimer()
-      }
     }
 
-    const armFlushTimer = () => {
-      const now = performance.now()
-      const delay = nextFlushDelay(now)
+    // Incoming deltas can drain overdue work; the native deadline fallback
+    // also commits a quiet tail without enabling hidden-window painting.
+    if (flushHandleRef.current !== null) {
+      flushHandleRef.current()
+      runFlush()
 
-      if (delay === null) {
-        return
-      }
-
-      // Overdue work drains on the delta that arrives after the floor elapsed
-      // instead of waiting out a 0ms timer: an incoming delta is a delivery
-      // point, and a parked renderer may not run timers at all. Only when a
-      // wake-up is already armed — the first delta still rides the floor.
-      if (delay <= 0 && flushHandleRef.current !== null) {
-        if (flushHandleRef.current !== null) {
-          flushHandleRef.current()
-          flushHandleRef.current = null
-        }
-
-        flushDeadlineRef.current = null
-        runFlush()
-
-        return
-      }
-
-      // A wake-up is already armed for the earliest moment the queue knew about.
-      // A LATER deadline is not worth re-arming for; an EARLIER one is: a
-      // visible chat's first delta must not inherit the 250ms wake-up that a
-      // parked session's queue armed a moment before it.
-      if (flushHandleRef.current !== null) {
-        const armedFor = flushDeadlineRef.current ?? Number.POSITIVE_INFINITY
-
-        if (armedFor <= now + delay) {
-          return
-        }
-
-        flushHandleRef.current()
-      }
-
-      // The native work clock (main process) commits the flush even while the
-      // window is hidden and Chromium has parked this renderer's timers; it
-      // never enables painting, which is the throttle dial's job.
-      flushDeadlineRef.current = now + delay
-      flushHandleRef.current = scheduleStreamWork(runFlush, delay)
+      return
     }
 
-    armFlushTimer()
-  }, [drainSessionDeltas, flushQueuedDeltas, sessionFlushDue, sessionFlushFloor])
+    flushHandleRef.current = scheduleStreamWork(runFlush, Math.max(0, adaptiveFloor - sinceLast))
+  }, [flushQueuedDeltas])
 
   const queueDelta = useCallback(
     (
@@ -640,7 +523,6 @@ export function useMessageStream({
       }
 
       flushHandleRef.current = null
-      flushDeadlineRef.current = null
 
       if (measureRafRef.current !== null && typeof window !== 'undefined') {
         window.cancelAnimationFrame(measureRafRef.current)
@@ -683,62 +565,6 @@ export function useMessageStream({
       window.removeEventListener('focus', flushPendingDeltas)
     }
   }, [flushQueuedDeltas])
-
-  // A session whose chat surface comes back on screen — its tab activated, its
-  // zone un-minimized, a tile re-docked or revealed — must not sit out the rest
-  // of its off-screen budget: the user is looking at that bubble NOW. Pane
-  // visibility is derived store state rather than an event, so watch the stores
-  // that feed it (the tree, the dismissed/chrome-hidden sets, the tile
-  // bindings) and drain whatever just STOPPED being hidden.
-  //
-  // The transition matters: these stores also change on every drag frame and
-  // every tile-title patch, and a blind "drain everything visible" would hand
-  // a hidden session a forced flush at drag cadence — the opposite of the
-  // throttling this exists for.
-  const lastPaneVisibilityRef = useRef<Map<string, StreamPaneVisibility>>(new Map())
-
-  useEffect(
-    () =>
-      subscribeStreamPaneVisibility(() => {
-        const queue = queuedDeltasRef.current
-
-        if (queue.size === 0) {
-          return
-        }
-
-        let painted = false
-
-        for (const id of [...queue.keys()]) {
-          const visibility = sessionPaneVisibility(id)
-          const previous = lastPaneVisibilityRef.current.get(id)
-          lastPaneVisibilityRef.current.set(id, visibility)
-
-          // First observation counts as a reveal: we have no earlier state to
-          // compare against, and painting a visible queue is always correct.
-          const revealed = visibility !== 'hidden' && (previous === undefined || previous === 'hidden')
-
-          if (!revealed) {
-            continue
-          }
-
-          if (flushHandleRef.current !== null) {
-            flushHandleRef.current()
-            flushHandleRef.current = null
-          }
-
-          flushDeadlineRef.current = null
-
-          drainSessionDeltas(id)
-          painted = true
-        }
-
-        if (painted) {
-          // Re-arm for whatever is still parked, at its own remaining budget.
-          scheduleDeltaFlush()
-        }
-      }),
-    [drainSessionDeltas, scheduleDeltaFlush, sessionPaneVisibility]
-  )
 
   const appendAssistantDelta = useCallback(
     (sessionId: string, delta: string, occurredAt?: number, stamp?: null | SegmentStamp) => {
@@ -1004,8 +830,7 @@ export function useMessageStream({
       responseTransformed?: boolean,
       status?: string,
       responseReused?: boolean,
-      failureReason?: string,
-      finalContentReplaced?: boolean
+      failureReason?: string
     ) => {
       let shouldHydrate = false
 
@@ -1030,7 +855,7 @@ export function useMessageStream({
         const finalText = renderMediaTags(text).trim()
         // Structured failure from the terminal frame wins over the legacy text
         // heuristic ("Error: <provider detail>" texts don't match the regexes).
-        const completionError = failure?.error ?? completionErrorText(finalText)
+        const completionError = failure?.error ?? completionErrorText(finalText, status)
         // A partial failure's `text` is streamed output the user should keep,
         // not the error string — settle it like a normal reply AND mark the
         // bubble failed, instead of stripping the text.
@@ -1054,13 +879,6 @@ export function useMessageStream({
           }
 
           const visibleFinalText = stripGeneratedImageEchoes(finalText, generatedImageEchoSources(parts)).trim()
-
-          // The turn-close contract's summary REPLACED this message's streamed draft. Merging
-          // would keep the draft above the closing tool chip and stack the summary under it —
-          // one reply painted twice (the draft usually restates the summary). Replace instead.
-          if (finalContentReplaced) {
-            return replaceDraftResponseText(parts, visibleFinalText, occurredAt)
-          }
 
           // Partial terminal errors carry the whole retained assistant buffer,
           // not just the response after the last tool (unlike healthy finals).
@@ -1197,13 +1015,6 @@ export function useMessageStream({
               existing.interim || keepFailedPartialText ? existing.parts : currentResponseParts(existing.parts)
             ).trim()
 
-            // Every text part in the bubble, not just the suffix after its last tool call. A
-            // settled close keeps its summary ABOVE the closing `end_turn` chip, so the suffix
-            // is empty there and the suffix-only comparison below cannot see the reply that is
-            // already painted — a second completion of the same turn then appends it again
-            // (the transcript read as the answer twice, second copy under the tool cards).
-            const existingBubbleText = partsText(existing.parts).trim()
-
             // The last assistant row is a sealed interim (a tool-call turn or a
             // verify-on-stop candidate — `message.interim` fires for BOTH, see
             // tui_gateway `_load_interim_assistant_messages`). When the final
@@ -1252,12 +1063,11 @@ export function useMessageStream({
               existing.pending ||
               failureRepeatsErrorCard ||
               settlesPersistedRow ||
-              (finalText && (existingText === finalText || existingBubbleText === finalText))
+              (!interimBoundaryPending && finalText && existingText === finalText)
             ) {
               nextMessages = settleAt(index)
             } else if (
-              (interimBoundaryPending &&
-                (responsePreviewed || responseTransformed || finalContentReplaced)) ||
+              (interimBoundaryPending && (responsePreviewed || responseTransformed)) ||
               finalContinuesInterim
             ) {
               // Settle the interim in place instead of creating a duplicate —
@@ -1334,7 +1144,7 @@ export function useMessageStream({
           (m, index) => index > lastUserIndex && m.role === 'assistant' && m.error && !m.hidden
         )
 
-        const lastVisible = [...nextMessages].reverse().find(m => !m.hidden)
+        const lastVisible = nextMessages.findLast(m => !m.hidden)
         const unresolvedUserTail = lastVisible?.role === 'user'
 
         const sameTurnId = collapsed?.keptId ?? (streamIndex >= 0 ? streamId : null)

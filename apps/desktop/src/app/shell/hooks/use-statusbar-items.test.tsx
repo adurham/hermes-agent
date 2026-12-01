@@ -59,13 +59,16 @@ vi.mock('@/store/session-focus', async () => {
   const TILE_PANE_PREFIX = 'session-tile:'
 
   return {
+    isApprovalContentPane: (paneId?: string) =>
+      paneId === 'workspace' ||
+      Boolean(paneId?.startsWith(TILE_PANE_PREFIX) || paneId?.startsWith('plugin-workspace:')),
+    TILE_PANE_PREFIX,
+    $lastApprovalContentPane: $focusedTreePaneId,
     $focusedTreePaneId,
     $focusedSessionIsTile: computed($focusedTreePaneId, active => Boolean(active?.startsWith(TILE_PANE_PREFIX))),
     $focusedStoredSessionId: computed([$focusedTreePaneId, $selectedStoredSessionId], (active, selected) =>
       active?.startsWith(TILE_PANE_PREFIX) ? active.slice(TILE_PANE_PREFIX.length) : selected
-    ),
-    // The real module exports this and the layout-tree order helpers read it.
-    TILE_PANE_PREFIX
+    )
   }
 })
 

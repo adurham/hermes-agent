@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 import type { GatewayEventPayload } from '@/lib/chat-messages'
 
@@ -7,6 +7,7 @@ import {
   delegateTaskPayloads,
   hasSessionInfoStatePatch,
   sessionInfoStatePatch,
+  streamFlushFloor,
   toTodoPayload
 } from './utils'
 
@@ -19,6 +20,11 @@ describe('completionErrorText', () => {
     expect(completionErrorText('Gateway error: nope')).toMatch(/^Gateway error/)
     expect(completionErrorText('here is your answer')).toBeNull()
     expect(completionErrorText('   ')).toBeNull()
+  })
+
+  it('believes a gateway that reports the turn complete', () => {
+    expect(completionErrorText('HTTP 200 OK', 'complete')).toBeNull()
+    expect(completionErrorText('HTTP 500 upstream', 'error')).toMatch(/^HTTP 500/)
   })
 })
 
@@ -87,67 +93,18 @@ describe('delegateTaskPayloads', () => {
   })
 })
 
-describe('streamDeltaFlushFloorForVisibility', () => {
-  it('leaves a visible session on the window floor and parks an off-screen one', async () => {
-    const mod = await import('./utils')
-
-    // Visible: whatever the window floor is (100 focused, 200 unfocused) — the
-    // visible chat's cadence is NOT touched by this fix.
-    expect(mod.streamDeltaFlushFloorForVisibility('visible')).toBe(mod.streamDeltaFlushFloorMs())
-    expect(mod.streamDeltaFlushFloorForVisibility('visible', mod.STREAM_DELTA_FLUSH_MS)).toBe(
-      mod.STREAM_DELTA_FLUSH_MS
-    )
-
-    // Off screen: the parked floor, never the visible-pane one.
-    expect(mod.streamDeltaFlushFloorForVisibility('hidden', mod.STREAM_DELTA_FLUSH_MS)).toBe(
-      mod.STREAM_DELTA_FLUSH_HIDDEN_PANE_MS
-    )
-    expect(mod.STREAM_DELTA_FLUSH_HIDDEN_PANE_MS).toBe(mod.MAX_STREAM_FLUSH_GAP_MS)
-    expect(mod.streamDeltaFlushFloorForVisibility('hidden', mod.STREAM_DELTA_FLUSH_MS)).toBeGreaterThan(
-      mod.STREAM_DELTA_FLUSH_MS
-    )
-
-    // An unfocused window's 200ms floor is a LOWER bound for a hidden pane, not
-    // a substitute: two independent reasons to be slow do not add up to fast.
-    expect(mod.streamDeltaFlushFloorForVisibility('hidden', mod.STREAM_DELTA_FLUSH_UNFOCUSED_MS)).toBe(
-      mod.MAX_STREAM_FLUSH_GAP_MS
-    )
-
-    // No pane claims the session: keep the window floor rather than guess.
-    expect(mod.streamDeltaFlushFloorForVisibility('unknown', mod.STREAM_DELTA_FLUSH_MS)).toBe(
-      mod.STREAM_DELTA_FLUSH_MS
-    )
+describe('streamFlushFloor', () => {
+  it('keeps the responsive floor while visible or while a voice consumer is active', () => {
+    expect(streamFlushFloor(0, false, false)).toBe(40)
+    expect(streamFlushFloor(0, true, true)).toBe(40)
   })
-})
 
-describe('streamDeltaFlushFloorMs', () => {
-  it('slows to the background floor only while a real blur is in effect', async () => {
-    // The module is statically imported by the rest of this file, so its blur
-    // latch is already instantiated and shared: drive it with events instead of
-    // assuming a fresh module, and pin hasFocus explicitly so the test cannot
-    // depend on jsdom's ambient focus state.
-    const mod = await import('./utils')
-    const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+  it('batches to the ceiling while hidden with no voice consumer', () => {
+    expect(streamFlushFloor(0, true, false)).toBe(250)
+  })
 
-    expect(mod.streamDeltaFlushFloorMs()).toBe(mod.STREAM_DELTA_FLUSH_MS)
-
-    hasFocus.mockReturnValue(false)
-    window.dispatchEvent(new Event('blur'))
-    expect(mod.streamDeltaFlushFloorMs()).toBe(mod.STREAM_DELTA_FLUSH_UNFOCUSED_MS)
-
-    // A stuck latch must not survive proof of focus.
-    hasFocus.mockReturnValue(true)
-    expect(mod.streamDeltaFlushFloorMs()).toBe(mod.STREAM_DELTA_FLUSH_MS)
-
-    // And a blur on a genuinely focused document (spurious event) stays fast.
-    window.dispatchEvent(new Event('blur'))
-    expect(mod.streamDeltaFlushFloorMs()).toBe(mod.STREAM_DELTA_FLUSH_MS)
-
-    hasFocus.mockReturnValue(false)
-    expect(mod.streamDeltaFlushFloorMs()).toBe(mod.STREAM_DELTA_FLUSH_UNFOCUSED_MS)
-
-    window.dispatchEvent(new Event('focus'))
-    hasFocus.mockRestore()
-    expect(mod.streamDeltaFlushFloorMs()).toBe(mod.STREAM_DELTA_FLUSH_MS)
+  it('still stretches with measured cost and never exceeds the ceiling', () => {
+    expect(streamFlushFloor(20, false, false)).toBe(60)
+    expect(streamFlushFloor(120, false, false)).toBe(250)
   })
 })

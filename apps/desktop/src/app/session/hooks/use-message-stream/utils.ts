@@ -103,53 +103,17 @@ export function applySessionInfoStatePatch(
 }
 
 // Minimum gap between two assistant-text flushes during a stream. Was 16ms
-// Streamed text is committed at 10 Hz rather than 30 Hz. The old 33ms floor let
-// ~2 tokens batch per commit at 60 tok/sec, but every commit is a React
-// re-render plus a Streamdown re-parse of the growing last block, and each one
-// also wakes WindowServer to composite the tile — which is what actually costs
-// watts on a laptop. Nobody reads text faster than ~10 Hz, and measured on an
-// M4 Max the streaming path (renderer + WindowServer) was ~1.5-2 W with five
-// sessions live. 100ms cuts the commit count ~3x for no perceptible change.
-// See `scripts/profile-typing-lag.md` for the earlier 33ms measurement work.
-export const STREAM_DELTA_FLUSH_MS = 100
-
-// Floor used while the window is VISIBLE but unfocused. Nothing on screen is
-// being read at that moment, and every flush is a React commit plus a
-// Streamdown re-parse of the growing last block, so 30fps of text growth buys
-// nothing a background window can show. 120ms still moves the text ~8x/s, and
-// the focus/visibility handlers flush the queue immediately on the way back in,
-// so returning to the window never reveals a stalled reply. Chromium only
-// throttles an occluded page, so without this a backgrounded-but-visible window
-// keeps paying the display-cadence price for text nobody is watching.
-export const STREAM_DELTA_FLUSH_UNFOCUSED_MS = 200
-
-// Which floor applies right now. A real blur/focus latch alone is not enough —
-// a missed `focus` event (system dialog, IME handoff, focus-follows-mouse WM)
-// would leave a focused user's stream at 8fps for the rest of the session — so
-// the latch is required AND the live `hasFocus()` check must agree. That
-// conjunction is self-healing in both directions: a stuck latch is overridden
-// the moment the document really is focused, and a spurious "not focused"
-// report (app launching behind another window, devtools handoff, jsdom) can
-// never slow the stream on its own because no blur was ever observed.
-// The focus and visibilitychange handlers in index.ts flush the queue
-// immediately on the way back, so returning never reveals a stalled reply.
-let windowUnfocused = false
-
-if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-  window.addEventListener('blur', () => {
-    windowUnfocused = true
-  })
-  window.addEventListener('focus', () => {
-    windowUnfocused = false
-  })
-}
-
-export function streamDeltaFlushFloorMs(): number {
-  const reallyUnfocused =
-    windowUnfocused && typeof document !== 'undefined' && !document.hasFocus()
-
-  return reallyUnfocused ? STREAM_DELTA_FLUSH_UNFOCUSED_MS : STREAM_DELTA_FLUSH_MS
-}
+// (rAF only), which at typical LLM token rates of ~30-80 tok/sec meant every
+// token got its own React commit + Streamdown markdown re-parse, scaling
+// linearly with the growing last-block length. 33ms let ~2 tokens batch into
+// one commit at 60 tok/sec. Raised again to 40ms (~25 visible text updates per
+// second): a matched native reply in a 71-turn transcript measured ~20% less
+// renderer scripting and ~12% less renderer task work at 40ms than at 33ms,
+// with no overlap in the scripting ranges. Text growth stays smoother than the
+// adaptive floor's worst case (4/s) and is visually indistinguishable from
+// 30 fps at word-level token rates. See `scripts/profile-typing-lag.md` for the
+// measurement work behind the original bump.
+export const STREAM_DELTA_FLUSH_MS = 40
 
 // Ceiling for the ADAPTIVE flush gap (see scheduleDeltaFlush). Under heavy
 // multi-stream load the gap stretches to 3x the measured flush cost so the
@@ -157,33 +121,25 @@ export function streamDeltaFlushFloorMs(): number {
 // still visibly updates at least ~4x per second no matter the load.
 export const MAX_STREAM_FLUSH_GAP_MS = 250
 
-// Floor for a session whose chat surface is NOT on screen — an inactive
-// keep-alive tab in a zone, a minimized zone, a collapsed floating pane, or a
-// tile sitting behind another tab. Those surfaces stay MOUNTED on purpose
-// (`visibility: hidden`, see pane-shell/pane-visibility.ts) so scroll state
-// survives a tab round-trip, which means they still take every flush: a store
-// write, a React commit, and a Streamdown re-parse of the growing last block.
-// None of that is readable at 30fps, so an off-screen session rides the same
-// ~4/s cadence as the adaptive cap instead — the reveal, focus and
-// visibilitychange handlers flush its queue the moment it is looked at again.
-// Deliberately the SAME number as the adaptive cap: "text nobody can see" is
-// never faster than "text the user can see under maximum load".
-export const STREAM_DELTA_FLUSH_HIDDEN_PANE_MS = MAX_STREAM_FLUSH_GAP_MS
+/**
+ * Minimum gap before the next assistant-text flush.
+ *
+ * Visible: 30->25 fps text growth, stretched to 3x the measured flush cost so a
+ * heavy commit never saturates the thread.
+ *
+ * Hidden and no voice consumer: nothing can paint, and the assistant-ui store
+ * update + React commit still run on every flush. A hidden 300-word reply
+ * measured ~2.3 s of renderer script with only layouts removed; batching at the
+ * 4/s ceiling cuts the commits ~6x. Voice output (read-aloud, hands-free
+ * conversation, dictation) deliberately keeps the responsive floor — its
+ * consumers read the transcript on a timer, not from the screen.
+ */
+export function streamFlushFloor(measuredCostMs: number, hidden: boolean, voiceBusy: boolean): number {
+  if (hidden && !voiceBusy) {
+    return MAX_STREAM_FLUSH_GAP_MS
+  }
 
-/** Whether the pane holding a session is on screen. `unknown` = no layout-tree
- *  pane renders this session at all (secondary windows, plain routes, a
- *  session that is only streaming into its cache), which must keep the
- *  window-based floor: a surface we cannot locate must never be slowed. */
-export type StreamPaneVisibility = 'hidden' | 'unknown' | 'visible'
-
-/** Which floor applies to ONE session, given its pane's visibility.
- *  The visible/unfocused floor is a lower bound, never a substitute: a hidden
- *  pane of an unfocused window still flushes at the parked cadence. */
-export function streamDeltaFlushFloorForVisibility(
-  visibility: StreamPaneVisibility,
-  windowFloorMs: number = streamDeltaFlushFloorMs()
-): number {
-  return visibility === 'hidden' ? Math.max(windowFloorMs, STREAM_DELTA_FLUSH_HIDDEN_PANE_MS) : windowFloorMs
+  return Math.min(Math.max(STREAM_DELTA_FLUSH_MS, measuredCostMs * 3), MAX_STREAM_FLUSH_GAP_MS)
 }
 
 // How long an optimistically armed turn (busy/awaitingResponse set at submit /
@@ -210,10 +166,12 @@ const COMPLETION_ERROR_PATTERNS = [
   /^(Provider|Gateway)\s+error:/i
 ]
 
-export function completionErrorText(finalText: string): string | null {
+// The text heuristic is for frames without a status: a turn the gateway
+// reports complete is an answer, even one that starts "HTTP 200 OK".
+export function completionErrorText(finalText: string, status?: string): string | null {
   const text = finalText.trim()
 
-  return text && COMPLETION_ERROR_PATTERNS.some(re => re.test(text)) ? text : null
+  return text && status !== 'complete' && COMPLETION_ERROR_PATTERNS.some(re => re.test(text)) ? text : null
 }
 
 // A provider safety-filter refusal (agent/error_classifier.py

@@ -30,11 +30,7 @@ concurrency:
 jobs:
   core:
     name: Desktop core E2E (Linux)
-    # ubuntu-latest-32-core is not provisioned on forks — skip so a
-    # workflow_call from another repo's fork doesn't queue forever and hold
-    # the calling run (ci.yaml's all-checks-pass lists this lane) open.
-    if: github.repository == 'NousResearch/hermes-agent'
-    runs-on: blacksmith-32vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     steps:
       - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1

@@ -11,15 +11,9 @@ from __future__ import annotations
 import heapq
 import json
 import uuid
-from typing import Literal
 
 from persistence.authority.vocabulary import (
-    ADMISSION_QUEUE_MAX,
-    ADMITTED_REQUEST_CONFLICT,
-    AUTOMATION_PRINCIPAL_PREFIX,
-    STEERING,
-    admission_fingerprint,
-)
+    ADMISSION_QUEUE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint, retry_input)
 from persistence.authority.admissions import raise_gate
 from persistence.core.errors import AuthorityRefusal
 
@@ -44,8 +38,6 @@ from ._runtime import (
 )
 
 __all__ = [
-    "QUEUED_HEAD_CLASS_SQL",
-    "QUEUED_HEAD_ORDER_SQL",
     "_ANY_HEAD",
     "_canonical_chain",
     "admit_session_input",
@@ -66,26 +58,6 @@ __all__ = [
 ]
 
 
-#: The class key of a queued admission: 0 for a person's input, 1 for an internal producer wake
-#: (``automation:<route>``: a background-process completion, watch match, heartbeat, async-delegation
-#: result). Wakes share the session's FIFO with people's input, but a person waiting must never sit
-#: behind them: a burst of completions during a long turn otherwise ran as N model turns before the
-#: message the user typed after Ctrl+C (#141822).
-#: Spliced into a GLOB pattern unescaped, so the prefix must hold no ``*``, ``?`` or ``[``: that would
-#: silently change which rows sort as wakes (and break parity with ``queued_head_key``).
-assert not set(AUTOMATION_PRINCIPAL_PREFIX) & set("*?["), "GLOB metacharacter in AUTOMATION_PRINCIPAL_PREFIX"
-#: GLOB, not LIKE: LIKE is ASCII case-insensitive, so ``Automation:x`` (a principal from an actor
-#: subject) would sort as an internal wake in SQL but as a person in ``queued_head_key`` — the claim
-#: and the caller's preclaim check would then validate different rows.
-QUEUED_HEAD_CLASS_SQL = "(principal_id GLOB '" + AUTOMATION_PRINCIPAL_PREFIX + "*')"
-#: Which queued row runs next: a person's input before any internal wake, FIFO (``seq``, unique) within
-#: each class. Wakes run once no person's input is queued.
-QUEUED_HEAD_ORDER_SQL = QUEUED_HEAD_CLASS_SQL + ", seq"
-#: The ordering ``list_session_admissions`` offers: the ledger's own ``seq`` order, and the claim's
-#: ``head`` order so a caller's preclaim read names the row the claim takes.
-_ADMISSION_ORDERS = {"seq": "seq", "head": QUEUED_HEAD_ORDER_SQL}
-
-
 def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: str,
                         request_id: str, payload: dict, intent: str = 'queue',
                         gate=None, replaces=None, supersedes=None, api_target=None, rewrite=None,
@@ -102,7 +74,7 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         request_id=request_id, payload=payload, intent=intent)
     if retired is not None:
         return retired, False
-    digest = admission_fingerprint(canonical_target=session_id, payload={'input': json.loads(encoded), 'intent': intent})
+    digest = admission_fingerprint(canonical_target=session_id, payload={'input': retry_input(json.loads(encoded)), 'intent': intent})
     def write(conn):
         _epoch(conn, epoch)
         _session(conn, session_id)
@@ -147,20 +119,12 @@ def find_session_admission(holder, *, principal_id: str, session_id: str, reques
                                  'AND request_id=?', (principal_id, session_id, request_id)).fetchone())
 
 
-def list_session_admissions(holder, *, session_id: str, pending_only: bool = True,
-                            order: Literal["seq", "head"] = "seq") -> list[dict]:
-    """The session's admissions in ``order``: ``seq`` (the ledger's own) or ``head`` (the claim's order,
-    so a caller's preclaim read names the row ``claim`` takes)."""
-    try:
-        ordering = _ADMISSION_ORDERS[order]
-    except KeyError:
-        raise ValueError(f"unknown admission order: {order!r}") from None
+def list_session_admissions(holder, *, session_id: str, pending_only: bool = True) -> list[dict]:
     with holder._read_ctx() as conn:
         # Pending is an explicit index-range IN, not ``!='terminal'``: a negated status cannot
         # bound the (target, status, seq) index, so every probe scanned the session's history.
         sql = ("SELECT * FROM session_admissions WHERE target_session_id=? "
-               + ("AND status IN ('queued','started','unknown') " if pending_only else "")
-               + "ORDER BY " + ordering)
+               + ("AND status IN ('queued','started','unknown') " if pending_only else "") + "ORDER BY seq")
         return [_row(row) for row in conn.execute(sql, (session_id,))]
 
 
@@ -187,8 +151,7 @@ _ANY_HEAD = object()
 
 
 def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD) -> dict | bool | None:
-    """Claim the FIFO head: a person's input before any internal wake, ``seq`` order within each class.
-    ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
+    """Claim the FIFO head. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
     refuses right after the epoch fence. ``head`` is the admission id the caller's preclaim checks validated (None: it saw nothing queued); if
     the head is another row by the time this write runs, nothing is claimed and False tells the caller to re-read and
     validate the row that is now first. The claimed row carries ``queued_owner_epoch``, the ``owner_epoch`` it held
@@ -206,8 +169,7 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
             raise AuthorityRefusal('unknown_execution')
         if blocked or workers:
             return None
-        row = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' "
-                           "ORDER BY " + QUEUED_HEAD_ORDER_SQL + " LIMIT 1", (session_id,)).fetchone()
+        row = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' ORDER BY seq LIMIT 1", (session_id,)).fetchone()
         if head is not _ANY_HEAD and (row['admission_id'] if row is not None else None) != head:
             return False
         if row is None:
@@ -360,7 +322,7 @@ def rehome_queued_inputs(holder, *, epoch: int, old_session_id: str, new_session
                             (old_session_id, len(principal_prefix), principal_prefix)).fetchall()
         for row in rows:
             digest = admission_fingerprint(canonical_target=new_session_id, payload={
-                'input': json.loads(row['payload_json']), 'intent': row['intent']})
+                'input': retry_input(json.loads(row['payload_json'])), 'intent': row['intent']})
             conn.execute("UPDATE session_admissions SET target_session_id=?,lineage_json=?,payload_digest=? "
                          "WHERE admission_id=? AND status='queued'",
                          (new_session_id, json.dumps([new_session_id]), digest, row['admission_id']))
@@ -398,7 +360,8 @@ def retarget_local_automation(holder, *, epoch: int, session_id: str, principal_
             if not isinstance(descriptor, dict) or descriptor.get('target') not in old_targets:
                 continue
             descriptor['target'] = new_target
-            digest = admission_fingerprint(canonical_target=session_id, payload={'input': payload, 'intent': row['intent']})
+            digest = admission_fingerprint(canonical_target=session_id, payload={
+                'input': retry_input(payload), 'intent': row['intent']})
             conn.execute("UPDATE session_admissions SET payload_json=?,payload_digest=? WHERE admission_id=? AND status='queued'",
                          (_json(payload), digest, row['admission_id']))
             moved.append(row['admission_id'])
