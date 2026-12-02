@@ -9,6 +9,35 @@ is a pending upstream contribution — divergence is permanent and is managed lo
 what the fork carries is `docs/fork-inventory-2026-11-05.md`; the boundary table further down is
 computed from the tree, not maintained by hand.
 
+### Fork-only fix — 2026-12-02 (gateway/persistence): the v0.23.5 merge dropped the queued-head ordering, and every start with a detached session died
+
+**Symptom.** `hermes-gateway` restarted about every 40 s from the Dec 1 reboot until Dec 2 09:30 (~1059 unclean exits),
+each boot ending in `TypeError: list_session_admissions() got an unexpected keyword argument 'order'` inside
+`recover_detached_sessions`; profile `ps5-pm` logged `its session store is unusable` on every attempt, and the lane
+stopped for ~19 h. A single `git merge` result, not a hardware fault.
+
+**Root cause.** The `Merge upstream release v0.23.5` resolution took upstream's whole
+`persistence/sqlite/authority/_admission_store.py`, dropping this fork's `QUEUED_HEAD_CLASS_SQL` /
+`QUEUED_HEAD_ORDER_SQL` / `_ADMISSION_ORDERS` and the `order=` argument on `list_session_admissions`, while the fork's
+`Admissions.list` shim still passed `order='head'`. The same resolution also dropped
+`AUTOMATION_PRINCIPAL_PREFIX` + `queued_head_key` from `persistence/authority/vocabulary.py`, the `order='head'`
+preclaim reads and `principal_prefix` plumbing in `gateway/session_authority.py`, and the mid-turn completion handoff
+in `gateway/session_automation.py`. `tests/persistence_sqlite/core/test_queued_head_order_parity.py` imports the
+dropped symbols, so the tree could not even collect its own tests.
+
+**Fix.** Reapplied the fork's hunks over upstream's `retry_input()` call sites: ordering constants and `order=`
+restored in the store; `AUTOMATION_PRINCIPAL_PREFIX`/`queued_head_key` restored; head-ordered pending/head reads and
+the `principal_prefix` kwarg (kept alongside upstream's `replay=`) restored; `hand_completion_midturn()` and its
+`admit_process_notice` call restored.
+
+**Files.** `persistence/sqlite/authority/_admission_store.py`, `persistence/authority/vocabulary.py`,
+`gateway/session_authority.py`, `gateway/session_automation.py`.
+
+**Evidence.** 76 passed (3 skipped) on `test_queued_head_order_parity.py` + `test_admissions_contract.py`; 63 passed on
+the gateway automation/active-turn-recovery and persistence admission/queued selection; gateway `NRestarts=0` with
+zero `unexpected keyword argument 'order'` lines from 09:30:19 onward (previously every ~40 s). **Deploy.** Gateway
+restart (done); no desktop rebuild.
+
 ### Fork-only fix — 2026-11-25 (kanban): the loss record threw away the worker's wait status, and our own teardown was booked as a crash
 
 **Symptom.** 81 managed-worker losses in one day read `managed worker lost: EOFError`, 80 with no

@@ -544,9 +544,10 @@ class SessionAuthority:
             if waiter is not None and not waiter.done():
                 waiter.set_exception(AuthorityRefusal(reason))
 
-    async def admit_automation(self, adapter, event, identity, replaces=None, fold=None, *, replay=None):
+    async def admit_automation(self, adapter, event, identity, replaces=None, fold=None, *, replay=None, principal_prefix='automation:'):
         from gateway.session_automation import admit_automation
-        return await admit_automation(self, adapter, event, identity, replaces, fold, replay=replay)
+        return await admit_automation(self, adapter, event, identity, replaces, fold, replay=replay,
+                                      principal_prefix=principal_prefix)
 
     async def admit_native(self, event):
         """Await current connector policy, then commit before ACK or scheduling execution."""
@@ -1139,9 +1140,13 @@ class SessionAuthority:
             store = authority_persistence(self)
             # Read in a worker (once per turn, on every drain): the claim below only takes the head this
             # read validated (``head=``), so input or a cancel committed meanwhile is re-read, not lost.
-            pending = [admission_row(row) for row in await asyncio.to_thread(store.admissions.list, session_id=ref.session_id)]
+            pending = [admission_row(row) for row in await asyncio.to_thread(
+                store.admissions.list, session_id=ref.session_id, order='head')]
             if any(row['status'] == 'unknown' for row in pending):
                 raise AuthorityRefusal('unknown_execution')
+            # The head ``admissions.claim`` takes: a person's input before any internal wake, and
+            # ``seq`` (FIFO) within each class, so the row validated below is the row ``head=`` names.
+            # A listing in any other order would make the fence refuse every claim.
             first = next((row for row in pending if row['status'] == 'queued'), None)
             from gateway.config import Platform
             if live.source.platform == Platform.LOCAL:
@@ -1317,7 +1322,7 @@ class SessionAuthority:
                         # repeats: pausing behind it strands the FIFO for good. Refused only once the same
                         # head conflicted twice, read after each: never a successor a cancel advanced to.
                         head = next((row.admission_id for row in authority_persistence(self).admissions.list(
-                            session_id=ref.session_id) if row.status == 'queued'), None)
+                            session_id=ref.session_id, order='head') if row.status == 'queued'), None)
                         if head is not None and head != conflicted:
                             conflicted = head
                             continue
