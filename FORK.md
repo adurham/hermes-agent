@@ -9,6 +9,68 @@ is a pending upstream contribution — divergence is permanent and is managed lo
 what the fork carries is `docs/fork-inventory-2026-11-05.md`; the boundary table further down is
 computed from the tree, not maintained by hand.
 
+### Upstream UI pull — 2026-12-02 (desktop): the redesigned shell (Global Nav Sidebar, page tab bar, list-panel removal) landed from upstream/main, and the Python agent did not move
+
+**Why.** Upstream soft-launched the Desktop beta with a redesign (`61c7946f94`, "Global Nav Sidebar, Foundations 03.1 Page Tab Bar,
+and list-panel removal (design-pass-12-02)"). This fork's desktop tree was still v0.23.5's classic shell — `apps/desktop` measured
+1696 files / ~183k lines behind upstream/main, and the redesigned shell (`src/app/redesign`, `src/store/global-nav.ts`) simply did
+not exist here. The owner asked for the new UI on his Mac.
+
+**What was taken, and how.** Only the desktop-facing surface, applied as a 3-way patch of `git diff v0.23.5 upstream/main` onto
+`main` — **not** a merge of upstream/main:
+`apps/desktop` (1696 files), `apps/shared` (14 files, incl. `portal-shell-flag.ts`, the redesign kill switch, `true`),
+`apps/bootstrap-installer/src/components/wing.tsx` (a component the new desktop test imports), `scripts/msix-shared.mjs`
+(`sideloadAutoUpdateFeed` — the desktop packaging tests import it), `scripts/build/webapp.mjs`, and `pnpm-lock.yaml`
+(`pixelarticons` replaces `@nous-research/ui` in the desktop). The 3164 upstream commits outside that surface — the whole
+Python agent — stay out: the backend is still v0.23.5, no `hermes update`, no gateway restart.
+
+**Conflicts.** 34 hunks in 25 desktop files plus 16 in `apps/shared`; every one was this fork's own desktop work meeting
+upstream's refactor of the same lines. Resolutions kept both intents:
+- fork behaviour preserved: pet-heart click + idle fidget, tile strip-slot re-adoption + `revealTreePane`, plan-gauge refresh,
+  Bot-mode session-scope restore, stale-build/stale-backend wording in the update card, fork docs URL, `/effort` + `/egress`
+  slash entries, and the fork's plural fixed-zone sash model (`edgeFixedZones` + `commonRunItem`, now carrying upstream's `fold`).
+- upstream structure taken: `useUpdateStatusView` (fed from `$desktopVersion` so the About rows keep the fork's stale detection),
+  `beginOrTapTabDrag` (called with the fork's 3-arg `chrome.tabDrag` contract), session-focus mocks, renamed theme helpers
+  (`defaultSkinName`, `skinInShell`, `harmonize`), and cron types moved to `types/cron.ts` (re-exported from `types/hermes.ts`
+  so the fork's imports keep working).
+- `apps/shared/src/gateway-contract.{openrpc.json,generated.ts}` stayed **this fork's**: they are generated from the Python
+  models (`scripts/gen_gateway_contracts.py`), and the Python did not move. Two additive fields the redesign reads
+  (`prompt_cache_warm_until` on `SessionStats` and `SessionUsagePayload`) were added by hand; a v0.23.5 backend never sends
+  them, so the prompt-cache statusbar row simply never appears.
+
+**Pre-existing bug fixed on the way.** `src/app/session/hooks/use-message-stream/session-pane-visibility.ts` imported
+`StreamPaneVisibility` from a utils module that never exported it, so `tsc -p .` failed on `main` *before* this pull. The type
+now lives in `use-message-stream/utils.ts`.
+
+**Files.** `apps/desktop/**`, `apps/shared/**`, `apps/bootstrap-installer/src/components/wing.tsx`,
+`scripts/msix-shared.mjs`, `scripts/build/webapp.mjs`, `pnpm-lock.yaml`; `FORK.md`. The 25 conflict resolutions are listed in the
+merge commit; the behavioural ones are `session-drag.ts` (opts), `tree-split.tsx` (sash sides), `tree-group.tsx` (tab drag),
+`update-status.tsx` (hook + stale wording), `floating-pet.tsx` (drag/pet), `open-session.ts` (front the new tab),
+`types/hermes.ts` (cron re-export).
+
+**Evidence.** `tsc -p .` and `tsc -p tsconfig.electron.json` clean; `scripts/build/desktop.mjs --out apps/desktop/dist` builds the
+renderer + electron main; the full desktop vitest run in this checkout ends at **92 failed / 21,560 tests** against a
+**85 failed / 19,333-test** baseline measured on the pre-merge `main` — seven new failures, all drift rather than breakage:
+three `msix-uap13-autoupdate` cases shell out to the Python `release_artifacts.write_embedded_appinstaller` that stayed at
+v0.23.5, `source-backend` and `portal-session-live` need the fixture venv / an idle `electron` binary, and `ia-metrics` wants
+the new frontend counters in the backend's allowlist. The renderer was driven end-to-end in Electron against this install
+(welcome screen → new chat) before shipping, and the MacBook window was captured over CDP afterwards showing the global nav
+(Chats · Agents · Connections · Plugins & skills · Library · Routines · Security · Konbon · Notifications · Settings), the page
+tab strip, and a live chat on this backend.
+
+**Deploy.** MacBook client only. `Contents/Resources/app.asar.unpacked/dist` was replaced (backup
+`/tmp/hermes-ui-backup/dist-20261202-230139`), `native/`, `node_modules/` and `.hermes-product` kept, then
+`codesign --force --deep -s - /Applications/Hermes.app` and relaunch. The asar itself is untouched: it carries only
+`package.json`, `assets/`, `public/` — `dist/**` is unpacked, which is the copy Electron loads and the copy a repair rewrites.
+To roll back: restore that backup directory and re-sign. The Linux copy used for the pre-ship check lives in
+`~/.hermes/cache/scratch/ui-run`.
+
+**Not taken / known drift.** Upstream's Python (v0.23.6 + 1184 commits). Consequences worth knowing: the redesign's backend-only
+surfaces stay dormant (prompt-cache row, some About rows), and the new **main process** is newer than this backend, so its
+remote-lifecycle handshake can log `409 Exclusive maintenance refused: Gateway runtime already owns profile` once and fall back
+before the window loads. That is cosmetic, but it is the reason a future `hermes update` (which moves both sides together) is
+still the right way to close the gap.
+
 ### Fork-only fix — 2026-12-02 (gateway/persistence): the v0.23.5 merge dropped the queued-head ordering, and every start with a detached session died
 
 **Symptom.** `hermes-gateway` restarted about every 40 s from the Dec 1 reboot until Dec 2 09:30 (~1059 unclean exits),
