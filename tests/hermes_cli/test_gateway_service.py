@@ -330,6 +330,20 @@ class TestGeneratedSystemdUnits:
         assert f"RestartForceExitStatus={GATEWAY_SERVICE_RESTART_EXIT_CODE}" in unit
         assert f"RestartPreventExitStatus={GATEWAY_FATAL_CONFIG_EXIT_CODE}" in unit
 
+    def test_unit_declares_why_no_start_rate_limit_is_deliberate(self):
+        """The restart-loop policy is stated in the unit, not left implicit: the limiter is off on
+        purpose, and the OUTSIDE carrier that pages on a crash loop is named next to it. A template
+        edit that drops the declaration (kanban t_03cc93e2) fails here instead of at the next
+        operator who reads StartLimitIntervalSec=0 and cannot tell a decision from an oversight."""
+        unit = gateway_cli.generate_systemd_unit(system=False)
+        head = unit.split("[Service]", 1)[0]
+        assert "StartLimitIntervalSec=0" in head
+        assert "crash-loop detection lives OUTSIDE this unit" in head
+        assert "deploy/payloads/ps5_lane_watchdog.py" in head
+        assert "ps5-lane-watchdog.timer" in head
+        # The permanent-refusal backstop the policy trades systemd's start limiter for.
+        assert f"RestartPreventExitStatus={GATEWAY_FATAL_CONFIG_EXIT_CODE}" in unit
+
     def test_user_unit_carries_ld_library_path_escaped_for_systemd(self, monkeypatch, tmp_path):
         """#14613: glibc reads LD_LIBRARY_PATH only at process start, so the unit file is the
         only place it can reach CUDA-backed tools; quotes/backslashes must survive systemd quoting."""

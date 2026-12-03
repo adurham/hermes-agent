@@ -3326,11 +3326,22 @@ def generate_systemd_unit(system: bool = False, run_as_user: str | None = None) 
                                 python=python_path, home=hermes_home)
     from hermes_cli.gateway_bundled_env import systemd_bundled_env_block
     bundled_env_block = systemd_bundled_env_block(get_systemd_unit_path(system=system))  # #85357
+    # StartLimitIntervalSec=0 is a decision, not a default: see the declaration in the unit text below.
+    restart_policy_comment = """\
+# No systemd start-rate limit, by policy: Restart=always + RestartSec=5 keep a gateway that dies on a
+# transient condition retrying instead of parked until someone notices, and a permanent config refusal
+# parks through RestartPreventExitStatus instead. The limiter's absence also means a BAD-BOOT loop
+# restarts forever, so crash-loop detection lives OUTSIDE this unit: the lane watchdog
+# (deploy/payloads/ps5_lane_watchdog.py, ps5-lane-watchdog.timer) pages on >=6 gateway starts/hour, or
+# on a boot with no "kanban dispatcher: embedded in gateway" line after 300 s (kanban t_a90fbecc:
+# 1 062 exits in 19 h 36 m, nothing paged). Remove that carrier only together with a restored start
+# limit and an OnFailure= escalation here.
+"""
     return f"""[Unit]
 Description={SERVICE_DESCRIPTION}
 After=network-online.target
 Wants=network-online.target
-{ordering_lines}StartLimitIntervalSec=0
+{ordering_lines}{restart_policy_comment}StartLimitIntervalSec=0
 
 [Service]
 Type={systemd_type}
