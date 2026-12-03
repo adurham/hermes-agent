@@ -46,7 +46,8 @@ function Harness({
     loopMs: 1100,
     overlayOpen: false,
     petH: 96,
-    petW: 96
+    petW: 96,
+    topInset: 0
   })
 
   return createElement('div', {
