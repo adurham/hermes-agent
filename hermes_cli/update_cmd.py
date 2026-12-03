@@ -896,6 +896,60 @@ def _rollback_if_pulled_syntax_error(git_cmd, pre_pull_sha, *, rollback_branch=N
                                  _windows_gateway_resume=_windows_gateway_resume)
 
 
+def _rollback_if_pulled_contract_failure(git_cmd, pre_pull_sha, *, rollback_branch=None,
+                                         _windows_gateway_resume=None) -> None:
+    """Post-pull behavioural guard: roll back to *pre_pull_sha* and ``sys.exit(1)`` when the pulled
+    tree fails the fork's contract + boot-path tests.
+
+    Syntax and import checks only prove the tree can be loaded.  A release merge can resolve
+    cleanly and still drop a keyword the STARTUP path calls -- v0.23.5 lost ``order=`` this way and
+    every gateway boot died for 19 h 36 m (kanban t_03cc93e2) -- so the fork runs the same targeted
+    list as its pre-push hook and its fork-only workflow, against the tree this update is about to
+    install and restart.  Same list, no drift: ``update_contract_gate.CONTRACT_TEST_PATHS``.
+    """
+    from hermes_cli import update_contract_gate
+
+    print("→ Fork contract gate: running the admission contract and boot-path tests...")
+    ok, reason, tail = update_contract_gate.run_contract_gate(_m().PROJECT_ROOT)
+    _record_update_step("fork contract gate", ok, reason)
+    if ok:
+        print(f"  ✓ {reason}")
+        return
+    detail = reason if not tail else f"{reason}\n{tail}"
+    _roll_back_broken_update(
+        git_cmd, pre_pull_sha,
+        f"{update_contract_gate.RUNNER} {' '.join(update_contract_gate.CONTRACT_TEST_PATHS)}",
+        detail, rollback_branch=rollback_branch,
+        header="✗ Pulled code fails the fork contract gate; it was not installed:",
+        _windows_gateway_resume=_windows_gateway_resume, stop_class="contract_rollback")
+
+
+def _refuse_contract_restart() -> None:
+    """Already-current path: refuse to hand a red checkout to the restart tail.
+
+    The tree did not move in this run, so there is nothing to roll back to.  The running processes
+    keep the code they booted from and no restart is armed -- the same rule as the post-pull gate,
+    for a checkout that went bad before this run (the bad commit is in the tree, and a plain
+    ``hermes update`` would otherwise discharge a restart straight into it).
+    """
+    from hermes_cli import update_contract_gate
+
+    print("→ Fork contract gate: running the admission contract and boot-path tests...")
+    ok, reason, tail = update_contract_gate.run_contract_gate(_m().PROJECT_ROOT)
+    _record_update_step("fork contract gate", ok, reason)
+    if ok:
+        print(f"  ✓ {reason}")
+        return
+    print()
+    print("✗ This checkout fails the fork contract gate; the update will not restart into it.")
+    print(f"  {reason}")
+    for line in (tail or "").splitlines()[-12:]:
+        print(f"    {line}")
+    print("  Fix the tree, then re-run ``hermes update``.")
+    _record_stop("contract_refused")
+    sys.exit(1)
+
+
 def _roll_back_broken_update(git_cmd, pre_pull_sha, failing_path, syntax_error, *, rollback_branch=None,
                              header="✗ Pulled code has a syntax error in a critical file:",
                              _windows_gateway_resume=None, stop_class="syntax_rollback") -> NoReturn:
@@ -1055,10 +1109,12 @@ def _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha) -> N
 def _pull_updates(
     git_cmd, branch, auto_stash_ref, *, prompt_for_restore, gw_input_fn, discard_local_changes,
     keep_stash, target_ref=None, pre_sync_sha=None, rollback_branch=None, sync_upstream=False, assume_yes=False,
-    in_place_update=False, _windows_gateway_resume=None, expected_sha=None):
+    in_place_update=False, _windows_gateway_resume=None, expected_sha=None, contract_gate=False):
     """Fast-forward onto ``origin/<branch>`` and settle the autostash. Divergence by shape:
     custom branch -> merge, same branch -> rescue ref then reset; a
-    post-pull syntax error in a critical file rolls back. Exits on failure; returns the SHA HEAD had to move off."""
+    post-pull syntax error in a critical file rolls back, and on a fork
+    (``contract_gate``) a red contract + boot-path test list rolls back too.
+    Exits on failure; returns the SHA HEAD had to move off."""
     update_succeeded = False
     # Rescue refs must retain the immediate pre-pull tip, even when syntax
     # rollback needs to cross an earlier upstream sync.
@@ -1135,6 +1191,12 @@ def _pull_updates(
         _rollback_if_pulled_syntax_error(
             git_cmd, pre_sync_sha or pre_pull_sha, rollback_branch=rollback_branch,
             _windows_gateway_resume=_windows_gateway_resume)
+        if contract_gate:
+            # The tree is whole at the target and the stash is still parked: judge the commit
+            # that is about to be installed, not the local edits it will be restored beside.
+            _rollback_if_pulled_contract_failure(
+                git_cmd, pre_sync_sha or pre_pull_sha, rollback_branch=rollback_branch,
+                _windows_gateway_resume=_windows_gateway_resume)
         if sync_upstream:
             # Only a validated update is published to the fork (#97052 sync, after the commit point).
             _push_synced_fork(git_cmd, _m().PROJECT_ROOT)
@@ -1703,7 +1765,7 @@ def _finalize_receipt(status: str, debug_message: str) -> None:
 
 def _finish_already_up_to_date(
     git_cmd, branch: str, current_branch: str, _plan, *, gw_input_fn, completion_request: dict,
-    _windows_gateway_resume=None, held_message: str | None = None) -> None:
+    _windows_gateway_resume=None, held_message: str | None = None, contract_gate: bool = False) -> None:
     """"Already up to date" path: restore stash, repair the checkout, catch up the fleet.
     ``held_message`` replaces "Already up to date!" when the channel's release was held, not reached.
     ``sys.exit(1)`` when the repair is incomplete (after gateway exit code + partial receipt)."""
@@ -1722,6 +1784,11 @@ def _finish_already_up_to_date(
                 f"{_count} unmerged commit(s) kept on '{current_branch}'.")
         else:
             print(f"  ✓ Checkout was parked on '{current_branch}' (fully merged) — switched back to {branch}.")
+
+    if contract_gate:
+        # The tree restarts as-is below; a checkout that is already red must not be handed to that
+        # tail.  Nothing moved, so there is no rollback target -- refusing is the whole gate.
+        _refuse_contract_restart()
 
     if completion_request is not None:
         # Same code, same host obligation: an SHA-less arm would REPLACE the standing record
@@ -1931,7 +1998,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
             _finish_already_up_to_date(
                 git_cmd, branch, current_branch, _plan, gw_input_fn=gw_input_fn,
                 completion_request=completion_request, _windows_gateway_resume=_windows_gateway_resume,
-                held_message=held_message)
+                held_message=held_message, contract_gate=is_fork)
             return
 
         if release_sha:
@@ -1952,7 +2019,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
             rollback_branch=_plan.rollback_branch,
             sync_upstream=is_fork and branch == "main" and not release_sha, assume_yes=assume_yes,
             in_place_update=_plan.in_place_update, _windows_gateway_resume=_windows_gateway_resume,
-            expected_sha=completion_request.get("expected_sha"))
+            expected_sha=completion_request.get("expected_sha"), contract_gate=is_fork)
         _apply_pulled_update(
             git_cmd, branch, movement_baseline, _plan,
             _windows_gateway_resume=_windows_gateway_resume, completion_request=completion_request)

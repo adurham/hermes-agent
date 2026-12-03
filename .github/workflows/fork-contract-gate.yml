@@ -1,0 +1,69 @@
+name: Fork Contract Gate
+
+# The fork's only deploy path is this repository's `main`: the gateway
+# (`hermes-gateway`) and the desktop backend start from a checkout of it, so a
+# merge that breaks the admission contract or the gateway boot path is a
+# production outage, not a test failure.  v0.23.5 took upstream's
+# `_admission_store.py` wholesale and dropped the fork's `order=` keyword;
+# every gateway boot then died with `TypeError` for 19 h 36 m (kanban
+# t_03cc93e2 / t_a90fbecc).
+#
+# The upstream-oriented `CI` orchestrator is deliberately NOT used here.  It is
+# disabled on this fork, and on a push its detect step fails open (every lane:
+# Docker, Nix, the six-shard suite), which is both too slow to run on every
+# push and duplicates the separate push-triggered workflows.  This is the same
+# targeted list as the `fork contract gate` in `lefthook.yml` and the updater's
+# post-pull gate (`hermes_cli/update_cmd.py`); ~1 minute, one job.
+#
+# A green run is visibility; the blocking half is the updater, which runs this
+# list against the tree it fetched and rolls back / refuses to restart on red
+# (`hermes_cli/update_contract_gate.py`).  A check here cannot block a direct
+# push to `main`, which is how this fork deploys.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One list per ref: a new push supersedes the stale run instead of queueing
+# behind it.  PRs use the PR number so two PRs never share a group.
+concurrency:
+  group: fork-contract-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contract:
+    name: Fork contract gate
+    if: github.repository == 'adurham/hermes-agent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up locked Python and test dependencies
+        # Same locked interpreter and isolated test environment the fork's
+        # Python lane uses in ci.yaml: pm provisions from uv.lock, and the
+        # runner below re-executes under scripts/run-in-hermes-env.
+        uses: ./.github/actions/setup-pm
+        with:
+          packages: 'ripgrep'
+          extras: '["all", "telegram", "anthropic", "mistral", "fal", "modal", "daytona", "parallel-web"]'
+          test-environment: 'true'
+          prune-python-cache: true
+
+      - name: Run the fork contract gate
+        run: |
+          scripts/run_tests.sh \
+            tests/persistence_sqlite/core/test_queued_head_order_parity.py \
+            tests/contracts/authority \
+            tests/gateway/test_startup_detached_recovery_real_store.py
+        env:
+          # Hermetic like the fork lane in ci.yaml: a model key in the runner
+          # environment must not turn a skipped network test into a live call.
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""

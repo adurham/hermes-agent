@@ -9,6 +9,23 @@ is a pending upstream contribution — divergence is permanent and is managed lo
 what the fork carries is `docs/fork-inventory-2026-11-05.md`; the boundary table further down is
 computed from the tree, not maintained by hand.
 
+### 2026-12-03 (update path / CI) — the fork's contract + boot-path tests are now a blocking gate on `hermes update`, and a fork-only workflow runs them on push/PR
+
+**Symptom.** v0.23.5 (`9d704e2848`) took upstream's `persistence/sqlite/authority/_admission_store.py` wholesale and dropped the fork's `order=` keyword. The merge resolved cleanly, no Python CI ran for it, and every gateway boot died with `TypeError: list_session_admissions() got an unexpected keyword argument 'order'` — 1 060 deaths in 19 h 36 m (`ps5-loader/work/t_a90fbecc/RESULTS.md` §1).
+
+**Root cause.** Three gates, none of which could see that commit. The fork's `ci.yaml` does carry `push`/`pull_request` triggers and a fork-only `tests-fork` job, but its `CI` workflow is `disabled_manually` on the repo (as are most workflows), so no run started — `gh api .../commits/9d704e2848/check-runs` is `total_count: 0`. The pre-push hook (`lefthook.yml` → `fork contract gate`) is bypassable with `--no-verify`, does not run for a GitHub-side merge, and did not exist at the time. The updater checked syntax and startup imports only — a dropped keyword imports fine and dies on the first call.
+
+**Fix.**
+- `.github/workflows/fork-contract-gate.yml` — fork-only (`if: github.repository == 'adurham/hermes-agent'`), `pull_request` + `push: branches: [main]`, cancel-in-progress concurrency, one `ubuntu-latest` job running the same three-path list as the hook through `scripts/run_tests.sh`. Deliberately not a new trigger set on `ci.yaml`: its detect step fails open on a push (every lane: Docker, Nix, six shards) and duplicates the separate push-triggered workflows.
+- `hermes_cli/update_contract_gate.py` + `hermes_cli/update_cmd.py` — `hermes update` now runs that list against the tree it fetched. Red on a moved tree → the existing `_roll_back_broken_update` restores the pre-pull SHA and no restart is armed; red on the already-current path → the update refuses to restart into it. Fork-only (`is_fork`), and skipped with its reason when the checkout has no `scripts/run_tests.sh`/bash or none of the paths (upstream installs and the Windows ZIP fallback keep their syntax-only gates).
+- `tests/hermes_cli/test_update_contract_gate.py` — runner tests plus two real-git-repo pull tests (red rolls the tree back, green lands), the no-op refusal, and a drift test that fails when `CONTRACT_TEST_PATHS`, `lefthook.yml` and the workflow stop naming the same files.
+
+**Files.** `.github/workflows/fork-contract-gate.yml`, `hermes_cli/update_contract_gate.py`, `hermes_cli/update_cmd.py`, `tests/hermes_cli/test_update_contract_gate.py`, `FORK.md`.
+
+**Evidence.** Workflow command red on `1d8d7fff9a` with `4b92188a1a` reverted in a scratch worktree: rc=1, `test_queued_head_order_parity.py` ImportError, 3 failed in `test_startup_detached_recovery_real_store.py`, 4× the `order` `TypeError`. Green on `1d8d7fff9a`: 38 files / 930 passed / 0 failed (66.8 s). New tests: 9/9. Logs in `ps5-loader/work/t_51a9259b/`.
+
+**Deploy.** Gateway and `hermes-desktop-serve` restart (`hermes update`); the new workflow is Active on the push that carries it. Re-enabling the repo's `CI` workflow is a separate decision (it would run every lane on each push) and is not part of this gate.
+
 ### Upstream UI pull — 2026-12-02 (desktop): the redesigned shell (Global Nav Sidebar, page tab bar, list-panel removal) landed from upstream/main, and the Python agent did not move
 
 **Why.** Upstream soft-launched the Desktop beta with a redesign (`61c7946f94`, "Global Nav Sidebar, Foundations 03.1 Page Tab Bar,
