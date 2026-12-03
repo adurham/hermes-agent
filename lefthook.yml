@@ -50,3 +50,14 @@ pre-commit:
       root: tests-js/
       glob: "*.{js,ts,tsx}"
       run: "{just} eslint {staged_files}"
+
+# The fork's only deploy path is this clone's ``main``: the gateway's unit starts this checkout, so a
+# merge that takes an upstream file wholesale can break the next boot even though no CHANGED file's
+# test names the fork-only surface it dropped -- v0.23.5 took upstream's _admission_store.py and lost
+# ``order=``, and every gateway boot died for 19 h 36 m (kanban t_03cc93e2). Run the admission contract
+# and the boot-path regression against the pushed tree, before a reboot can run it.
+pre-push:
+  jobs:
+    - name: fork contract gate
+      run: "scripts/run_tests.sh tests/persistence_sqlite/core/test_queued_head_order_parity.py tests/contracts/authority tests/gateway/test_startup_detached_recovery_real_store.py"
+
