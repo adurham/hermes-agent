@@ -3,7 +3,7 @@
 ``PluginContext.register_command`` lets a plugin own the name of a CLI-only built-in
 (those never reach a gateway surface). ``command.dispatch`` had plugins ahead of its
 own built-in map, which would have let such a plugin shadow this surface's handlers
-(/focus, /snapshot, /queue, /undo, ...). Built-ins come first; a name the surface does
+(/backup, /queue, /undo, ... — /focus and /snapshot were retired in v0.23.6). Built-ins come first; a name the surface does
 not handle still falls through to the plugin.
 
 The dispatch function is registered from ``tui_gateway.methods_tools`` but runs with
@@ -49,10 +49,10 @@ def test_a_plugin_command_does_not_shadow_a_tui_builtin(monkeypatch):
         order.append("plugin")
         return {"jsonrpc": "2.0", "id": 1, "result": {"type": "exec", "output": "plugin"}}
 
-    monkeypatch.setitem(builtins, "focus", builtin)
+    monkeypatch.setitem(builtins, "backup", builtin)
     monkeypatch.setitem(globals_, "_dispatch_plugin", plugin)
 
-    server._methods["command.dispatch"](1, {"name": "focus", "arg": "", "session_id": "missing"})
+    server._methods["command.dispatch"](1, {"name": "backup", "arg": "", "session_id": "missing"})
 
     assert order == ["builtin"]
 

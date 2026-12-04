@@ -17,7 +17,7 @@ Contracts asserted here:
 
 import json
 
-from tools.delegate_tool import DELEGATE_TASK_SCHEMA, _build_dynamic_schema_overrides
+from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA, _build_dynamic_schema_overrides
 from tools.registry import registry
 
 _STATIC_TOP = DELEGATE_TASK_SCHEMA["parameters"]["properties"]

@@ -20,9 +20,8 @@ import shutil
 import subprocess
 import time
 from contextlib import suppress
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from copy import copy as _shallow_copy
+from typing import Any, Dict, List, Optional
 
 from utils import base_url_host_matches, normalize_proxy_env_vars
 from hermes_constants import get_hermes_home
@@ -469,25 +468,27 @@ _FAST_MODE_BETA = "fast-mode-2026-02-01"
 # Required for OAuth/subscription auth; matches Claude Code / pi-ai / OpenCode.
 _OAUTH_ONLY_BETAS = ["claude-code-20250219", "oauth-2025-04-20"]
 
-# Additional beta headers required for OAuth/subscription auth.
-# Matches what Claude Code (and pi-ai / OpenCode) send.
-_OAUTH_ONLY_BETAS = [
-    "claude-code-20250219",
-    "oauth-2025-04-20",
-]
-
-# Claude Code identity — required for OAuth requests to be routed correctly.
-# Without these, Anthropic's infrastructure intermittently 500s OAuth traffic.
-# The version must stay reasonably current — Anthropic rejects OAuth requests
-# when the spoofed user-agent version is too far behind the actual release.
-# Confirmed failure mode for stale fallbacks: requests come back as HTTP 400
-# "You're out of extra usage" — a misleading billing-tier message that
-# actually signals the user-agent version is rejected. Bump this constant
-# whenever you notice deployments without Claude Code installed start to
-# 400 inexplicably. 2026-09-03: raised 2.1.138 → 2.1.259 — Anthropic's
-# per-model version gate now requires >=2.1.251 (observed on fable-class
-# models), so the no-CLI fallback constant must clear that bar too.
-_CLAUDE_CODE_VERSION_FALLBACK = "2.1.259"
+# Claude Code identity — OAuth requests without it intermittently 500. Anthropic rejects OAuth
+# requests whose user-agent version is too far behind the actual release: each new model family
+# raises the minimum (Fable 5.x needed >= 2.1.251; Claude Opus 5.5 400s with
+# ``claude_code_version_too_old`` below 2.1.280), so the installed version is detected and clamped
+# to the floor below. Source of truth for bumping the fallback: the ``latest`` dist-tag of
+# ``@anthropic-ai/claude-code`` on npm (``npm view @anthropic-ai/claude-code version``).
+_CLAUDE_CODE_VERSION_FALLBACK = "2.1.332"
+# Oldest identity Anthropic accepts for the newest model families; a stale installed CLI would
+# otherwise undercut the fallback and re-break OAuth on exactly the machines that have Claude
+# Code installed.
+_CLAUDE_CODE_VERSION_FLOOR = (2, 1, 280)
+# Strict SemVer 2.0 (MAJOR.MINOR.PATCH, optional ``-prerelease``, optional ``+build``), ASCII-only
+# and matched with ``fullmatch``: the value lands in an HTTP header, so a trailing newline (``$``
+# would allow one), non-ASCII digits (``\d`` would) or malformed suffixes must never pass.
+_SEMVER_NUM = r"(?:0|[1-9][0-9]*)"
+_SEMVER_PRE_ID = rf"(?:{_SEMVER_NUM}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+_CLAUDE_CODE_VERSION_RE = re.compile(
+    rf"({_SEMVER_NUM})\.({_SEMVER_NUM})\.({_SEMVER_NUM})"
+    rf"(?:-({_SEMVER_PRE_ID}(?:\.{_SEMVER_PRE_ID})*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
 _claude_code_version_cache: Optional[str] = None
 
 # Install prefixes probed in addition to PATH. GUI launches (the Electron desktop app, macOS
@@ -538,8 +539,25 @@ def find_claude_code_cli(command: str) -> Optional[str]:
     return found[0] if found else None
 
 
+def _claude_code_identity_version(stdout: str) -> Optional[str]:
+    """The version ``claude --version`` printed (``"2.1.74 (Claude Code)"`` or ``"2.1.74"``) when it is
+    a header-safe SemVer at or above the identity floor; None otherwise. SemVer precedence applies: a
+    prerelease ranks below its own release, so ``2.1.280-beta.1`` misses the 2.1.280 floor while
+    ``2.1.281-beta.1`` clears it; build metadata (``+...``) does not affect the comparison."""
+    token = stdout.strip().split()[0] if stdout.strip() else ""
+    match = _CLAUDE_CODE_VERSION_RE.fullmatch(token)
+    if match is None:
+        return None
+    core = tuple(int(part) for part in match.group(1, 2, 3))
+    if core < _CLAUDE_CODE_VERSION_FLOOR or (core == _CLAUDE_CODE_VERSION_FLOOR and match.group(4)):
+        return None
+    return token
+
+
 def _detect_claude_code_version() -> str:
-    """Installed Claude Code version (``claude --version``), else the static fallback."""
+    """Installed Claude Code version (``claude --version``) at or above the identity floor, else the
+    static fallback. A stale or unparsable candidate does not end the search: a newer CLI later in
+    the candidate list (a prefix ``claude-code``) still wins over the fallback."""
     for cmd in _claude_code_candidates():
         with suppress(Exception):
             result = subprocess.run(
@@ -547,10 +565,11 @@ def _detect_claude_code_version() -> str:
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
                 check=False,
             )
-            if result.returncode == 0 and result.stdout.strip():
-                version = result.stdout.strip().split()[0]  # "2.1.74 (Claude Code)" or "2.1.74"
-                if version and version[0].isdigit():
-                    return version
+            version = _claude_code_identity_version(result.stdout) if result.returncode == 0 else None
+            if version:
+                return version
+    logger.info("Claude Code identity: no installed CLI at or above %s; sending fallback %s",
+                ".".join(map(str, _CLAUDE_CODE_VERSION_FLOOR)), _CLAUDE_CODE_VERSION_FALLBACK)
     return _CLAUDE_CODE_VERSION_FALLBACK
 
 
@@ -849,7 +868,8 @@ def _base_client_kwargs(base_url, timeout) -> tuple[str, dict[str, Any]]:
 
 
 def _build_anthropic_client_with_bearer_hook(
-    token_provider, base_url: str | None = None, timeout: float | None = None, *, drop_context_1m_beta: bool = False
+    token_provider, base_url: str | None = None, timeout: float | None = None, *,
+    drop_context_1m_beta: bool = False, provider: str | None = None,
 ):
     """Anthropic-on-Foundry Entra ID variant of :func:`build_anthropic_client`. The SDK stores
     ``api_key``/``auth_token`` as static strings, so per-request bearer refresh (Microsoft's
@@ -870,7 +890,7 @@ def _build_anthropic_client_with_bearer_hook(
     )
     kwargs["auth_token"] = "entra-id-bearer-via-http-hook"
     betas = _common_betas_for_base_url(normalized_base_url, drop_context_1m_beta=drop_context_1m_beta)
-    if anthropic_route_is_oauth(base_url, token_provider):
+    if anthropic_route_is_oauth(base_url, token_provider, provider=provider):
         # key_cmd-sourced Claude Code OAuth on the native host: a bare bearer without the Claude Code
         # identity is answered with 429 rate_limit_error "Error" (#114967) — same headers as the
         # static "oauth" style in build_anthropic_client.
@@ -920,18 +940,20 @@ def _custom_provider_extra_headers(base_url) -> dict[str, str]:
         return {}
 
 
-def _auth_style(api_key, base_url, normalized_base_url) -> str:
+def _auth_style(api_key, base_url, normalized_base_url, provider=None) -> str:
     """Order-sensitive endpoint/key classification for :func:`build_anthropic_client`. ``kimi``:
     Kimi's /coding endpoint 403s without a User-Agent (the Kimi team asked for proper attribution).
     ``bearer``: MiniMax & co. want Authorization: Bearer — checked before the OAuth shape test
     because their secrets lack the sk-ant-api prefix and would be misread as OAuth/setup tokens.
-    ``api_key``: third-party proxies use their own x-api-key keys (skip OAuth detection). ``oauth``:
-    Bearer auth + Claude Code identity (Anthropic routes OAuth by user-agent; without it, 500s)."""
+    ``api_key``: third-party proxies use their own x-api-key keys (skip OAuth detection) — except the
+    ``anthropic`` provider's OAuth token behind a local proxy, which :func:`anthropic_route_is_oauth`
+    already treats as OAuth for the request body, so the wire carries the same identity (#148400).
+    ``oauth``: Bearer auth + Claude Code identity (Anthropic routes OAuth by user-agent; without it, 500s)."""
     if _is_kimi_coding_endpoint(base_url):
         return "kimi"
     if _requires_bearer_auth(normalized_base_url):
         return "bearer"
-    if _is_third_party_anthropic_endpoint(base_url):
+    if _is_third_party_anthropic_endpoint(base_url) and not anthropic_route_is_oauth(base_url, api_key, provider=provider):
         return "api_key"
     if _is_oauth_token(api_key):
         return "oauth"
@@ -940,7 +962,7 @@ def _auth_style(api_key, base_url, normalized_base_url) -> str:
 
 def build_anthropic_client(
     api_key, base_url: str | None = None, timeout: float | None = None, *,
-    drop_context_1m_beta: bool = False, model: Optional[str] = None,
+    drop_context_1m_beta: bool = False, model: Optional[str] = None, provider: str | None = None,
 ):
     """Create an Anthropic client, auto-detecting setup-tokens vs API keys. ``api_key`` is a static
     ``str`` or a ``Callable[[], str]`` Entra ID bearer provider (routed through
@@ -951,11 +973,14 @@ def build_anthropic_client(
 
     FORK: ``model`` (when known) additionally lets ``_common_betas_for_base_url`` strip the
     1M beta proactively for models with no 1M tier (Haiku 4.5) — the auxiliary client passes it
-    so Haiku-routed aux calls don't 400 on a client-level ``context-1m-...`` header."""
+    so Haiku-routed aux calls don't 400 on a client-level ``context-1m-...`` header.
+
+    ``provider`` is the route's provider id, so the wire auth style agrees with
+    :func:`anthropic_route_is_oauth` for the same route."""
     sdk = _require_sdk("the Anthropic provider")
     if callable(api_key) and not isinstance(api_key, str):
         return _build_anthropic_client_with_bearer_hook(
-            api_key, base_url, timeout, drop_context_1m_beta=drop_context_1m_beta
+            api_key, base_url, timeout, drop_context_1m_beta=drop_context_1m_beta, provider=provider,
         )
     normalize_proxy_env_vars()
     normalized_base_url, kwargs = _base_client_kwargs(base_url, timeout)
@@ -964,7 +989,7 @@ def build_anthropic_client(
     common_betas = _common_betas_for_base_url(
         normalized_base_url, drop_context_1m_beta=drop_context_1m_beta, model=model,
     )
-    style = _auth_style(api_key, base_url, normalized_base_url)
+    style = _auth_style(api_key, base_url, normalized_base_url, provider)
     kwargs["auth_token" if style in ("bearer", "oauth") else "api_key"] = api_key
     headers = _beta_header(common_betas + _OAUTH_ONLY_BETAS if style == "oauth" else common_betas)
     if style == "kimi":
@@ -981,27 +1006,50 @@ def build_anthropic_client(
 
 
 def build_anthropic_bedrock_client(region: str, timeout: float | None = None):
-    """AnthropicBedrock client for Bedrock Claude models (boto3 default credential chain). The
+    """AnthropicBedrock client for Bedrock Claude models (scoped bearer, then AWS chain). The
     SDK's native Bedrock adapter gives full Claude feature parity (prompt caching, thinking
     budgets, adaptive thinking, fast mode) that Converse lacks. The common betas plus
     ``context-1m-2025-08-07`` are attached: without the latter Bedrock caps Opus 4.6/4.7 at 200K.
     A configured ``bedrock.guardrail`` rides as InvokeModel headers so every client built here
     (primary, auxiliary, per-request rebuild) enforces it. ``timeout`` is the resolved
     ``providers.bedrock`` request timeout; None keeps the 900s read / 10s connect default."""
-    from agent.bedrock_adapter import bedrock_guardrail_headers, scoped_aws_session_kwargs
+    from agent.bedrock_adapter import bedrock_guardrail_headers, resolve_bedrock_bearer_token, scoped_aws_session_kwargs
     sdk = _require_sdk("the Bedrock provider")
     if not hasattr(sdk, "AnthropicBedrock"):
         raise ImportError("anthropic.AnthropicBedrock not available. Run: hermes pm repair")
-    # Routed multiplex profile: its own AWS_* from the secret scope (the SDK would otherwise read the
-    # launch profile's process env); unscoped passes nothing and keeps the default chain.
-    scoped = scoped_aws_session_kwargs()
+    bearer = resolve_bedrock_bearer_token()
+    scoped = {} if bearer else scoped_aws_session_kwargs()
     aws_kwargs = {"aws_access_key": scoped.get("aws_access_key_id"), "aws_secret_key": scoped.get("aws_secret_access_key"),
                   "aws_session_token": scoped.get("aws_session_token"), "aws_profile": scoped.get("profile_name")}
-    return sdk.AnthropicBedrock(
-        aws_region=region, timeout=_client_timeout(timeout), **{k: v for k, v in aws_kwargs.items() if v},
+    # The SDK has no opt-out for its process-env bearer fallback. Construct without IAM arguments
+    # and with an explicit key, then install the selected auth before publishing the client.
+    # Its IAM attributes are read at signing time; changing os.environ would race other profiles.
+    client = sdk.AnthropicBedrock(
+        api_key=bearer or "", aws_region=region, timeout=_client_timeout(timeout),
         max_retries=0,  # retry belongs to hermes's outer loop (honors Retry-After)
         default_headers={**_beta_header([*_COMMON_BETAS, _CONTEXT_1M_BETA]), **bedrock_guardrail_headers()},
     )
+    return _pin_bedrock_auth(client, {"api_key": bearer or None, **aws_kwargs}, sdk.AnthropicBedrock.copy)
+
+
+def _pin_bedrock_auth(client: Any, auth: dict[str, Any], sdk_copy: Any) -> Any:
+    """Install the selected Bedrock auth on *client* and on every ``copy``/``with_options`` clone.
+
+    The SDK's ``copy`` rebuilds from ``api_key or self.api_key`` (None re-reads the launch env's
+    bearer, or raises beside IAM fields) and drops ``aws_profile``. The clone is therefore built from
+    a template with no auth to read, then given this client's auth (the warmer's clone, #146546)."""
+    for name, value in auth.items():
+        setattr(client, name, value)
+
+    def copy(**overrides: Any) -> Any:
+        template = _shallow_copy(client)
+        for name in auth:
+            setattr(template, name, None)
+        template.api_key = "unused"  # any value: keeps the SDK off AWS_BEARER_TOKEN_BEDROCK
+        return _pin_bedrock_auth(sdk_copy(template, **overrides), auth, sdk_copy)
+
+    client.copy = client.with_options = copy
+    return client
 
 
 # ---------------------------------------------------------------------------

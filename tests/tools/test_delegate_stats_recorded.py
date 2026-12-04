@@ -6,7 +6,7 @@ so the per-role usage log silently stopped growing.
 from types import SimpleNamespace
 
 from hermes_cli import delegation_stats
-from tools.delegate_tool_child_run import _record_delegation_stat
+from agent.subagents.child_run import _record_delegation_stat
 
 
 def test_record_delegation_stat_writes_a_row(tmp_path, monkeypatch):
@@ -38,7 +38,7 @@ def test_run_single_child_leaves_a_stats_row(tmp_path, monkeypatch):
     """The real completion path (not just the helper) must persist a record."""
     from unittest.mock import MagicMock
 
-    from tools.delegate_tool import _run_single_child
+    from agent.subagents.spawn import _run_single_child
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("HERMES_DELEGATION_STATS_DISABLED", raising=False)

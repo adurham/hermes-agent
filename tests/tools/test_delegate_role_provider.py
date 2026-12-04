@@ -25,7 +25,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import tools.delegate_tool_routing as dtr
-from tools.delegate_tool import delegate_task
+from agent.subagents.spawn import delegate_task
 
 
 BATCH_PROVIDER = "anthropic"
@@ -102,7 +102,7 @@ def dispatch(monkeypatch):
     """
     import hermes_cli.personas as ruflo
     from hermes_cli import runtime_provider
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     def _run(tasks, entry_map, model_map=None, known=None, batch_cfg=None,
              entry_map_raises=False):
@@ -342,7 +342,7 @@ class TestFailureIsLoud:
 class TestRoleCredentialMemoization:
     def test_same_role_resolves_provider_once_per_batch(self, monkeypatch):
         """N children on one pinned role must not re-resolve N times."""
-        import tools.delegate_tool as dt
+        import agent.subagents.spawn as dt
 
         calls = []
         real = dtr._resolve_delegation_credentials
@@ -369,7 +369,7 @@ class TestRoleCredentialMemoization:
 
     def test_role_resolution_reuses_the_shared_credential_resolver(self):
         """Reuse contract: role bundles come from _resolve_delegation_credentials."""
-        import tools.delegate_tool as dt
+        import agent.subagents.spawn as dt
 
         seen = {}
 
@@ -406,7 +406,7 @@ class TestRoleCredentialMemoization:
 
     def test_role_resolution_propagates_valueerror(self, monkeypatch):
         """Resolution failure must surface, never be swallowed into a bundle."""
-        import tools.delegate_tool as dt
+        import agent.subagents.spawn as dt
 
         def _boom(cfg, parent_agent):
             raise ValueError("nope")
@@ -431,7 +431,7 @@ class TestEndToEndWithRealEntryMap:
         self, monkeypatch
     ):
         from hermes_cli import runtime_provider
-        import tools.delegate_tool as dt
+        import agent.subagents.spawn as dt
         import tools.delegation_router as dr
 
         # Raw config as a user would write it: one dict entry pinning a

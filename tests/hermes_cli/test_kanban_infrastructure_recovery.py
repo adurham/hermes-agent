@@ -17,7 +17,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
-from tools.process_registry import RestartSafeScopeUnavailable
+from gateway.systemd_scope import RestartSafeScopeUnavailable
 
 OWNER_SILENT = (
     "pid 999999 exited with code 1 Worker's last output: 'Kanban owner refused: "

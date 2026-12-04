@@ -22,7 +22,7 @@ def test_lost_ack_reopens_owner_and_replays_same_ledger_receipt(tmp_path, monkey
     the restart, refuse a stale epoch, and land exactly once after adoption.
     """
     import agent.runtime_session_store as _rss
-    monkeypatch.setattr(_rss, '_RECEIPT_RESOLVE_S', 0.0)
+    monkeypatch.setattr(_rss, 'RECEIPT_RECOVERY_S', 0.0)
     from gateway.session_worker_delegation import persist_worker_delegation
     db = storage_handle(tmp_path)
     seed_session(db, 'parent', 'cli')

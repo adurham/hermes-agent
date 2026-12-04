@@ -21,8 +21,8 @@ import time
 
 import pytest
 
-from tools import async_delegation as ad
-from tools.process_registry import process_registry
+from agent.subagents import background as ad
+from terminal_backends.process_registry import process_registry
 
 
 @pytest.fixture(autouse=True)
@@ -123,7 +123,7 @@ def test_live_owner_dead_completion_keeps_its_replay_and_is_delivered(tmp_path, 
     not retired, and the in-process copy is claimed and delivered."""
     home = tmp_path / "home"
     home.mkdir()
-    with caplog.at_level(logging.INFO, logger="tools.async_delegation"):
+    with caplog.at_level(logging.INFO, logger="agent.subagents.background"):
         delegation_id, evt = _dispatch(
             home, monkeypatch,
             lambda: {"status": status, "summary": None, "exit_reason": "interrupted",
@@ -167,7 +167,7 @@ def test_dead_owner_dead_completion_is_reoffered_not_retired(tmp_path, monkeypat
             conn.close()
         return {"status": "error", "summary": None, "error": "child crashed"}
 
-    with caplog.at_level(logging.INFO, logger="tools.async_delegation"):
+    with caplog.at_level(logging.INFO, logger="agent.subagents.background"):
         delegation_id, evt = _dispatch(home, monkeypatch, runner)
 
     row = _row(home, delegation_id)
@@ -182,7 +182,7 @@ def test_dead_owner_dead_completion_is_reoffered_not_retired(tmp_path, monkeypat
 
     # The dead owner's row is re-offered by the running sweep and the winner's claim settles it.
     q = queue.Queue()
-    with caplog.at_level(logging.INFO, logger="tools.async_delegation"):
+    with caplog.at_level(logging.INFO, logger="agent.subagents.background"):
         assert ad.sweep_orphaned_completions(q, now=time.time() + ad._ORPHAN_STALE_S + 60) == 1
     (offered,) = _drain(q)
     assert (offered["delegation_id"], offered["status"], offered["restored"]) == (delegation_id, "error", True)
@@ -218,7 +218,7 @@ def test_startup_reoffers_a_dead_owners_pending_replay_until_the_age_cap(tmp_pat
     _insert_dead(home, delegation_id, state=state,
                  completed=time.time() - 6 * 3600, owner_pid=_dead_pid())
 
-    with caplog.at_level(logging.INFO, logger="tools.async_delegation"):
+    with caplog.at_level(logging.INFO, logger="agent.subagents.background"):
         q = queue.Queue()
         assert ad.restore_undelivered_completions(q) == 1
     assert [e["delegation_id"] for e in _drain(q)] == [delegation_id]
@@ -240,7 +240,7 @@ def test_startup_drops_a_dead_owners_replay_only_past_the_age_cap(tmp_path, monk
     _insert_dead(home, delegation_id, state=state,
                  completed=time.time() - ad._MAX_COMPLETION_REPLAY_AGE_S - 60, owner_pid=_dead_pid())
 
-    with caplog.at_level(logging.INFO, logger="tools.async_delegation"):
+    with caplog.at_level(logging.INFO, logger="agent.subagents.background"):
         q = queue.Queue()
         assert ad.restore_undelivered_completions(q) == 0
     assert q.empty()
@@ -281,7 +281,7 @@ def test_the_replay_age_cap_is_the_only_retirement_rule(tmp_path, monkeypatch, c
     _insert_dead(home, "deleg_over", completed=now - ad._MAX_COMPLETION_REPLAY_AGE_S - 60, owner_pid=os.getpid())
 
     q = queue.Queue()
-    with caplog.at_level(logging.INFO, logger="tools.async_delegation"):
+    with caplog.at_level(logging.INFO, logger="agent.subagents.background"):
         if entry == "startup":
             offered = ad.restore_undelivered_completions(q)
         else:

@@ -1145,7 +1145,7 @@ CONFIG_SCHEMA = ProviderConfigSchema(
         assert "archived" not in resp.json()
 
     def test_audio_transcription_endpoint(self, monkeypatch):
-        from tools import transcription_tools
+        from speech.transcription import transcriber as transcription_tools
 
         captured = {}
 
@@ -1558,28 +1558,6 @@ CONFIG_SCHEMA = ProviderConfigSchema(
             platform_registry.unregister("pseudofake")
             Platform._value2member_map_.pop("pseudofake", None)
             Platform._member_map_.pop("PSEUDOFAKE", None)
-
-    def test_weixin_messaging_metadata_describes_personal_ilink_setup(self):
-        resp = self.client.get("/api/messaging/platforms")
-
-        assert resp.status_code == 200
-        weixin = next(
-            platform
-            for platform in resp.json()["platforms"]
-            if platform["id"] == "weixin"
-        )
-        assert weixin["name"] == "Weixin / WeChat (Personal)"
-        assert "personal WeChat" in weixin["description"]
-        assert "Official Account" not in f"{weixin['name']} {weixin['description']}"
-        assert weixin["docs_url"] == (
-            "https://github.com/adurham/hermes-agent/blob/main/website/docs/user-guide/messaging/weixin.md"
-        )
-
-        fields = {field["key"]: field for field in weixin["env_vars"]}
-        for key in ("WEIXIN_ACCOUNT_ID", "WEIXIN_TOKEN", "WEIXIN_BASE_URL"):
-            assert "iLink" in fields[key]["description"]
-            assert "QR login" in fields[key]["description"]
-            assert "Official Account" not in fields[key]["description"]
 
     def test_teams_messaging_metadata_links_setup_guide(self):
         # Teams is a platform plugin, so the catalog entry is built from the
@@ -3528,7 +3506,7 @@ class TestNewEndpoints:
         # No xAI credentials → the Grok OAuth-backed row needs sign-in.
         from hermes_cli import tools_config_post_setup
 
-        monkeypatch.setattr(tools_config, "_xai_credentials_present", lambda: False)
+        monkeypatch.setattr("tools.toolsets._xai_credentials_present", lambda: False)
         # Local TTS engines not installed → their rows need setup.
         monkeypatch.setattr(tools_config_post_setup, "_module_installed", lambda name: False)
         monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)

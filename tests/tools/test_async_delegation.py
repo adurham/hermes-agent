@@ -1,4 +1,4 @@
-"""Tests for async (background) delegation — tools/async_delegation.py.
+"""Tests for async (background) delegation — agent/subagents/background.py.
 
 Covers the dispatch handle, non-blocking behavior, completion-event delivery
 onto the shared process_registry.completion_queue, the rich re-injection block
@@ -16,9 +16,9 @@ from contextlib import closing
 
 import pytest
 
-from tools import async_delegation as ad
-from tools.process_registry import process_registry
-from tools.process_registry_notifications import format_process_notification
+from agent.subagents import background as ad
+from terminal_backends.process_registry import process_registry
+from agent.completion_notices.rendering import format_process_notification
 
 
 @pytest.fixture(autouse=True)
@@ -520,7 +520,7 @@ def test_stalled_completion_restores_once_after_process_restart(tmp_path):
 import json
 import threading
 import time
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 ad._STALE_CHECK_INTERVAL = 0.03
 ad._STALE_IDLE_SECONDS = 0.1
 ad._STALL_GRACE_SECONDS = 0.1
@@ -549,7 +549,7 @@ print(json.dumps({"delegation_id": r["delegation_id"], "row": row}, sort_keys=Tr
     # The ledger replays on the first consumer, not at import (#123265).
     consumer = r'''
 import json
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 process_registry.restore_completions()
 evt = process_registry.completion_queue.get_nowait()
 print(json.dumps({"event": evt, "remaining": process_registry.completion_queue.qsize()}, sort_keys=True))
@@ -565,7 +565,7 @@ print(json.dumps({"event": evt, "remaining": process_registry.completion_queue.q
     assert restored["event"]["restored"] is True
 
     acker = f'''
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 assert ad.mark_completion_delivered({delegation_id!r})
 '''
     subprocess.run(
@@ -662,7 +662,7 @@ def test_real_process_restart_restores_owned_completion_once(tmp_path):
     env = {**os.environ, "HERMES_HOME": str(tmp_path), "PYTHONPATH": repo}
     producer = r'''
 import time
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 r = ad.dispatch_async_delegation(
     goal="restart", context=None, toolsets=None, role="leaf", model="m",
     session_key="owner-session", parent_session_id="durable-parent",
@@ -682,8 +682,8 @@ print(r["delegation_id"])
     # The ledger replays on the first consumer, not at import (#123265).
     consumer = r'''
 import json
-from tools.process_registry import process_registry
-from tools.async_delegation import restore_undelivered_completions
+from terminal_backends.process_registry import process_registry
+from agent.subagents.background import restore_undelivered_completions
 assert process_registry.completion_queue.empty(), "import must not restore"
 restore_undelivered_completions(process_registry.completion_queue)
 evt = process_registry.completion_queue.get_nowait()
@@ -700,7 +700,7 @@ print(json.dumps(evt, sort_keys=True))
     assert evt["summary"] == "after restart"
 
     acker = f'''
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 assert ad.claim_completion_delivery({delegation_id!r}, 'acker')
 assert ad.complete_completion_delivery({delegation_id!r}, 'acker')
 '''
@@ -709,7 +709,7 @@ assert ad.complete_completion_delivery({delegation_id!r}, 'acker')
         text=True, capture_output=True, timeout=15, check=True,
     )
     probe = subprocess.run(
-        [sys.executable, "-c", "from tools.process_registry import process_registry; process_registry.restore_completions(); print(process_registry.completion_queue.qsize())"],
+        [sys.executable, "-c", "from terminal_backends.process_registry import process_registry; process_registry.restore_completions(); print(process_registry.completion_queue.qsize())"],
         cwd=repo, env=env, text=True, capture_output=True, timeout=15, check=True,
     )
     assert probe.stdout.strip().splitlines()[-1] == "0"
@@ -724,7 +724,7 @@ def test_delegate_task_background_routes_async_and_does_not_block(monkeypatch):
     child synchronously, and the child completes on the background thread.
     A single task is dispatched as a one-item background batch unit."""
     from unittest.mock import MagicMock
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     parent = MagicMock()
     parent._delegate_depth = 0
@@ -754,7 +754,7 @@ def test_delegate_task_background_routes_async_and_does_not_block(monkeypatch):
     # remain active while the background worker runs.
     monkeypatch.setattr(dt, "_build_child_agent", lambda **kw: fake_child)
     monkeypatch.setattr(dt, "_run_single_child", slow_child)
-    monkeypatch.setattr("tools.delegate_tool_routes._resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
     out = dt.delegate_task(
         goal="the real task", context="ctx",
         background=True, parent_agent=parent,
@@ -792,9 +792,9 @@ def test_delegate_task_background_uses_live_tui_agent_session_id(monkeypatch):
     """
     import json
     from unittest.mock import MagicMock
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
     from gateway.session_context import clear_session_vars, set_session_vars
-    from tools.approval_context import reset_current_session_key, set_current_session_key
+    from approval.context import reset_current_session_key, set_current_session_key
 
     parent = MagicMock()
     parent._delegate_depth = 0
@@ -810,7 +810,7 @@ def test_delegate_task_background_uses_live_tui_agent_session_id(monkeypatch):
         "api_mode": None, "command": None, "args": None,
     }
     monkeypatch.setattr(dt, "_build_child_agent", lambda **kw: fake_child)
-    monkeypatch.setattr("tools.delegate_tool_routes._resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
     monkeypatch.setattr(
         dt,
         "_run_single_child",
@@ -852,7 +852,7 @@ def test_delegate_task_background_batch_runs_as_one_unit(monkeypatch):
     completion event when ALL of them finish."""
     import json
     from unittest.mock import MagicMock, patch
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     parent = MagicMock()
     parent._delegate_depth = 0
@@ -928,7 +928,7 @@ def test_delegate_task_background_batch_runs_as_one_unit(monkeypatch):
 def test_delegate_task_background_passes_progress_fn_to_async_registry(monkeypatch):
     import json
     from unittest.mock import MagicMock
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     parent = MagicMock()
     parent._delegate_depth = 0
@@ -984,7 +984,7 @@ def test_model_dispatch_forces_background():
     delegation (single task OR batch), and keeps it off for an orchestrator
     subagent (depth > 0). Direct delegate_task() callers are unaffected (they
     keep the synchronous default)."""
-    import tools.delegate_tool as dt
+    import tools.delegate_task_tool as dt  # owner of _model_background_value since v0.23.6
     from unittest.mock import MagicMock
 
     top = MagicMock()
@@ -1021,7 +1021,7 @@ def test_run_agent_dispatch_forces_background():
         captured.update(kwargs)
         return "{}"
 
-    with patch("tools.delegate_tool.delegate_task", _fake_delegate):
+    with patch("agent.subagents.spawn.delegate_task", _fake_delegate):
         agent = _FakeAgent()
         run_agent.AIAgent._dispatch_delegate_task(agent, {"goal": "x"})
         assert captured["background"] is True
@@ -1054,7 +1054,7 @@ def test_dispatch_never_forwards_model_toolsets():
         captured.update(kwargs)
         return "{}"
 
-    with patch("tools.delegate_tool.delegate_task", _fake_delegate):
+    with patch("agent.subagents.spawn.delegate_task", _fake_delegate):
         run_agent.AIAgent._dispatch_delegate_task(
             _FakeAgent(), {"goal": "x", "toolsets": ["web", "terminal"]}
         )
@@ -1083,7 +1083,7 @@ def test_dispatch_forwards_model_and_agent_type():
         captured.update(kwargs)
         return "{}"
 
-    with patch("tools.delegate_tool.delegate_task", _fake_delegate):
+    with patch("agent.subagents.spawn.delegate_task", _fake_delegate):
         run_agent.AIAgent._dispatch_delegate_task(
             _FakeAgent(),
             {"goal": "x", "model": "claude-opus-4-7", "agent_type": "coder"},
@@ -1098,7 +1098,7 @@ def test_delegate_task_background_detaches_child_from_parent(monkeypatch):
     otherwise parent-turn interrupts / cache evicts / session close would
     kill the detached subagent mid-run."""
     from unittest.mock import MagicMock, patch
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     parent = MagicMock()
     parent._delegate_depth = 0
@@ -1686,7 +1686,7 @@ def _patch_delegation_cfg(monkeypatch, model="upstage/solar-pro-4", provider="op
     """Pin the delegation config the notice renderer reads (adapts the
     #97667 tests to the shipped implementation, which reads the configured
     model from config rather than the event's model field)."""
-    import tools.process_registry_notifications as _prn
+    import agent.completion_notices.rendering as _prn
 
     monkeypatch.setattr(
         _prn, "_delegation_config", lambda: {"model": model, "provider": provider}
@@ -1787,7 +1787,7 @@ def test_batch_model_rejection_notice_requires_configured_model_in_text(monkeypa
 def _grouped_fanout(monkeypatch, tasks, gates):
     """delegate_task(tasks) in the background with gated fake children; returns the parsed handle."""
     from unittest.mock import MagicMock
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     parent = MagicMock()
     parent._delegate_depth = 0
@@ -1811,15 +1811,15 @@ def _grouped_fanout(monkeypatch, tasks, gates):
              "args": None}
     monkeypatch.setattr(dt, "_build_child_agent", build)
     monkeypatch.setattr(dt, "_run_single_child", child)
-    monkeypatch.setattr("tools.delegate_tool_routes._resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
     return json.loads(dt.delegate_task(tasks=tasks, background=True, parent_agent=parent))
 
 
 def test_ungrouped_task_completes_alone_and_group_completes_together(monkeypatch):
     """With delegation.independent_completions on, a finished ungrouped task must not wait for its siblings;
     tasks sharing a `group` must."""
-    import tools.delegate_tool as dt
-    monkeypatch.setattr("tools.delegate_tool_config._load_config", lambda: {"independent_completions": True})
+    import agent.subagents.spawn as dt
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {"independent_completions": True})
     gates = [threading.Event() for _ in range(4)]
     tasks = [
         {"goal": "review PR 1 thoroughly and report"},
@@ -1869,8 +1869,8 @@ def test_units_of_one_call_share_a_single_capacity_slot():
 def test_multi_task_call_is_one_completion_unless_independent_completions(monkeypatch):
     """Default: a background fan-out returns as ONE message when every task is done, so an orchestrator
     is not woken N times per call; `group` is inert until delegation.independent_completions is on."""
-    import tools.delegate_tool as dt
-    monkeypatch.setattr("tools.delegate_tool_config._load_config", dict)
+    import agent.subagents.spawn as dt
+    monkeypatch.setattr("agent.subagents.config._load_config", dict)
     gates = [threading.Event() for _ in range(3)]
     tasks = [{"goal": "review PR 1 thoroughly and report"}, {"goal": "review PR 2 thoroughly and report", "group": "g"},
              {"goal": "review PR 3 thoroughly and report", "group": "g"}]
@@ -1925,8 +1925,8 @@ def test_child_finished_before_crash_is_recovered_with_its_result(tmp_path):
     producer = r'''
 import os, sys, time
 from unittest.mock import MagicMock
-import tools.delegate_tool as dt
-import tools.delegate_tool_routes as routes
+import agent.subagents.spawn as dt
+from agent.subagents import routes
 parent = MagicMock(); parent._delegate_depth = 0; parent.session_id = "sess"; parent._interrupt_requested = False
 parent._active_children = []; parent._active_children_lock = None
 def child(task_index, goal, child=None, parent_agent=None, **kw):
@@ -1946,7 +1946,7 @@ sys.stdout.flush(); os._exit(1)
     subprocess.run([sys.executable, "-c", producer], cwd=repo, env=env, text=True, capture_output=True, timeout=30, check=False)
     consumer = r'''
 import json, queue
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 q = queue.Queue(); ad.restore_undelivered_completions(q)
 print(json.dumps(q.get_nowait(), sort_keys=True))
 '''
@@ -1973,9 +1973,9 @@ def test_one_child_unit_keeps_its_finished_child_when_the_owner_dies(tmp_path):
     producer = r'''
 import os, sys, time
 from unittest.mock import MagicMock
-import tools.delegate_tool as dt
-import tools.delegate_tool_routes as routes
-import tools.delegate_tool_dispatch as dtd
+import agent.subagents.spawn as dt
+from agent.subagents import routes
+import agent.subagents.batch as dtd
 parent = MagicMock(); parent._delegate_depth = 0; parent.session_id = "sess"; parent._interrupt_requested = False
 parent._active_children = []; parent._active_children_lock = None
 def child(task_index, goal, child=None, parent_agent=None, **kw):
@@ -2007,7 +2007,7 @@ time.sleep(600)
         time.sleep(0.3)  # let the OS reap the owner before recovery asks whether its pid is alive
     consumer = r'''
 import json, queue
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 q = queue.Queue(); ad.restore_undelivered_completions(q)
 print(json.dumps(q.get_nowait(), sort_keys=True))
 '''

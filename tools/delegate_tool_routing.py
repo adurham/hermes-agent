@@ -22,13 +22,13 @@ at all: ``_resolve_task_routes(..., caller="agent")`` refuses such a batch (unle
 import logging
 from typing import Any, Optional
 
-from tools.delegate_tool_config import _resolve_delegation_credentials
-from tools.delegate_tool_progress import _quiet
+from agent.subagents.config import _resolve_delegation_credentials
+from agent.subagents.progress import _quiet
 from utils import is_truthy_value
 
 # Same logger name the routing code logged under before the move, so log filtering by logger
 # (``tools.delegate_tool``) keeps working for operators and for tests that assert on records.
-logger = logging.getLogger("tools.delegate_tool")
+logger = logging.getLogger("agent.subagents.spawn")
 
 # The literal agent_type meaning "auto-route this task", imported from the router (single
 # source of truth) with a literal fallback so a partially-loaded router module can never

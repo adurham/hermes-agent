@@ -17,8 +17,8 @@ import queue
 
 import pytest
 
-from tools.process_registry import ProcessRegistry
-from tools.process_registry_notifications import (
+from terminal_backends.process_registry import ProcessRegistry
+from agent.completion_notices.rendering import (
     held_delivery_exempt, is_nested_child_notification, should_surface_notification)
 
 HUMAN_SESSION = "local-human"
@@ -90,7 +90,7 @@ def _quiet_registry(registry, monkeypatch):
     monkeypatch.setattr(registry, "_surface_child_process_notifications", lambda: False)
     monkeypatch.setattr(registry, "completion_queue", queue.Queue())
     # No live owner: the liveness gate must not hold, so the delivery gate is what decides.
-    monkeypatch.setattr("tools.process_registry.event_owner_still_running", lambda evt: False)
+    monkeypatch.setattr("terminal_backends.process_registry.event_owner_still_running", lambda evt: False)
     return registry
 
 

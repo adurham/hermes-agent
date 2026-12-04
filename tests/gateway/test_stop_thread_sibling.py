@@ -184,7 +184,7 @@ async def test_stop_no_active_agent_survives_status_clear_failure():
 async def test_stop_with_id_does_not_touch_running_agent(monkeypatch):
     """The targeted form must return before reaching any of the
     whole-session interrupt machinery — no _interrupt_and_clear_session call."""
-    import tools.async_delegation as ad_mod
+    import agent.subagents.background as ad_mod
 
     ad_mod._reset_for_tests()
     try:
@@ -214,7 +214,7 @@ async def test_stop_with_id_cancels_matching_delegation():
     session_key -- pass the same key _FakeStore.get_or_create_session
     resolves for this event's source so the ownership check in
     interrupt_by_id matches."""
-    import tools.async_delegation as ad_mod
+    import agent.subagents.background as ad_mod
 
     ad_mod._reset_for_tests()
     try:
@@ -250,7 +250,7 @@ async def test_stop_with_id_ignores_other_sessions_delegation():
     """A delegation dispatched by a DIFFERENT session_key must not be
     cancellable via this caller's /stop <id> -- reports not-found,
     identical to a genuinely nonexistent id."""
-    import tools.async_delegation as ad_mod
+    import agent.subagents.background as ad_mod
 
     ad_mod._reset_for_tests()
     try:
@@ -281,7 +281,7 @@ async def test_stop_with_id_ignores_other_sessions_delegation():
 
 @pytest.mark.asyncio
 async def test_stop_with_id_already_done_reports_cleanly():
-    import tools.async_delegation as ad_mod
+    import agent.subagents.background as ad_mod
 
     ad_mod._reset_for_tests()
     try:

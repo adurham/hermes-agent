@@ -18,12 +18,13 @@ The decision is the refusal path's own rule (``agent.plan_limits.blocking_gauge`
 
 * a free model is never blocked;
 * a full all-scope gauge (day / week / month) blocks every paid model;
-* a full top-tier gauge blocks only a model the catalog marks top tier.
+* a full top-tier gauge never blocks a row up front (v0.23.6: it explains a refusal only).
 
-An unmarked model is *not* preemptively switched on a top-tier gauge: a wrong switch spends
-another provider's quota and takes the turn off the model the operator chose, while the reactive
-402 path still catches that case after one request. The preflight only skips a request it can
-prove is doomed. Nothing here raises or blocks a turn: an unavailable snapshot is "no opinion".
+The catalog no longer marks models top tier (v0.23.6 removed ``agent.plan_limits.is_top_tier``), so
+no model is preemptively switched on a top-tier gauge: a wrong switch spends another provider's
+quota and takes the turn off the model the operator chose, while the reactive 402 path still
+catches that case after one request. The preflight only skips a request it can prove is doomed.
+Nothing here raises or blocks a turn: an unavailable snapshot is "no opinion".
 """
 
 from __future__ import annotations
@@ -76,17 +77,10 @@ def _account_usage_window(agent: Any) -> Any:
     return getattr(info, "usage_window", None)
 
 
-def _catalog(base_url: str, *, model: str, need_marks: bool) -> dict:
-    """This profile's Nous catalog rows. One fetch only when a tier mark is needed to decide."""
+def _catalog(base_url: str) -> dict:
+    """This profile's Nous catalog rows (cached), enough for the free-model check."""
     from agent.plan_limits import cached_pricing
-    pricing = cached_pricing(base_url)
-    if need_marks and model and model not in (pricing or {}):
-        try:
-            from hermes_cli.models_pricing import get_pricing_for_provider
-            pricing = get_pricing_for_provider("nous") or pricing
-        except Exception:
-            logger.debug("usage preflight: catalog fetch failed", exc_info=True)
-    return pricing or {}
+    return cached_pricing(base_url) or {}
 
 
 def blocked_gauge(agent: Any, *, provider: Any, model: Any, base_url: Any) -> Optional[Any]:
@@ -104,7 +98,6 @@ def blocked_gauge(agent: Any, *, provider: Any, model: Any, base_url: Any) -> Op
     fields = _window_seed_fields(window)
     if not fields:
         return None
-    from agent.usage_gauges import SCOPE_TOP_TIER
     gauges = tuple(fields.get("gauges") or ())
     logger.debug("usage preflight: consulted for %s on %s (%d gauge(s): %s)", model, provider,
                  len(gauges), ",".join(f"{g.id}={g.used_bp/100:.1f}%" for g in gauges))
@@ -112,10 +105,9 @@ def blocked_gauge(agent: Any, *, provider: Any, model: Any, base_url: Any) -> Op
     if not full:
         return None
     model = str(model or "")
-    pricing = _catalog(str(base_url or ""), model=model,
-                       need_marks=any(g.scope == SCOPE_TOP_TIER for g in full))
-    from agent.plan_limits import blocking_gauge as _blocking_gauge, is_free, is_top_tier
-    gauge = _blocking_gauge(model, gauges, free=is_free(model, pricing), top_tier=is_top_tier(model, pricing))
+    pricing = _catalog(str(base_url or ""))
+    from agent.plan_limits import blocking_gauge as _blocking_gauge, is_free
+    gauge = _blocking_gauge(model, gauges, free=is_free(model, pricing), top_tier=False)
     logger.debug("usage preflight: %s on %s -> %s", model, provider,
                  f"blocked by {getattr(gauge, 'id', '?')}" if gauge is not None else "room")
     if gauge is None:

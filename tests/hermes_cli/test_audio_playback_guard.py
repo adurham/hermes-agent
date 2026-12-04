@@ -49,7 +49,7 @@ def test_voice_toggle_still_leaks_the_env_var_but_speech_is_stubbed(monkeypatch)
     monkeypatch.setattr(server, "_load_cfg", lambda: {"voice": {}})
     monkeypatch.setitem(
         sys.modules,
-        "tools.voice_mode",
+        "speech.voice.mode",
         types.SimpleNamespace(
             check_voice_requirements=lambda: {"available": True, "details": ""}
         ),
@@ -137,7 +137,7 @@ def test_source_module_play_audio_file_is_blocked_too():
 
     This calls the source module directly, exactly as those call sites do.
     """
-    from tools import voice_mode
+    from speech.voice import mode as voice_mode
 
     assert voice_mode.play_audio_file("/tmp/does-not-matter.wav") is False
 

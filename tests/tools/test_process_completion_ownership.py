@@ -19,11 +19,16 @@ import pytest
 
 
 def _make_db(tmp_path, monkeypatch, *, sessions):
-    """A real state.db with ``sessions`` = [(id, parent_id, end_reason)]."""
+    """A real state.db with ``sessions`` = [(id, parent_id, end_reason)].
+
+    The store location is the profile's ``$HERMES_HOME/state.db`` (``persistence_assembly``); the
+    ``hermes_state.DEFAULT_DB_PATH`` patch this used to rely on is deprecated and no longer read,
+    so the home itself is pointed at ``tmp_path``.
+    """
     import hermes_state
 
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     db_path = tmp_path / "state.db"
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", db_path)
     db = hermes_state.SessionDB(db_path=db_path)
     for session_id, parent, end_reason in sessions:
         db.create_session(session_id, "local", parent_session_id=parent)
@@ -64,7 +69,7 @@ def _queued_completions(registry):
 def test_sibling_session_does_not_consume_the_spawners_completion(tmp_path, monkeypatch):
     """SESSION B (same chat key, not the spawner) must not receive A's completion."""
     from gateway.session_context import scoped_current_session_id
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     chat_key = "agent:main:local:dm:local-deadbeef"
     # A spawned the process and was compressed mid-turn into C; B is a second child of
@@ -83,7 +88,7 @@ def test_sibling_session_does_not_consume_the_spawners_completion(tmp_path, monk
         delivered = registry.drain_notifications(session_key=chat_key)
 
     assert delivered == [], (
-        "session B consumed a completion for process %s, spawned by sess-a" % session.id
+        f"session B consumed a completion for process {session.id}, spawned by sess-a"
     )
     assert [e["session_id"] for e in _queued_completions(registry)] == [session.id], (
         "the completion must stay queued for its owner"
@@ -93,7 +98,7 @@ def test_sibling_session_does_not_consume_the_spawners_completion(tmp_path, monk
 def test_spawner_and_its_continuation_still_receive_the_completion(tmp_path, monkeypatch):
     """The spawner and its compression continuation DO own the completion."""
     from gateway.session_context import scoped_current_session_id
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     chat_key = "agent:main:local:dm:local-deadbeef"
     _make_db(tmp_path, monkeypatch, sessions=[
@@ -117,8 +122,8 @@ def test_receipt_is_scoped_to_the_spawner_and_its_tip(tmp_path, monkeypatch):
     """The durable receipt agrees: the tip reads it, a sibling does not."""
     from gateway.session_context import scoped_current_session_id
     from hermes_constants import get_hermes_home
-    from tools.process_registry import ProcessRegistry
-    from tools.process_registry_results import load_completed_results
+    from terminal_backends.process_registry import ProcessRegistry
+    from terminal_backends.process_registry_results import load_completed_results
 
     chat_key = "agent:main:local:dm:local-deadbeef"
     _make_db(tmp_path, monkeypatch, sessions=[
@@ -147,7 +152,7 @@ def test_receipt_is_scoped_to_the_spawner_and_its_tip(tmp_path, monkeypatch):
 def test_completion_naming_its_spawner_is_never_ownerless(tmp_path, monkeypatch, drainer, key):
     """A completion that names its spawner is never consumed without proof of ownership."""
     from gateway.session_context import scoped_current_session_id
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     _make_db(tmp_path, monkeypatch, sessions=[
         ("sess-a", None, "compression"),
@@ -170,7 +175,7 @@ def test_vetoed_by_every_drainer_reaches_a_terminal_state(tmp_path, monkeypatch,
     session that proved it is not the spawner."""
     import logging
 
-    import tools.process_registry as pr
+    import terminal_backends.process_registry as pr
     from gateway.session_context import scoped_current_session_id
 
     chat_key = "agent:main:local:dm:local-deadbeef"
@@ -187,7 +192,7 @@ def test_vetoed_by_every_drainer_reaches_a_terminal_state(tmp_path, monkeypatch,
     step = pr._completion_hold_ceiling_seconds() / (pr._SPAWNER_VETO_MAX_ATTEMPTS - 1)
 
     terminal_at = None
-    with caplog.at_level(logging.WARNING, logger="tools.process_registry"):
+    with caplog.at_level(logging.WARNING, logger="terminal_backends.process_registry"):
         for n in range(1, 3 * pr._SPAWNER_VETO_MAX_ATTEMPTS):
             drainer = ("sess-b", "sess-d")[n % 2]
             with scoped_current_session_id(drainer):
@@ -205,7 +210,7 @@ def test_vetoed_by_every_drainer_reaches_a_terminal_state(tmp_path, monkeypatch,
 def test_vetoes_in_a_burst_do_not_exhaust_the_owners_notice(tmp_path, monkeypatch):
     """An idle CLI drains ~10x/s: a sibling's veto count alone must not drop the spawner's notice
     while the spawner is merely mid-turn. The owner still receives it afterwards."""
-    import tools.process_registry as pr
+    import terminal_backends.process_registry as pr
     from gateway.session_context import scoped_current_session_id
 
     chat_key = "agent:main:local:dm:local-deadbeef"

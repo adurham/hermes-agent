@@ -28,8 +28,8 @@ import json
 from unittest.mock import MagicMock, patch
 
 import hermes_cli.personas as ruflo
-import tools.async_delegation as ad
-import tools.delegate_tool as dt
+import agent.subagents.background as ad
+import agent.subagents.spawn as dt
 import tools.delegate_tool_routing as dtr
 
 
@@ -373,7 +373,7 @@ def test_pinned_role_never_inherits_the_parent_fallback_chain():
     entry_map = {
         "exo-dsv41": {"model": "dsv41", "provider": "exo", "pinned": True},
     }
-    from tools.delegate_tool import _resolve_task_routes
+    from agent.subagents.spawn import _resolve_task_routes
 
     with patch.object(dt, "_load_config", return_value=dict(ROSTER_CFG)), patch.object(
         ruflo, "get_role_entry_map", return_value=dict(entry_map)

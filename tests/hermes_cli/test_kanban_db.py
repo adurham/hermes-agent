@@ -511,8 +511,14 @@ def test_respawn_guard_ignores_quota_text_superseded_by_a_later_run(kanban_home)
     "pid ... exited rate-limited (quota wall)". Every later dispatch returned `blocker_auth` for them, so they sat in
     `ready` for hours while the quota window was long over. There was no CLI way out: `unblock` clears the field only for
     blocked/scheduled rows, `promote` refuses `ready`, and `block`+`unblock` trips the unblock-loop detector into triage.
-    Once a later run ends blocked/completed/review_requested, the text is a diagnosis of an OLDER run: it must neither
-    guard the card nor survive to guard it later.
+    Once a later run ends blocked/completed/review_requested, the text is a diagnosis of an OLDER run and must not
+    guard the card.
+
+    v0.23.6 (#119070) fixes this by judging the latest run's own ``error`` (``_blocker_evidence``) instead of NULLing
+    the stamp, because a NULL stamp is the operator's retry latch. The fork's earlier version of this test also pinned
+    "and the stamp is cleared"; that was an implementation detail of the pre-#119070 fix, so the guarantee pinned here
+    is the one that matters: the guard lets the card respawn. The stamp-as-retry-latch half is covered by
+    ``test_kanban_respawn_guard.py``.
     """
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="stale quota", assignee="a")
@@ -529,10 +535,9 @@ def test_respawn_guard_ignores_quota_text_superseded_by_a_later_run(kanban_home)
         conn.commit()
 
         assert kbd.check_respawn_guard(conn, tid) is None
-        # And the dead text is gone, so it cannot guard a future dispatch either.
-        assert conn.execute(
-            "SELECT last_failure_error FROM tasks WHERE id=?", (tid,)
-        ).fetchone()[0] is None
+        # Repeat dispatches stay unguarded: nothing re-reads the stale stamp as evidence while the latest
+        # run is a blocked run with no error text of its own.
+        assert kbd.check_respawn_guard(conn, tid) is None
 
 
 def test_respawn_guard_ignores_auth_words_in_crashed_worker_output(kanban_home):
@@ -591,17 +596,17 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
     never parks the card as a bare ``blocked``, the run is tagged
     ``infrastructure`` and the guard spaces the retries. A control spawn
     failure on the same card still counts."""
-    from tools import process_registry
+    from gateway import systemd_scope
 
     # The guard under test is Linux-only: restart_safe_gateway_child_argv returns
     # "in_process" immediately when _IS_LINUX is False, before it ever consults
     # INVOCATION_ID or the supervised-gateway/systemd-scope probes this test
     # stubs. Simulating a managed Linux gateway purely through mocks needs the
     # platform flag pinned too, or the refusal path is never entered on darwin.
-    monkeypatch.setattr(process_registry, "_IS_LINUX", True)
-    monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr(systemd_scope, "_IS_LINUX", True)
+    monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway")
-    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: False)
+    monkeypatch.setattr(systemd_scope, "_systemd_run_user_scope_available", lambda: False)
     monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
 
     def spawn_via_real_boundary(task, workspace, board=None):

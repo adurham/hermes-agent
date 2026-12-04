@@ -22,8 +22,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tools.delegate_tool import _resolve_task_routes
-from tools.delegate_tool_config import _resolve_delegation_credentials
+from agent.subagents.spawn import _resolve_task_routes
+from agent.subagents.config import _resolve_delegation_credentials
 
 PARENT_PROVIDER = "p-parent"
 TOP_PROVIDER = "p-top"

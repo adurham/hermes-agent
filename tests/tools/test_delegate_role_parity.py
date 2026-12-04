@@ -15,7 +15,7 @@ import pytest
 
 import hermes_cli.personas as ruflo
 import tools.delegation_router as dr
-from tools.delegate_tool import _resolve_task_routes
+from agent.subagents.spawn import _resolve_task_routes
 
 PARENT_PROVIDER = "p-parent"
 PARENT_MODEL = "parent-model"

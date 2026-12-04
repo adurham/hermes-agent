@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 import cli as cli_module
 import tools.skills_tool as skills_tool_module
 from cli import HermesCLI
+from hermes_cli.cli_modal_mixin import ClarifyLine
 from hermes_cli.callbacks import prompt_for_secret
 from tools.skills_tool import set_secret_capture_callback
 
@@ -164,6 +165,8 @@ def test_clarify_callback_fires_attention_signals():
     cli._clarify_multi_base = None
     cli._clarify_prefill = ""
     cli._clarify_deadline = None
+    # v0.23.6: the callback queues behind a ClarifyLine (a turn and a mid-turn plugin command take turns).
+    cli._clarify_line = ClarifyLine()
     cli._fire_attention_signals = MagicMock()
     cli._paint_now = MagicMock()
     cli._persist_prompt_summary = MagicMock()

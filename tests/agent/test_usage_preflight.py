@@ -101,12 +101,20 @@ class TestBlockedGauge:
         _catalog(monkeypatch, {MODEL: {"usage_level": "medium"}})
         assert up.blocked_gauge(_agent(), provider="nous", model=MODEL, base_url=BASE_URL) is None
 
-    def test_top_tier_gauge_blocks_a_model_the_catalog_marks_top_tier(self, monkeypatch):
+    def test_top_tier_gauge_never_preempts_even_a_model_the_catalog_marks_top_tier(self, monkeypatch):
+        # v0.23.6 removed the catalog's top-tier mark (``is_top_tier``): a full top-tier gauge now
+        # only explains a refusal, it never blocks a row up front. The fork's preflight follows —
+        # a stale ``usage_level`` row in a cached catalog must not bring the preemptive switch back.
         _portal(monkeypatch, _window(_gauge("day", used_bp=100),
                                      _gauge("top_tier", scope=SCOPE_TOP_TIER)))
         _catalog(monkeypatch, {MODEL: {"usage_level": "top_tier"}})
+        assert up.blocked_gauge(_agent(), provider="nous", model=MODEL, base_url=BASE_URL) is None
+
+    def test_an_all_scope_gauge_still_blocks_beside_a_full_top_tier_one(self, monkeypatch):
+        # Control: dropping the tier mark must not weaken the rule that still applies.
+        _portal(monkeypatch, _window(_gauge("day"), _gauge("top_tier", scope=SCOPE_TOP_TIER)))
         g = up.blocked_gauge(_agent(), provider="nous", model=MODEL, base_url=BASE_URL)
-        assert g is not None and g.id == "top_tier"
+        assert g is not None and g.id == "day"
 
     def test_top_tier_gauge_never_preempts_a_model_with_no_tier_mark(self, monkeypatch):
         """A wrong switch spends another provider's quota; the reactive 402 still catches this one."""

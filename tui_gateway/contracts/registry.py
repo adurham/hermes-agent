@@ -121,6 +121,14 @@ def event(name: str, payload: type[Payload] | None = None, *, doc: str = "") -> 
 # JSON-RPC ``4000`` with the field path, never a silent ignore. Results and payloads are OUR bug when
 # raises, which is what makes the suite the gate.
 
+def __getattr__(name: str):
+    """``registry.STRICT`` for readers, evaluated per access: an import-time constant would freeze whatever
+    environment the process launched with (``_report`` reads the variable at call time for the same reason)."""
+    if name == "STRICT":
+        return bool(os.environ.get("HERMES_TEST_ISOLATION"))
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 class ContractViolation(AssertionError):
     """A result or payload the gateway produced does not match its declared contract."""
 

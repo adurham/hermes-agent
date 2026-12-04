@@ -27,8 +27,8 @@ import types
 
 import pytest
 
-import model_tools
-from tools import mcp_tool_agent as mcp_agent
+from tools import schemas as model_tools  # get_tool_definitions lives here; model_tools is a shim
+from agent import tool_snapshot as mcp_agent
 from tools.tool_search_catalog import BRIDGE_TOOL_NAMES
 
 

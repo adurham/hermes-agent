@@ -112,7 +112,7 @@ def stage_proposal(proposal: dict[str, Any]) -> Optional[dict[str, Any]]:
     pending record, or None if staging failed (logged, never raised — a lost
     proposal must not take session exit down with it).
     """
-    from tools import write_approval as wa
+    from approval import write_approval as wa
 
     payload = _proposal_payload(proposal)
     try:
@@ -194,7 +194,7 @@ def confirm_and_commit(
                 _spinner.stop("")
             except Exception:
                 pass
-        from tools import write_approval as wa
+        from approval import write_approval as wa
         auto = wa.auto_apply_enabled()  # memory.auto_apply: full automatic memory management
         for p in _classify_proposals(proposals):
             if auto:

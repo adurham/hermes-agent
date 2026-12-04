@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from tools.delegate_tool_child_run import _SchemaOutcome, _build_result_entry
+from agent.subagents.child_run import _SchemaOutcome, _build_result_entry
 
 _NO_SCHEMA = _SchemaOutcome(None, None, [], 0)
 _EVENT = {"from_model": "claude-opus-5-5", "from_provider": "claude-subscription-directsdk-experimental",
@@ -51,7 +51,7 @@ def test_fallen_back_child_reports_live_fields_events_and_notice():
 def test_completion_label_renders_fallback_marker_from_entry():
     """The async completion path copies these fields onto its event and renders the label
     with _result_model_label — the entry must now carry what it reads."""
-    from tools.process_registry import _result_model_label
+    from terminal_backends.process_registry import _result_model_label
 
     entry = _entry(_child(model="glm-5.3", provider="ollama-cloud", _fallback_activated=True,
                           _fallback_events=[dict(_EVENT)]))

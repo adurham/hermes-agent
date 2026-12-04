@@ -22,8 +22,8 @@ from unittest.mock import MagicMock, patch
 
 import hermes_yaml as yaml
 
-import tools.async_delegation as ad
-import tools.delegate_tool as dt
+import agent.subagents.background as ad
+import agent.subagents.spawn as dt
 from hermes_constants import get_hermes_home
 
 _PARENT_REASONING = {"enabled": True, "effort": "medium"}

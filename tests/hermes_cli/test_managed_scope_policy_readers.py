@@ -70,7 +70,7 @@ def test_passive_update_check_honors_a_managed_opt_out(homes, tmp_path, monkeypa
 
 
 def test_private_url_allowance_honors_a_managed_deny(homes, monkeypatch):
-    from tools import url_safety
+    from utils import url_safety
 
     home, managed, reset = homes
     monkeypatch.delenv("HERMES_ALLOW_PRIVATE_URLS", raising=False)
@@ -100,7 +100,7 @@ def test_website_blocklist_applies_a_managed_policy_even_without_a_user_file(hom
 
 
 def test_sandbox_env_passthrough_honors_a_managed_list(homes):
-    from tools import env_passthrough
+    from terminal_backends import env_passthrough
 
     home, managed, reset = homes
     _write(home / "config.yaml", "terminal:\n  env_passthrough: [PROBE_USER_VAR]\n")

@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 from agent.agent_runtime_helpers import _re_resolve_route_output_cap
 from run_agent import AIAgent
-from tools.delegate_tool_config import _inherited_child_max_tokens
+from agent.subagents.config import _inherited_child_max_tokens
 
 EXO = "http://exo.test:52415/v1"
 CLOUD = "https://ollama.com/v1"

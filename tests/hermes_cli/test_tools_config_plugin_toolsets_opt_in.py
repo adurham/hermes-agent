@@ -11,10 +11,12 @@ import pytest
 @pytest.fixture
 def plugin_toolsets(monkeypatch):
     import hermes_cli.tools_config as tc
-    import toolsets
+    from tools import toolsets
 
     keys = {"probe_listed", "probe_unlisted"}
     monkeypatch.setattr(tc, "_get_plugin_toolset_keys", lambda: set(keys))
+    # v0.23.6 reads plugin toolsets (keys + default_platforms) through one view, not the keys-only helper.
+    monkeypatch.setattr(toolsets, "_plugin_toolset_view", lambda: (set(keys), {}))
     original = toolsets.resolve_toolset
 
     def resolve(name, visited=None, *, include_registry=True):  # mirrors toolsets.resolve_toolset

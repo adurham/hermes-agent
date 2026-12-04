@@ -112,8 +112,8 @@ def _tool_defs(*names):
 
 def _build_agent(transient_home):
     with (
-        patch("model_tools.get_tool_definitions", return_value=_tool_defs("web_search")),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=_tool_defs("web_search")),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         agent = AIAgent(
@@ -151,7 +151,7 @@ def _run(agent, plan, clock, *, max_iterations=40, on_call=None):
         patch("agent.agent_runtime_helpers._rebuild_primary_client", _primary_client_rebuild),
         patch("agent.turn_empty_response.interruptible_backoff_sleep", lambda *a, **k: None),
         patch("agent.empty_response_guard._monotonic", clock),
-        patch("model_tools.handle_function_call", return_value="ok"),
+        patch("tools.calls.handle_function_call", return_value="ok"),
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),

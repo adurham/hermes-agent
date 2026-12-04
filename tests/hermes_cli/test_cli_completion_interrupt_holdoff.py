@@ -19,7 +19,7 @@ post-turn drain runs normally).
 import queue
 
 from cli import HermesCLI
-from tools.process_registry_notifications import ProcessNotificationBatch
+from agent.completion_notices.rendering import ProcessNotificationBatch
 
 
 def _make_event(pid: str = "proc-1") -> dict:
@@ -44,11 +44,11 @@ class _FakeRegistry:
 
 def _install_delegation_stubs(monkeypatch):
     monkeypatch.setattr(
-        "tools.async_delegation.claim_event_delivery",
+        "agent.subagents.background.claim_event_delivery",
         lambda evt, consumer: "claim",
     )
     monkeypatch.setattr(
-        "tools.async_delegation.complete_event_delivery",
+        "agent.subagents.background.complete_event_delivery",
         lambda evt, token: None,
     )
 
@@ -63,7 +63,7 @@ def test_drain_skipped_while_interrupt_in_flight(monkeypatch):
     cli._last_turn_interrupted = True
 
     registry = _FakeRegistry([_make_event("proc-A"), _make_event("proc-B")])
-    monkeypatch.setattr("tools.process_registry.process_registry", registry)
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry", registry)
     _install_delegation_stubs(monkeypatch)
 
     cli._drain_process_notifications("cli-post-turn")
@@ -83,7 +83,7 @@ def test_drain_resumes_on_next_user_turn(monkeypatch):
     cli._last_turn_interrupted = True
 
     registry = _FakeRegistry([_make_event("proc-A")])
-    monkeypatch.setattr("tools.process_registry.process_registry", registry)
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry", registry)
     _install_delegation_stubs(monkeypatch)
 
     # Interrupt in flight → skipped.
@@ -118,7 +118,7 @@ def test_drain_default_behavior_unchanged(monkeypatch):
     cli._last_turn_interrupted = False
 
     registry = _FakeRegistry([_make_event("proc-X")])
-    monkeypatch.setattr("tools.process_registry.process_registry", registry)
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry", registry)
     _install_delegation_stubs(monkeypatch)
 
     cli._drain_process_notifications("cli-idle")

@@ -28,8 +28,8 @@ def _tool_defs():
 def loop_agent():
     from run_agent import AIAgent
     with (
-        patch("model_tools.get_tool_definitions", return_value=_tool_defs()),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=_tool_defs()),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         agent = AIAgent(
@@ -84,7 +84,7 @@ def _run(agent, responses):
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),
-        patch("model_tools.handle_function_call", return_value="ok"),
+        patch("tools.calls.handle_function_call", return_value="ok"),
     ):
         return agent.run_conversation("do the thing")
 

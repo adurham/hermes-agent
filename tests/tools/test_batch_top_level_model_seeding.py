@@ -21,8 +21,8 @@ children, AND it never clobbers a per-task choice.
 
 from unittest.mock import MagicMock, patch
 
-import tools.async_delegation as ad
-import tools.delegate_tool as dt
+import agent.subagents.background as ad
+import agent.subagents.spawn as dt
 
 
 def _dispatch(tasks, **kwargs):

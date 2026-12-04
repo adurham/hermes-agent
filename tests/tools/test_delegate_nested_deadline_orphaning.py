@@ -49,7 +49,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-import tools.delegate_tool as dt
+import agent.subagents.spawn as dt
 from agent.tool_executor import execute_tool_calls_sequential
 
 # Generic deadline used for every test in this module. Tight enough to keep
@@ -97,7 +97,7 @@ def _make_agent(tmp_path: Path, *, depth: int) -> object:
 
     with (
         patch(
-            "model_tools.get_tool_definitions",
+            "tools.schemas.get_tool_definitions",
             return_value=[
                 {
                     "type": "function",
@@ -109,7 +109,7 @@ def _make_agent(tmp_path: Path, *, depth: int) -> object:
                 }
             ],
         ),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("hermes_cli.config.load_config", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
         patch("run_agent._hermes_home", tmp_path),
@@ -150,8 +150,8 @@ def _make_slow_child(tmp_path: Path, index: int, *, runtime: float, started=None
     from run_agent import AIAgent
 
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("hermes_cli.config.load_config", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
         patch("run_agent._hermes_home", tmp_path),
@@ -302,7 +302,7 @@ def test_generic_deadline_still_applies_to_sibling_tools(tmp_path, monkeypatch):
         # ``model_tools.handle_function_call`` directly. ``run_agent.handle_function_call``
         # is now only a PEP-562 plugin-compat pointer (see compat_manifest.json), so
         # patching it no longer intercepts anything and the real tool would run.
-        with patch("model_tools.handle_function_call", side_effect=_dispatch):
+        with patch("tools.calls.handle_function_call", side_effect=_dispatch):
             execute_tool_calls_sequential(
                 agent,
                 SimpleNamespace(

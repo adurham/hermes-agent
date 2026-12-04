@@ -67,7 +67,7 @@ def test_fragments_omit_bg_segment_when_idle():
 
 
 # ── Background terminal-process indicator (⚙ N) ───────────────────────────
-# Source of truth is tools.process_registry.process_registry._running (a dict
+# Source of truth is terminal_backends.process_registry.process_registry._running (a dict
 # of currently-running shell processes spawned by terminal(background=true)).
 # Distinct from /bg tasks above: ▶ counts agent threads, ⚙ counts
 # shell processes. Both can be active simultaneously.
@@ -84,7 +84,7 @@ class _FakeRunningRegistry:
 
 
 def _patch_process_registry(monkeypatch, count: int) -> None:
-    import tools.process_registry as pr_mod
+    import terminal_backends.process_registry as pr_mod
     monkeypatch.setattr(pr_mod, "process_registry", _FakeRunningRegistry(count))
 
 
@@ -103,7 +103,7 @@ def _patch_process_registry(monkeypatch, count: int) -> None:
 
 
 # ── Background/async subagent indicator (⛓ N) ─────────────────────────────
-# Source of truth is tools.async_delegation.active_task_count() — the count
+# Source of truth is agent.subagents.background.active_task_count() — the count
 # of actual child subagent TASKS currently running (a batch expands to its
 # child count, e.g. a 3-task fan-out contributes 3, not 1 pool slot).
 # Distinct from ▶ (/background agent threads) and ⚙ (shell processes); all
@@ -111,7 +111,7 @@ def _patch_process_registry(monkeypatch, count: int) -> None:
 
 
 def _patch_async_active(monkeypatch, count: int) -> None:
-    import tools.async_delegation as ad_mod
+    import agent.subagents.background as ad_mod
     monkeypatch.setattr(ad_mod, "active_task_count", lambda: count)
 
 
@@ -127,7 +127,7 @@ def test_snapshot_reports_zero_when_no_background_subagents(monkeypatch):
 def test_snapshot_safe_when_async_active_count_raises(monkeypatch):
     """If active_task_count() raises the snapshot stays at 0; no propagate."""
     cli_obj = _make_cli()
-    import tools.async_delegation as ad_mod
+    import agent.subagents.background as ad_mod
 
     def _boom():
         raise RuntimeError("boom")
@@ -181,7 +181,7 @@ def test_snapshot_expands_batch_to_child_task_count():
     active_task_count() (not the coarser active_count() unit/slot counter)
     is the badge's source of truth so the number reflects real concurrent
     subagent work, not how many async-pool slots are occupied."""
-    import tools.async_delegation as ad_mod
+    import agent.subagents.background as ad_mod
 
     cli_obj = _make_cli()
     ad_mod._reset_for_tests()

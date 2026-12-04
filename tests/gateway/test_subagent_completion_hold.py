@@ -19,8 +19,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import tools.delegate_tool as dt
-import tools.process_registry as pr
+import agent.subagents.spawn as dt
+import terminal_backends.process_registry as pr
 
 
 class _Child:

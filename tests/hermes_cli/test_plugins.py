@@ -216,7 +216,7 @@ class TestPluginDiscovery:
         # fits the 64-char provider cap with the tool verb intact instead of being hash-clamped.
         [internal_name] = manager.get_portable_mcp_servers()
         assert internal_name == "worker"
-        from tools.mcp_tool_schema import mcp_prefixed_tool_name
+        from tools.mcp.schema import mcp_prefixed_tool_name
         wire = mcp_prefixed_tool_name(internal_name, "nvapp_client_get_driver_status")
         assert wire.endswith("__nvapp_client_get_driver_status") and len(wire) <= 64
         assert manager._plugins["portable.test"].enabled is True
@@ -1630,8 +1630,8 @@ class TestForceReloadSymmetry:
         mock_registry = MagicMock()
         mock_registry.dispatch.side_effect = _dispatch
 
-        with patch("model_tools.registry", mock_registry):
-            from model_tools import handle_function_call
+        with patch("tools.calls.registry", mock_registry):
+            from tools.calls import handle_function_call
 
             result = handle_function_call(
                 "web_search",
@@ -1792,7 +1792,7 @@ class TestResolvePreToolBlock:
 
     def test_approve_gate_receives_tool_observability_context(self, monkeypatch):
         from hermes_cli.plugins import resolve_pre_tool_block
-        from tools import approval_context
+        from approval import context as approval_context
 
         seen = {}
         monkeypatch.setattr(
@@ -1807,7 +1807,7 @@ class TestResolvePreToolBlock:
             seen["tool_call_id"] = approval_context._approval_tool_call_id.get()
             return {"approved": True, "message": None}
 
-        monkeypatch.setattr("tools.approval.request_tool_approval", _approve)
+        monkeypatch.setattr("approval.gate.request_tool_approval", _approve)
 
         assert resolve_pre_tool_block(
             "write_file",
@@ -1839,7 +1839,7 @@ class TestResolvePreToolBlock:
             seen["rule_key"] = kwargs.get("rule_key")
             return {"approved": True, "message": None}
 
-        monkeypatch.setattr("tools.approval.request_tool_approval", _approve)
+        monkeypatch.setattr("approval.gate.request_tool_approval", _approve)
 
         assert resolve_pre_tool_block("write_file", {}) is None
         assert seen == {
@@ -1857,7 +1857,7 @@ class TestResolvePreToolBlock:
         )
         def _boom(*a, **k):
             raise RuntimeError("gate crashed")
-        monkeypatch.setattr("tools.approval.request_tool_approval", _boom)
+        monkeypatch.setattr("approval.gate.request_tool_approval", _boom)
         msg = resolve_pre_tool_block("terminal", {})
         assert msg is not None and "gate failed" in msg  # fail-closed
 
@@ -2252,7 +2252,7 @@ class TestPluginToolVisibility:
         mgr.discover_and_load()
         monkeypatch.setattr(plugins_mod, "_plugin_manager", mgr)
 
-        from model_tools import get_tool_definitions
+        from tools.schemas import get_tool_definitions
 
         def _reachable(tools):
             names = [t["function"]["name"] for t in tools]
@@ -2374,13 +2374,14 @@ class TestPluginCommands:
         assert mgr._plugin_commands[cli_only.name]["description"] == "Plugin handler"
 
     def test_register_command_refuses_a_tui_dispatched_builtin(self, caplog):
-        """``focus``/``snapshot`` are CLI-only and ungated, so the CLI-only carve-out alone
-        would accept them — but the Desktop/TUI gateway runs its own handler for them ahead
-        of plugins, so the plugin handler would never run on any surface. Refuse the name."""
+        """``backup`` is CLI-only and ungated, so the CLI-only carve-out alone would accept it —
+        but the Desktop/TUI gateway runs its own handler for it ahead of plugins, so the plugin
+        handler would never run on any surface. Refuse the name. (v0.23.6 retired ``focus``,
+        ``snapshot`` and ``snap``; the retired-name rule already refuses those.)"""
         from hermes_cli.commands import TUI_DISPATCHED_BUILTINS, resolve_command
 
-        covered = [n for n in ("focus", "snapshot", "snap") if n in TUI_DISPATCHED_BUILTINS]
-        assert covered == ["focus", "snapshot", "snap"]
+        covered = [n for n in ("backup",) if n in TUI_DISPATCHED_BUILTINS]
+        assert covered == ["backup"]
         for name in covered:
             builtin = resolve_command(name)
             assert builtin is not None and builtin.cli_only and not builtin.gateway_config_gate

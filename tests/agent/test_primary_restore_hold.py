@@ -60,8 +60,8 @@ def _transient_primary():
 
 def _make_agent(fallback_model=None):
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         agent = AIAgent(
@@ -153,7 +153,10 @@ class TestArming:
     def test_rate_limit_reason_keeps_own_cooldown_not_hold(self):
         agent = _make_agent(FB)
         agent._primary_unproven_since_restore = True
-        with patch("agent.fallback_cooldown.time.monotonic", new=lambda: FROZEN):
+        # The rate-limit cooldown runs on upstream's suspend-inclusive deadline clock (v0.23.6); the hold is
+        # fork-owned and still reads time.monotonic. Freeze both so "armed" is `> FROZEN` on either clock.
+        with patch("agent.fallback_cooldown.time.monotonic", new=lambda: FROZEN), \
+                patch("agent.fallback_cooldown.hermes_time.deadline_clock", new=lambda: FROZEN):
             _activate(agent, reason=FailoverReason.rate_limit)
             assert float(getattr(agent, "_primary_restore_hold_until", 0.0) or 0.0) == 0.0
             assert agent._rate_limited_until > FROZEN  # the existing cooldown did arm

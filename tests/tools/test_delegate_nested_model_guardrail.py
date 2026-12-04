@@ -26,8 +26,8 @@ test_delegate_role_fallback.py respectively.
 import json
 from unittest.mock import MagicMock, patch
 
-import tools.async_delegation as ad
-import tools.delegate_tool as dt
+import agent.subagents.background as ad
+import agent.subagents.spawn as dt
 
 
 def _dispatch(tasks, depth=0, **kwargs):

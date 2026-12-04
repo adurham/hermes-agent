@@ -21,7 +21,7 @@ def _stub_cli():
 
 @pytest.fixture(autouse=True)
 def _clean_async_delegation_records():
-    import tools.async_delegation as ad_mod
+    import agent.subagents.background as ad_mod
     ad_mod._reset_for_tests()
     yield
     ad_mod._reset_for_tests()
@@ -31,7 +31,7 @@ def test_stop_no_args_falls_through_to_whole_session_stop(capsys):
     """Bare /stop (no id) must still take the original whole-session path —
     exercised via the 'no running background processes' fast exit when
     nothing is running, proving it did NOT try to parse an id."""
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     with patch.object(process_registry, "list_sessions", return_value=[]):
         CLICommandsMixin._handle_stop_command(_stub_cli(), "/stop")
@@ -47,7 +47,7 @@ def test_stop_with_unknown_id_reports_not_found(capsys):
 
 
 def test_stop_with_id_cancels_only_that_delegation(capsys):
-    import tools.async_delegation as ad_mod
+    import agent.subagents.background as ad_mod
 
     calls_target, calls_other = [], []
     with ad_mod._records_lock:
@@ -72,7 +72,7 @@ def test_stop_with_id_cancels_only_that_delegation(capsys):
 
 
 def test_stop_with_id_already_done_reports_cleanly(capsys):
-    import tools.async_delegation as ad_mod
+    import agent.subagents.background as ad_mod
 
     with ad_mod._records_lock:
         ad_mod._records["deleg_done"] = {
@@ -89,8 +89,8 @@ def test_stop_with_id_already_done_reports_cleanly(capsys):
 def test_stop_with_id_does_not_touch_process_registry(capsys):
     """A targeted /stop <id> must return before reaching process_registry.kill_all —
     it only signals the one matching delegation."""
-    import tools.async_delegation as ad_mod
-    from tools.process_registry import process_registry
+    import agent.subagents.background as ad_mod
+    from terminal_backends.process_registry import process_registry
 
     with ad_mod._records_lock:
         ad_mod._records["deleg_target"] = {

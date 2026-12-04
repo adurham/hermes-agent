@@ -31,7 +31,7 @@ import logging
 import unittest
 from unittest.mock import MagicMock, patch
 
-from tools.delegate_tool import _build_child_agent
+from agent.subagents.spawn import _build_child_agent
 from agent import turn_context
 
 
@@ -78,10 +78,10 @@ def _build(parent, **overrides):
 class TestDispatchIdentityStashAndSpawnLog(unittest.TestCase):
     """_build_child_agent stamps the identity AND logs it at spawn time."""
 
-    @patch("tools.delegate_tool._load_config", return_value={})
+    @patch("agent.subagents.config._load_config", return_value={})
     def test_agent_type_dispatch_stash_and_log(self, _cfg):
         parent = _make_parent()
-        with self.assertLogs("tools.delegate_tool", level="INFO") as cm:
+        with self.assertLogs("agent.subagents.spawn", level="INFO") as cm:
             child = _build(parent, agent_type="coder")
 
         self.assertEqual(child._delegate_agent_type, "coder")
@@ -94,10 +94,10 @@ class TestDispatchIdentityStashAndSpawnLog(unittest.TestCase):
         self.assertIn("role=leaf", line)
         self.assertIn("agent_type=coder", line)
 
-    @patch("tools.delegate_tool._load_config", return_value={"max_spawn_depth": 2})
+    @patch("agent.subagents.config._load_config", return_value={"max_spawn_depth": 2})
     def test_orchestrator_dispatch_stash_and_log(self, _cfg):
         parent = _make_parent()
-        with self.assertLogs("tools.delegate_tool", level="INFO") as cm:
+        with self.assertLogs("agent.subagents.spawn", level="INFO") as cm:
             child = _build(parent, role="orchestrator")
 
         self.assertEqual(child._delegate_role, "orchestrator")
@@ -110,10 +110,10 @@ class TestDispatchIdentityStashAndSpawnLog(unittest.TestCase):
         self.assertIn("role=orchestrator", line)
         self.assertIn("agent_type=none", line)
 
-    @patch("tools.delegate_tool._load_config", return_value={})
+    @patch("agent.subagents.config._load_config", return_value={})
     def test_bare_leaf_dispatch_stash_and_log(self, _cfg):
         parent = _make_parent()
-        with self.assertLogs("tools.delegate_tool", level="INFO") as cm:
+        with self.assertLogs("agent.subagents.spawn", level="INFO") as cm:
             child = _build(parent)
 
         self.assertEqual(child._delegate_role, "leaf")
@@ -170,7 +170,7 @@ class TestResultEntryIdentity(unittest.TestCase):
         return child
 
     def test_success_entry_carries_identity(self):
-        from tools.delegate_tool import _run_single_child
+        from agent.subagents.spawn import _run_single_child
 
         child = self._child(agent_type="coder", role="leaf")
 
@@ -184,14 +184,14 @@ class TestResultEntryIdentity(unittest.TestCase):
 
         child.run_conversation = _run_conversation
         parent = _make_parent()
-        with patch("tools.delegate_tool._load_config", return_value={}):
+        with patch("agent.subagents.config._load_config", return_value={}):
             entry = _run_single_child(0, "goal", child, parent)
 
         self.assertEqual(entry["role"], "leaf")
         self.assertEqual(entry["agent_type"], "coder")
 
     def test_success_entry_identity_none_for_untagged_child(self):
-        from tools.delegate_tool import _run_single_child
+        from agent.subagents.spawn import _run_single_child
 
         child = self._child()
 
@@ -205,7 +205,7 @@ class TestResultEntryIdentity(unittest.TestCase):
 
         child.run_conversation = _run_conversation
         parent = _make_parent()
-        with patch("tools.delegate_tool._load_config", return_value={}):
+        with patch("agent.subagents.config._load_config", return_value={}):
             entry = _run_single_child(0, "goal", child, parent)
 
         # role is always stashed by _build_child_agent ("leaf" is the

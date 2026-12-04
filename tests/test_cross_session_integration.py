@@ -451,7 +451,7 @@ def test_run_single_child_writes_and_clears_durable_subagent_registry(cst, home)
     from unittest.mock import MagicMock
 
     from tools.cross_session_transport import list_registered_subagents
-    from tools.delegate_tool import _run_single_child
+    from agent.subagents.spawn import _run_single_child
 
     parent = MagicMock()
     parent.session_id = "sess-durable-registry"
@@ -528,7 +528,7 @@ def test_delegate_task_spawn_warns_on_real_cwd_collision(cst, home, monkeypatch)
     from unittest.mock import MagicMock, patch
 
     from tools.cross_session_transport import register_subagent
-    from tools.delegate_tool import _build_child_agent
+    from agent.subagents.spawn import _build_child_agent
 
     collision_cwd = str(home / "shared-repo")
 
@@ -551,7 +551,7 @@ def test_delegate_task_spawn_warns_on_real_cwd_collision(cst, home, monkeypatch)
     parent.model = "test-model"
 
     with patch(
-        "tools.delegate_tool._resolve_workspace_hint", return_value=collision_cwd
+        "agent.subagents.spawn._resolve_workspace_hint", return_value=collision_cwd
     ), patch("run_agent.AIAgent") as MockAgent:
         mock_child = MagicMock()
         MockAgent.return_value = mock_child
@@ -584,7 +584,7 @@ def test_delegate_task_spawn_no_warning_when_no_collision(cst, home, monkeypatch
     from unittest.mock import MagicMock, patch
 
     from tools.cross_session_transport import register_subagent
-    from tools.delegate_tool import _build_child_agent
+    from agent.subagents.spawn import _build_child_agent
 
     register_subagent(
         subagent_id="sa-0-elsewhere",
@@ -603,7 +603,7 @@ def test_delegate_task_spawn_no_warning_when_no_collision(cst, home, monkeypatch
     parent.model = "test-model"
 
     with patch(
-        "tools.delegate_tool._resolve_workspace_hint",
+        "agent.subagents.spawn._resolve_workspace_hint",
         return_value=str(home / "my-own-repo"),
     ), patch("run_agent.AIAgent") as MockAgent:
         mock_child = MagicMock()

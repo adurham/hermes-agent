@@ -60,7 +60,7 @@ def test_unreadable_file_is_skipped_and_the_rest_is_snapshotted(project, caplog)
     _lock(locked, secret)
     manager = checkpoints.CheckpointManager(enabled=True)
 
-    with caplog.at_level(logging.WARNING, logger="tools.checkpoint_manager"):
+    with caplog.at_level(logging.WARNING, logger="agent.checkpoints.manager"):
         assert manager.ensure_checkpoint(str(work), "baseline") is True
 
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
@@ -156,7 +156,7 @@ def test_non_ascii_unreadable_path_is_skipped_and_the_rest_is_snapshotted(projec
     secret.write_text("private\n", encoding="utf-8")
     _lock(locked, secret)
     manager = checkpoints.CheckpointManager(enabled=True)
-    with caplog.at_level(logging.WARNING, logger="tools.checkpoint_manager"):
+    with caplog.at_level(logging.WARNING, logger="agent.checkpoints.manager"):
         assert manager._take(str(work), "non-ascii unreadable") is True
     assert str(secret.name) in caplog.text
     _assert_rest_restorable(manager, work, "unreadable paths not captured")

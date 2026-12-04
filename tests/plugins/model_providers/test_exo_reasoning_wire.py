@@ -220,9 +220,9 @@ def test_child_role_effort_survives_from_config_to_the_wire(monkeypatch):
     own provider. This is the delegated path the fix exists for."""
     import hermes_cli.personas as ruflo
     from hermes_cli import runtime_provider
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
     import tools.delegation_router as dr
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     monkeypatch.setattr(ruflo, "get_role_model_map", lambda: {"mid-coder": "dsv41"}, raising=False)
     monkeypatch.setattr(

@@ -117,12 +117,14 @@ def _heartbeat_lines(parent):
 
 
 def _patch_heartbeat(monkeypatch):
-    from tools import delegate_tool
+    # v0.23.6 split the old tools.delegate_tool: the heartbeat loop and its tunables live in
+    # agent.subagents.child_run, while _run_single_child (what the tests call) stays in spawn.
+    from agent.subagents import child_run, spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_HEARTBEAT_INTERVAL", 0.02)
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: None)
-    monkeypatch.setattr(delegate_tool, "_HEARTBEAT_STALE_CYCLES_IDLE", 10_000)
-    monkeypatch.setattr(delegate_tool, "_HEARTBEAT_STALE_CYCLES_IN_TOOL", 10_000)
+    monkeypatch.setattr(child_run, "_HEARTBEAT_INTERVAL", 0.02)
+    monkeypatch.setattr(child_run, "_get_child_timeout", lambda: None)
+    monkeypatch.setattr(child_run, "_HEARTBEAT_STALE_CYCLES_IDLE", 10_000)
+    monkeypatch.setattr(child_run, "_HEARTBEAT_STALE_CYCLES_IN_TOOL", 10_000)
     return delegate_tool
 
 
@@ -189,7 +191,7 @@ class TestHeartbeatSuppressionDuringSiblingRace:
 
 class TestSubagentDockActive:
     def test_true_via_cli_monitor_on_agent(self):
-        from tools.delegate_tool_registry import subagent_dock_active
+        from agent.subagents.registry import subagent_dock_active
 
         cli = FakeCLI()
         cli._subagent_monitor.entries = [{"subagent_id": "sa-0"}]
@@ -199,7 +201,7 @@ class TestSubagentDockActive:
     def test_true_via_delegate_parent_ref_weakref_chain(self):
         """A nested orchestrator subagent has no ``_cli_ref`` of its own -- the
         gate must walk the delegation weakref chain to reach the CLI host."""
-        from tools.delegate_tool_registry import subagent_dock_active
+        from agent.subagents.registry import subagent_dock_active
 
         cli = FakeCLI()
         cli._subagent_monitor.entries = [{"subagent_id": "sa-0"}]
@@ -219,7 +221,7 @@ class TestSubagentDockActive:
         assert subagent_dock_active(child) is True
 
     def test_false_when_dock_has_no_rows(self):
-        from tools.delegate_tool_registry import subagent_dock_active
+        from agent.subagents.registry import subagent_dock_active
 
         agent = type("A", (), {"_cli_ref": FakeCLI()})()
         assert subagent_dock_active(agent) is False
@@ -227,7 +229,7 @@ class TestSubagentDockActive:
     def test_false_when_no_cli_ref_headless_contract(self):
         """THE HEADLESS CONTRACT: headless/gateway runs with no reachable CLI
         host must still emit heartbeats."""
-        from tools.delegate_tool_registry import subagent_dock_active
+        from agent.subagents.registry import subagent_dock_active
 
         agent = type("A", (), {})()  # no _cli_ref at all
         assert subagent_dock_active(agent) is False
@@ -237,14 +239,14 @@ class TestSubagentDockActive:
         duck-typed truthiness check would see a 'monitor' with 'entries' and
         wrongly suppress heartbeats for real headless test doubles. The
         isinstance(list) check must reject it."""
-        from tools.delegate_tool_registry import subagent_dock_active
+        from agent.subagents.registry import subagent_dock_active
 
         assert subagent_dock_active(MagicMock()) is False
 
     def test_false_for_dead_weakref_in_chain(self):
         """A parent that has been garbage-collected ends the walk rather than
         raising -- the child then reports 'no dock' and keeps its heartbeats."""
-        from tools.delegate_tool_registry import subagent_dock_active
+        from agent.subagents.registry import subagent_dock_active
 
         class _Root:
             pass

@@ -304,15 +304,15 @@ class TestOneRegistry:
         """``tools/mcp_tool_agent.refresh_agent_mcp_tools`` is the rebuild that dropped it."""
         import types
 
-        import model_tools
-        from tools import mcp_tool_agent
+        from agent import tool_snapshot as mcp_tool_agent
+        from tools import schemas as tool_schemas  # the owner of get_tool_definitions (model_tools is a shim)
 
         agent = types.SimpleNamespace(
             tools=[_tool("terminal"), _tool("end_turn")], valid_tool_names={"terminal", "end_turn"},
             enabled_toolsets=None, disabled_toolsets=None, _turn_contract_enabled=True,
         )
         fresh = [_tool("terminal"), _tool("read_file")]
-        monkeypatch.setattr(model_tools, "get_tool_definitions", lambda **kw: list(fresh))
+        monkeypatch.setattr(tool_schemas, "get_tool_definitions", lambda **kw: list(fresh))
         monkeypatch.setattr(mcp_tool_agent, "persist_agent_tool_names", lambda a: None)
         added = mcp_tool_agent.refresh_agent_mcp_tools(agent)
         assert added == {"read_file"}
@@ -322,8 +322,8 @@ class TestOneRegistry:
     def test_snapshot_rebuild_with_the_contract_off_does_not_add_it(self, monkeypatch):
         import types
 
-        import model_tools
-        from tools import mcp_tool_agent
+        from tools import schemas as model_tools  # get_tool_definitions lives here; model_tools is a shim
+        from agent import tool_snapshot as mcp_tool_agent
 
         agent = types.SimpleNamespace(
             tools=[_tool("terminal")], valid_tool_names={"terminal"},

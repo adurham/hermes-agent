@@ -145,7 +145,7 @@ def _subagent_record(recipient_id: str) -> Optional[dict[str, Any]]:
     this module is imported at tool-registration time.
     """
     try:
-        from tools.delegate_tool import _active_subagents, _active_subagents_lock
+        from agent.subagents.spawn import _active_subagents, _active_subagents_lock
     except Exception:  # pragma: no cover - import cycle / partial init
         return None
     with _active_subagents_lock:
@@ -357,7 +357,7 @@ def _not_found_detail(recipient_id: str) -> str:
         f"already exited, or the ID may be incorrect."
     )
     try:
-        from tools.delegate_tool import list_active_subagents
+        from agent.subagents.spawn import list_active_subagents
 
         live = list_active_subagents()
     except Exception:  # pragma: no cover

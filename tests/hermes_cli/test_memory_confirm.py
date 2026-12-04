@@ -25,7 +25,7 @@ import pytest
 
 from hermes_cli import memory_confirm
 from hermes_cli.write_approval_commands import handle_pending_subcommand
-from tools import write_approval as wa
+from approval import write_approval as wa
 from tools.memory_extraction.conflict import ConflictVerdict
 
 

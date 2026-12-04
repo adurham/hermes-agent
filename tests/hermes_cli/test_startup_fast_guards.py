@@ -38,7 +38,7 @@ _FORBIDDEN_MODULES = (
     "argparse",
     "cli",
     "run_agent",
-    "model_tools",
+    "tools.schemas",
     "httpx",
     "openai",
 )

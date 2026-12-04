@@ -500,7 +500,7 @@ class TestResolveAnthropicToken:
         monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
         claude_json = tmp_path / ".claude.json"
         claude_json.write_text(json.dumps({"primaryApiKey": "sk-ant-api03-managed-fake-key"}))
-        monkeypatch.setattr("agent.anthropic_adapter.Path.home", lambda: tmp_path)
+        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
 
         assert resolve_anthropic_token() == "sk-ant-oat01-static-fake-token"
 
@@ -521,7 +521,7 @@ class TestResolveAnthropicToken:
                 "expiresAt": int(time.time() * 1000) + 3600_000,
             }
         }))
-        monkeypatch.setattr("agent.anthropic_adapter.Path.home", lambda: tmp_path)
+        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
         monkeypatch.setattr(
             "hermes_cli.config.load_config",
             lambda: {"agent": {"pin_anthropic_token": True}},
@@ -544,7 +544,7 @@ class TestResolveAnthropicToken:
                 "expiresAt": int(time.time() * 1000) + 3600_000,
             }
         }))
-        monkeypatch.setattr("agent.anthropic_adapter.Path.home", lambda: tmp_path)
+        monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
         monkeypatch.setattr(
             "hermes_cli.config.load_config",
             lambda: {"agent": {"pin_anthropic_token": False}},
@@ -2667,7 +2667,7 @@ class TestStickyActivationPreservesToolHistory:
         it in ``available_tool_names``.
         """
         from agent.anthropic_adapter import _strip_unknown_tool_blocks
-        from tools.tool_search import BRIDGE_TOOL_NAMES
+        from tools.deferral import BRIDGE_TOOL_NAMES
 
         history = []
         history += self._turn_messages("tool_search", 1)

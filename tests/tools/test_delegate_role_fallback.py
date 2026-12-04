@@ -34,7 +34,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tools.delegate_tool import delegate_task
+from agent.subagents.spawn import delegate_task
 
 
 BATCH_PROVIDER = "anthropic"
@@ -137,7 +137,7 @@ def dispatch(monkeypatch):
     """
     import hermes_cli.personas as ruflo
     from hermes_cli import runtime_provider
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     def _run(
         tasks,
@@ -474,7 +474,7 @@ class TestEndToEndWithRealEntryMapAndTempHermesHome:
     ):
         import hermes_cli.config as hc
         from hermes_cli import runtime_provider
-        import tools.delegate_tool as dt
+        import agent.subagents.spawn as dt
         import tools.delegation_router as dr
 
         home = tmp_path / "hermes"
@@ -551,7 +551,7 @@ class TestEndToEndWithRealEntryMapAndTempHermesHome:
         byte-for-byte like before this feature shipped."""
         import hermes_cli.config as hc
         from hermes_cli import runtime_provider
-        import tools.delegate_tool as dt
+        import agent.subagents.spawn as dt
         import tools.delegation_router as dr
 
         home = tmp_path / "hermes"

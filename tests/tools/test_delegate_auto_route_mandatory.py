@@ -26,7 +26,7 @@ import pytest
 
 import hermes_cli.personas as ruflo
 import tools.delegation_router as dr
-from tools.delegate_tool import _resolve_task_routes
+from agent.subagents.spawn import _resolve_task_routes
 
 PROVIDER = "p-test"
 CREDS_MODEL = "m-batch-default"
@@ -275,8 +275,8 @@ _E2E_CREDS = {
 
 
 def _dispatch_e2e(tasks=None, *, cfg=None, routes=None, **kwargs):
-    from tools.delegate_tool_routes import TaskRoute
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.routes import TaskRoute
+    from agent.subagents.spawn import delegate_task
 
     captured = []
 
@@ -303,17 +303,17 @@ def _dispatch_e2e(tasks=None, *, cfg=None, routes=None, **kwargs):
     parent.api_key = "sk-test"
     parent._delegate_depth = 0
 
-    with patch("tools.delegate_tool_config._load_config", return_value=dict(delegation_cfg)), \
-         patch("tools.delegate_tool_routes.resolve_task_routes", side_effect=_route_all), \
-         patch("tools.delegate_tool_routes.route_for_config",
+    with patch("agent.subagents.config._load_config", return_value=dict(delegation_cfg)), \
+         patch("agent.subagents.routes.resolve_task_routes", side_effect=_route_all), \
+         patch("agent.subagents.routes.route_for_config",
                return_value=TaskRoute(creds=dict(_E2E_CREDS), routing_cfg={})), \
          patch("hermes_cli.personas.get_role_model_map",
                return_value={"mid-coder": "m-mid", "coder": "m-coder"}), \
          patch("hermes_cli.personas.get_role_entry_map",
                return_value={"mid-coder": {"model": "m-mid"}}), \
          patch("tools.delegation_router.route_task_models", return_value=dict(routes or {})), \
-         patch("tools.delegate_tool._build_child_preserving_parent_tools", side_effect=_fake_build), \
-         patch("tools.async_delegation.dispatch_async_delegation_batch",
+         patch("agent.subagents.spawn._build_child_preserving_parent_tools", side_effect=_fake_build), \
+         patch("agent.subagents.background.dispatch_async_delegation_batch",
                return_value={"status": "dispatched", "delegation_id": "d"}) as dispatch_mock:
         result = delegate_task(tasks=tasks, parent_agent=parent, background=True, **kwargs)
     return json.loads(result), captured, dispatch_mock

@@ -78,6 +78,8 @@ class TestFailoverReason:
             "oauth_long_context_beta_forbidden",
             "llama_cpp_grammar_pattern",
             "internal_code_error",
+            "reasoning_configuration",
+            "region_blocked",
             "guardrail_blocked",
             "unknown",
         }

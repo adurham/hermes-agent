@@ -985,7 +985,7 @@ class TestBackgroundReviewDeleteGate:
         # Fail-closed: the standing rule is still on disk.
         assert "never create records without permission" in store._entries_for("memory")
         # The proposal itself landed in the pending store for the user to approve or discard.
-        from tools.write_approval import MEMORY, get_pending
+        from approval.write_approval import MEMORY, get_pending
         record = get_pending(MEMORY, result["pending_id"])
         assert record["payload"]["action"] == "remove"
         assert record["origin"] == "background_review"
@@ -1059,7 +1059,7 @@ class TestAutoApplyBypassesDeleteGate:
 
     def test_auto_apply_lets_remove_through(self, store, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-        from tools import write_approval as wa
+        from approval import write_approval as wa
         monkeypatch.setattr(wa, "auto_apply_enabled", lambda: True)
         store.add("memory", "entry the review may remove now")
         token = set_current_write_origin("background_review")
@@ -1074,7 +1074,7 @@ class TestAutoApplyBypassesDeleteGate:
 
     def test_auto_apply_lets_patch_through(self, store, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-        from tools import write_approval as wa
+        from approval import write_approval as wa
         monkeypatch.setattr(wa, "auto_apply_enabled", lambda: True)
         store.add("memory", "rule one; rule two")
         token = set_current_write_origin("background_review")
@@ -1088,7 +1088,7 @@ class TestAutoApplyBypassesDeleteGate:
 
     def test_auto_apply_lets_batch_through(self, store, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-        from tools import write_approval as wa
+        from approval import write_approval as wa
         monkeypatch.setattr(wa, "auto_apply_enabled", lambda: True)
         store.add("memory", "rule one")
         token = set_current_write_origin("background_review")

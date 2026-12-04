@@ -20,7 +20,7 @@ def _editor_tools():
 
 def test_a_broken_editor_server_is_left_out_of_the_session(server_spec, tmp_path):
     from tools.registry import registry
-    from tools.mcp_tool import _servers
+    from tools.mcp.client import _servers
     silent = {'name': 'silent', 'command': sys.executable, 'args': ['-c', 'import time; time.sleep(120)'], 'env': []}
     authority = owner()
     started = time.monotonic()
@@ -42,7 +42,7 @@ def test_editor_tool_names_keep_the_server_name(server_spec, tmp_path, monkeypat
         (name,) = _editor_tools()
     # Registered under the fork's bare ``<server>_<tool>`` name, where the ledger server name keeps
     # the editor's own server name plus a per-session tag.
-    from tools.mcp_tool_schema import mcp_registered_tool_name
+    from tools.mcp.schema import mcp_registered_tool_name
     (ledger,) = json.loads(p.editor_mcp_json)['names'].values()
     assert ledger.startswith('editor_same_editor_name_')
     assert name == mcp_registered_tool_name(ledger, 'echo')

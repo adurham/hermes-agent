@@ -876,7 +876,7 @@ class TestAnthropicAuxModel:
 
         captured_kwargs: dict = {}
 
-        def fake_build(api_key, base_url=None, timeout=None, *, drop_context_1m_beta=False, model=None):
+        def fake_build(api_key, base_url=None, timeout=None, *, drop_context_1m_beta=False, model=None, provider=None):
             from agent.anthropic_adapter import _common_betas_for_base_url
             betas = _common_betas_for_base_url(
                 base_url, drop_context_1m_beta=drop_context_1m_beta, model=model,
@@ -1038,7 +1038,7 @@ class TestAnthropicAuxModel:
 
         captured: list = []
 
-        def fake_build(api_key, base_url=None, timeout=None, *, drop_context_1m_beta=False, model=None):
+        def fake_build(api_key, base_url=None, timeout=None, *, drop_context_1m_beta=False, model=None, provider=None):
             # Reproduce the real beta-baking decision without an SDK/network call.
             from agent.anthropic_adapter import _common_betas_for_base_url
             betas = _common_betas_for_base_url(

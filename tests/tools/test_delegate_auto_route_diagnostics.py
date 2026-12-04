@@ -20,8 +20,8 @@ from unittest.mock import MagicMock, patch
 
 import hermes_cli.personas as ruflo
 import pytest
-import tools.async_delegation as ad
-import tools.delegate_tool as dt
+import agent.subagents.background as ad
+import agent.subagents.spawn as dt
 import tools.delegation_router as dr
 
 

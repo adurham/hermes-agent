@@ -5,8 +5,8 @@ from unittest.mock import patch
 from rich.console import Console
 
 from hermes_cli import banner
-import model_tools
-import tools.mcp_tool_discovery
+from tools import schemas as tool_schemas
+import tools.mcp.discovery
 
 def test_banner_snapshot_accepts_bom_without_weakening_freshness(tmp_path, monkeypatch):
     import json
@@ -41,9 +41,9 @@ def test_build_welcome_banner_title_falls_back_when_no_tag():
     import io
     from unittest.mock import patch as _patch
     import hermes_cli.banner as _banner
-    import model_tools as _mt
-    import tools.mcp_tool as _mcp
-    from tools import mcp_tool_discovery as _mcp_discovery
+    from tools import schemas as _mt
+    import tools.mcp.client as _mcp
+    import tools.mcp.discovery as _mcp_discovery
 
     _banner._latest_release_cache = None
     buf = io.StringIO()
@@ -78,10 +78,10 @@ def test_empty_model_shows_the_free_tier_route_when_it_carries_inference(tmp_pat
 
     def render(carries: bool) -> str:
         with (
-            patch.object(model_tools, "check_tool_availability", return_value=([], [])),
+            patch.object(tool_schemas, "check_tool_availability", return_value=([], [])),
             patch.object(banner, "get_available_skills", return_value={}),
             patch.object(banner, "get_update_result", return_value=None),
-            patch.object(tools.mcp_tool_discovery, "get_mcp_status", return_value=[]),
+            patch.object(tools.mcp.discovery, "get_mcp_status", return_value=[]),
             patch.object(anon_auth, "free_tier_route", return_value=carries),
         ):
             console = Console(record=True, force_terminal=False, color_system=None, width=160)
@@ -103,11 +103,11 @@ def test_build_welcome_banner_does_not_center_pad_hero_art():
     skin = SimpleNamespace(banner_hero="[green]\u2800X[/]", banner_logo="")
     buf = io.StringIO()
     with (
-        patch.object(model_tools, "check_tool_availability", return_value=([], [])),
+        patch.object(tool_schemas, "check_tool_availability", return_value=([], [])),
         patch.object(banner, "get_available_skills", return_value={}),
         patch.object(banner, "get_update_result", return_value=None),
         patch.object(banner, "get_latest_release_tag", return_value=None),
-        patch.object(tools.mcp_tool_discovery, "get_mcp_status", return_value=[]),
+        patch.object(tools.mcp.discovery, "get_mcp_status", return_value=[]),
         patch.object(banner, "_active_skin", return_value=skin),
     ):
         console = Console(file=buf, force_terminal=False, color_system=None, width=80)

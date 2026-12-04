@@ -20,10 +20,10 @@ from pathlib import Path
 import pytest
 
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from tests.waiting import wait_until
-from tools.process_registry import process_registry
-from tools.process_registry_awaiting import release, take_ready
+from terminal_backends.process_registry import process_registry
+from agent.completion_notices.awaiting import release, take_ready
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -32,7 +32,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 # later process re-offers it (owner liveness retires nothing) until the replay age cap.
 _DEAD_CHILD_OWNER = r'''
 import os, time
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 def child():
     raise RuntimeError("interrupted: waiting for model response")
 r = ad.dispatch_async_delegation(
@@ -50,7 +50,7 @@ os._exit(0)
 # pending row rather than a hand-built one.
 _OWNER = r'''
 import os, time
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 def child():
     return {"status": "completed", "summary": "adversarial review done", "api_calls": 1,
             "duration_seconds": 0.1, "exit_reason": "completed"}
@@ -170,7 +170,7 @@ def test_dead_childs_completion_is_reoffered_at_the_next_startup(tmp_path, caplo
         conn.commit()
     finally:
         conn.close()
-    with _Home(home), caplog.at_level(logging.INFO, logger="tools.async_delegation"):
+    with _Home(home), caplog.at_level(logging.INFO, logger="agent.subagents.background"):
         assert ad.restore_undelivered_completions(queue.Queue()) == 0
     assert _row(home, delegation_id)["delivery_state"] == "dropped"
     assert json.loads(_row(home, delegation_id)["result_json"])["status"] == "error"
@@ -232,7 +232,7 @@ def test_live_owner_row_whose_queue_copy_was_lost_is_re_offered_after_a_lease(tm
         held = take_ready(lost_q, 0)  # another session's poller is still routing the copy
         assert ad.sweep_orphaned_completions(q, now=lease) == 0
         release(held)  # ...and dropped it: the copy is gone
-        caplog.set_level(logging.DEBUG, logger="tools.async_delegation")
+        caplog.set_level(logging.DEBUG, logger="agent.subagents.background")
         assert ad.sweep_orphaned_completions(q, now=lease) == 1
         assert ad.sweep_orphaned_completions(q, now=lease + 60) == 0  # the re-offered copy is queued
         (evt,) = _drain(q)
@@ -379,7 +379,7 @@ def test_offer_dropped_by_a_session_that_cannot_own_it_is_re_offered_to_the_owne
     """Every TUI/Desktop poller drains one process-wide queue. A session that cannot prove it owns an
     async delegation drops its copy while the durable row stays pending, so the offer must not
     suppress the next sweep: the owning session, live later, still gets the row without a restart."""
-    from tools.process_registry_notifications import format_process_notification
+    from agent.completion_notices.rendering import format_process_notification
     from tui_gateway import server
 
     home = tmp_path / "home"

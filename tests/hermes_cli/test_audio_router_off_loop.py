@@ -81,7 +81,7 @@ async def test_transcribe_writes_and_removes_temp_audio_off_loop(monkeypatch):
             assert fh.read() == b"pcm-bytes"
         return {"success": True, "transcript": " hi ", "provider": "fake"}
 
-    monkeypatch.setattr("tools.voice_mode.transcribe_recording", _transcribe)
+    monkeypatch.setattr("speech.voice.mode.transcribe_recording", _transcribe)
     payload = AudioTranscriptionRequest(
         data_url="data:audio/webm;base64," + base64.b64encode(b"pcm-bytes").decode(),
         mime_type="audio/webm",

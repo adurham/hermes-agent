@@ -45,8 +45,8 @@ def _make_role_child(fallback_chain):
     sub-key (delegate_task passes this straight through as
     ``override_fallback_chain`` -> ``fallback_model=``)."""
     with (
-        patch("model_tools.get_tool_definitions", return_value=_make_tool_defs()),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=_make_tool_defs()),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()),
     ):
         agent = AIAgent(

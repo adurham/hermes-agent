@@ -154,7 +154,7 @@ class TestApprovalTimeoutWiring:
         # tools.approval_context; patch it where the callback now resolves it.
         original_get = None
         try:
-            import tools.approval_context as approval_mod
+            import approval.context as approval_mod
             original_get = approval_mod._get_approval_timeout
             sentinel_seen = {"called": False}
 
@@ -182,5 +182,5 @@ class TestApprovalTimeoutWiring:
                 "_get_approval_timeout was not consulted — timeout still hardcoded?"
         finally:
             if original_get is not None:
-                import tools.approval_context as approval_mod
+                import approval.context as approval_mod
                 approval_mod._get_approval_timeout = original_get

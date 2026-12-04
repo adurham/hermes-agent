@@ -24,8 +24,8 @@ from hermes_cli.cli_subagent_monitor import (
     row_prefix,
     shorten_model,
 )
-from tools.delegate_tool_progress import _ChildProgressRelay
-from tools.delegate_tool_registry import (
+from agent.subagents.progress import _ChildProgressRelay
+from agent.subagents.registry import (
     _active_subagents,
     _register_subagent,
     _unregister_subagent,

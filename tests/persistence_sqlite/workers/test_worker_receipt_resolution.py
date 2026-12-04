@@ -4,10 +4,14 @@ The fault these pin down (card t_c2f22f8e): a gateway event loop that stalls pas
 receipt budget makes ``worker.persist`` answer nothing. The journal used to latch that as a
 failure — sticky, so every later write in the turn failed too — and the turn died with
 "Hermes couldn't save this conversation" even though the write itself was still resolvable.
+
+v0.23.6 ships its own resend loop (``RECEIPT_RECOVERY_S`` + redial, ``WorkerRPCRefused``); the fork's earlier
+``_RECEIPT_RESOLVE_S`` loop is gone and these cases now pin the same guarantees against upstream's constants.
 """
 from __future__ import annotations
 
 import sqlite3
+import time
 from typing import Any
 
 import pytest
@@ -46,8 +50,8 @@ def test_an_owner_that_answers_nothing_is_replayed_not_latched(backend, scope_a,
     """A lost ACK is resolved by replaying the SAME entry: one row, one receipt, no failure."""
     import agent.runtime_session_store as rss
 
-    monkeypatch.setattr(rss, "_RECEIPT_RESOLVE_S", 5.0)
-    monkeypatch.setattr(rss, "_RECEIPT_RETRY_PAUSE_S", 0.0)
+    monkeypatch.setattr(rss, "RECEIPT_RECOVERY_S", 5.0)
+    monkeypatch.setattr(rss, "_RECOVERY_REDIAL_PAUSE_S", 0.0)
     owner = _owner_rpc(backend, scope_a)
     epoch = seed_store(backend.open(scope_a))
     calls: list[dict[str, Any]] = []
@@ -78,8 +82,8 @@ def test_the_replay_survives_a_transport_failure_after_the_stall(backend, scope_
     from websockets.exceptions import ConnectionClosedError
     from websockets.frames import Close
 
-    monkeypatch.setattr(rss, "_RECEIPT_RESOLVE_S", 5.0)
-    monkeypatch.setattr(rss, "_RECEIPT_RETRY_PAUSE_S", 0.0)
+    monkeypatch.setattr(rss, "RECEIPT_RECOVERY_S", 5.0)
+    monkeypatch.setattr(rss, "_RECOVERY_REDIAL_PAUSE_S", 0.0)
     owner = _owner_rpc(backend, scope_a)
     epoch = seed_store(backend.open(scope_a))
     seen = []
@@ -102,7 +106,7 @@ def test_an_owner_error_is_terminal_and_never_replayed(backend, scope_a, tmp_pat
     """A receipted owner says stale_epoch: resending would be wrong, so surface it at once."""
     import agent.runtime_session_store as rss
 
-    monkeypatch.setattr(rss, "_RECEIPT_RESOLVE_S", 30.0)
+    monkeypatch.setattr(rss, "RECEIPT_RECOVERY_S", 30.0)
     epoch = seed_store(backend.open(scope_a))
     calls = []
 
@@ -123,11 +127,11 @@ def test_a_missing_owner_fails_fast_instead_of_waiting_out_the_window(backend, s
 
     import agent.runtime_session_store as rss
 
-    monkeypatch.setattr(rss, "_RECEIPT_RESOLVE_S", 30.0)
+    monkeypatch.setattr(rss, "RECEIPT_RECOVERY_S", 30.0)
     epoch = seed_store(backend.open(scope_a))
 
     def gone_owner(method, **params):
-        raise rss.WorkerPersistenceError("owner_unavailable")
+        raise rss.WorkerOwnerUnavailable("owner_unavailable")
 
     client = _client(store_path(scope_a), epoch, gone_owner, tmp_path)
     started = _time.monotonic()
@@ -141,13 +145,14 @@ def test_the_window_is_exhausted_exactly_once_then_latched(backend, scope_a, tmp
     """An owner that never answers still fails closed — bounded, and the entry stays replayable."""
     import agent.runtime_session_store as rss
 
-    monkeypatch.setattr(rss, "_RECEIPT_RESOLVE_S", 0.25)
-    monkeypatch.setattr(rss, "_RECEIPT_RETRY_PAUSE_S", 0.0)
+    monkeypatch.setattr(rss, "RECEIPT_RECOVERY_S", 0.25)
+    monkeypatch.setattr(rss, "_RECOVERY_REDIAL_PAUSE_S", 0.0)
     epoch = seed_store(backend.open(scope_a))
     calls = []
 
     def silent_owner(method, **params):
         calls.append(method)
+        time.sleep(0.01)  # the real owner answers nothing for its whole receipt budget; never spin on log lines
         raise rss.WorkerReceiptTimeout("worker_receipt_timeout")
 
     client = _client(store_path(scope_a), epoch, silent_owner, tmp_path)
@@ -164,8 +169,8 @@ def test_a_later_write_is_not_blocked_by_a_resolved_receipt(backend, scope_a, tm
     """After a resolved stall the turn keeps writing: no sticky failure, sequences advance."""
     import agent.runtime_session_store as rss
 
-    monkeypatch.setattr(rss, "_RECEIPT_RESOLVE_S", 5.0)
-    monkeypatch.setattr(rss, "_RECEIPT_RETRY_PAUSE_S", 0.0)
+    monkeypatch.setattr(rss, "RECEIPT_RECOVERY_S", 5.0)
+    monkeypatch.setattr(rss, "_RECOVERY_REDIAL_PAUSE_S", 0.0)
     owner = _owner_rpc(backend, scope_a)
     epoch = seed_store(backend.open(scope_a))
     calls = []

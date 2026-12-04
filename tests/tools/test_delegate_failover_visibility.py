@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import weakref
 
-from tools.delegate_tool import (
+from agent.subagents.spawn import (
     _build_child_progress_callback,
     _handle_control_action,
     _register_subagent,
@@ -152,7 +152,7 @@ def test_list_falls_back_to_the_snapshot_when_the_agent_ref_is_gone():
     try:
         # A record whose agent slot was cleared still reports its snapshot
         # rather than a blank model.
-        from tools.delegate_tool import _active_subagents, _active_subagents_lock
+        from agent.subagents.spawn import _active_subagents, _active_subagents_lock
 
         with _active_subagents_lock:
             _active_subagents["sa-fb-4"]["agent"] = None
@@ -320,7 +320,7 @@ def test_progress_path_activity_carries_live_model_state_to_the_dock(monkeypatch
     the child is really running on, after a mid-run failover — is asserted here
     directly, end to end through the real progress path and the real feed.
     """
-    from tools.delegate_tool_registry import _list_payload
+    from agent.subagents.registry import _list_payload
 
     parent = _CapturingParent()
     child = _StubChild(parent=parent)
@@ -358,7 +358,7 @@ def test_nested_delegate_task_marks_the_row_waiting_on_children():
     distinction; without it a nested orchestrator's row looked exactly as busy
     as the workers it was merely waiting on.
     """
-    from tools.delegate_tool_registry import _list_payload
+    from agent.subagents.registry import _list_payload
 
     parent = _CapturingParent()
     child = _StubChild(parent=parent)

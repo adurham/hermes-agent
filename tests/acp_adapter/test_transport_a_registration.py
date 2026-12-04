@@ -73,7 +73,7 @@ def _clean_registry():
 
 @pytest.fixture()
 def _clean_subagents():
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     with dt._active_subagents_lock:
         dt._active_subagents.clear()
@@ -93,7 +93,7 @@ def _register_in_process_transport():
 
 
 def _spawn_subagent_record(subagent_id, owner_session_id, agent):
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     dt._register_subagent(
         {
