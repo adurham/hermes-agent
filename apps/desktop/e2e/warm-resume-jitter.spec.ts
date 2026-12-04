@@ -241,7 +241,6 @@ async function installRenderCounter(
 
       if (batchAdded > 0) {
         currentBatch += batchAdded
-
         if (flushTimer) {clearTimeout(flushTimer)}
         flushTimer = setTimeout(flush, 5)
       }
@@ -371,7 +370,6 @@ function assertNoRepaint(result: { bursts: number; mutations: number; timeline: 
   ).toBe(0)
 }
 
-// eslint-disable-next-line no-empty-pattern -- Playwright's no-fixtures signature
 test('tab reactivation preserves the mounted transcript without repainting', async ({}, testInfo) => {
   const page = fixture!.page
 
