@@ -24,32 +24,32 @@ pre-commit:
     - name: lint web
       root: web/
       glob: "web/**/*.{js,ts,tsx}"
-      run: "{just} eslint {staged_files}"
+      run: "{just} oxlint {staged_files}"
 
     - name: lint bootstrap installer
       root: apps/bootstrap-installer/
       glob: "*.{js,ts,tsx}"
-      run: "{just} eslint {staged_files}"
+      run: "{just} oxlint {staged_files}"
 
     - name: lint desktop app
       root: apps/desktop/
       glob: "*.{js,ts,tsx}"
-      run: "{just} eslint {staged_files}"
+      run: "{just} oxlint {staged_files}"
 
     - name: lint tui
       root: ui-tui/
       glob: "*.{js,ts,tsx}"
-      run: "{just} eslint {staged_files}"
+      run: "{just} oxlint {staged_files}"
 
     - name: lint shared
       root: apps/shared/
       glob: "*.{js,ts,tsx}"
-      run: "{just} eslint {staged_files}"
+      run: "{just} oxlint {staged_files}"
 
     - name: lint tests
       root: tests-js/
       glob: "*.{js,ts,tsx}"
-      run: "{just} eslint {staged_files}"
+      run: "{just} oxlint {staged_files}"
 
 # The fork's only deploy path is this clone's ``main``: the gateway's unit starts this checkout, so a
 # merge that takes an upstream file wholesale can break the next boot even though no CHANGED file's

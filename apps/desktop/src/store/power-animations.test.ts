@@ -1,7 +1,8 @@
+import './power-animations'
+
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { $onBattery } from './power'
-import './power-animations'
 
 describe('battery animation gate', () => {
   afterEach(() => {

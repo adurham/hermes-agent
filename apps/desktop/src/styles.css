@@ -148,7 +148,9 @@ html[data-on-battery='true'] .progress-slide {
     .progress-slide,
     .kanban-arc,
     .glyph-spinner__strip,
-    .decode-cursor-blink
+    .decode-cursor-blink,
+    .portal-indicator-spin,
+    .portal-indicator-orbit
   ),
 /* Pseudo-element animations can't live inside :is(); they are gated by these
    separate selectors. Every continuous animation in this file is listed here:
@@ -2740,7 +2742,8 @@ body.guest-pointer-lock :is(webview, iframe) {
    keep them transparent and fade them slightly. The reading column (prose)
    stays at full strength; scaffolding lifts back to full opacity on
    hover/focus so it stays legible when the user actually wants to read it. */
-[data-slot='tool-block'],
+:root:not([data-shell='portal']) [data-slot='tool-block'],
+:root[data-shell='portal'] [data-slot='tool-block']:not([data-tool-group-open]):not([data-tool-open]),
 [data-slot='aui_thinking-disclosure'] {
   background: transparent !important;
 }

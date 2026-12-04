@@ -1231,6 +1231,7 @@ export const $sessionResumeRequest = atom<SessionResumeRequest | null>(null)
 const SESSION_OWNER_HINT_LIMIT = 256
 const SESSION_OWNER_HINTS_KEY = 'hermes.desktop.sessionOwnerHints.v1'
 const sessionOwnerHints = new Map<string, { id: string; route: SessionOwnerRoute }>()
+export const $sessionOwnerHintsVersion = atom(0)
 
 function sessionOwnerHintKey(sessionId: string, route: Pick<SessionOwnerRoute, 'connectionId' | 'profile'>): string {
   return JSON.stringify([route.connectionId.trim(), route.profile.trim() || 'default', sessionId])
@@ -1250,6 +1251,7 @@ function persistSessionOwnerHints(): void {
     SESSION_OWNER_HINTS_KEY,
     sessionOwnerHints.size === 0 ? null : [...sessionOwnerHints.values()].map(entry => [entry.id, entry.route])
   )
+  $sessionOwnerHintsVersion.set($sessionOwnerHintsVersion.get() + 1)
 }
 
 function rememberSessionOwnerHint(sessionId: string, route: SessionOwnerRoute): boolean {
@@ -1393,6 +1395,8 @@ export function _resetSessionOwnerHintsForTests({ storage = false }: { storage?:
   if (storage) {
     writeJson(SESSION_OWNER_HINTS_KEY, null)
   }
+
+  $sessionOwnerHintsVersion.set($sessionOwnerHintsVersion.get() + 1)
 }
 
 export function getSessionOwnerHints(sessionId: string): SessionOwnerRoute[] {
