@@ -78,3 +78,62 @@ def test_pre_compress_keeps_the_short_inline_timeout(monkeypatch):
     mex_extractor.on_pre_compress("sid-pc", [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}])
     # inline path: no explicit timeout, so _call_extraction_llm falls back to cfg["timeout"] (30), not the per-turn value
     assert seen.get("timeout") in (None, 30)
+
+
+# ---- telemetry: every call records its kind, wall time, answering model and timeout; a lost call is recorded too ----
+
+class _Msg:
+    def __init__(self, content): self.content = content
+
+class _Choice:
+    def __init__(self, content, finish="stop"): self.message = _Msg(content); self.finish_reason = finish
+
+class _Resp:
+    def __init__(self, content, model="local-qwen"):
+        self.choices = [_Choice(content)]
+        self.model = model
+        self.usage = None
+
+
+def _capture_telemetry(monkeypatch):
+    rows = []
+    monkeypatch.setattr(mex_extractor, "_log_telemetry", lambda r: rows.append(r))
+    return rows
+
+
+def test_call_kind_is_identified_from_the_system_prompt():
+    from tools.memory_extraction import prompts as P
+    assert mex_extractor._call_kind(P.PER_TURN_SYSTEM) == "per_turn"
+    assert mex_extractor._call_kind(P.PRE_COMPRESS_SYSTEM) == "pre_compress"
+    assert mex_extractor._call_kind(P.SESSION_END_SYSTEM) == "session_end"
+    assert mex_extractor._call_kind("something else") == "other"
+
+
+def test_a_successful_call_logs_kind_wall_model_and_timeout(monkeypatch):
+    from tools.memory_extraction import prompts as P
+    rows = _capture_telemetry(monkeypatch)
+    monkeypatch.setattr(mex_extractor, "_get_extraction_config", lambda: _cfg())
+    monkeypatch.setattr("agent.auxiliary_client.call_llm", lambda **kw: _Resp('{"entries": []}'))
+    out = mex_extractor._call_extraction_llm(system=P.PER_TURN_SYSTEM, user="u", max_tokens=100, timeout=77)
+    assert out == '{"entries": []}'
+    r = rows[-1]
+    assert r["kind"] == "per_turn" and r["timeout"] == 77 and r["model"] == "local-qwen" and r["finish_reason"] == "stop"
+    assert isinstance(r["wall_s"], float) and "error" not in r
+
+
+def test_a_lost_call_is_logged_and_still_raises(monkeypatch):
+    from tools.memory_extraction import prompts as P
+    rows = _capture_telemetry(monkeypatch)
+    monkeypatch.setattr(mex_extractor, "_get_extraction_config", lambda: _cfg())
+
+    def boom(**kw):
+        raise TimeoutError("all fallbacks exhausted")
+
+    monkeypatch.setattr("agent.auxiliary_client.call_llm", boom)
+    try:
+        mex_extractor._call_extraction_llm(system=P.PER_TURN_SYSTEM, user="u", max_tokens=100)
+        raise AssertionError("must re-raise so callers keep their existing failure handling")
+    except TimeoutError:
+        pass
+    r = rows[-1]
+    assert r["kind"] == "per_turn" and r["error"] == "TimeoutError" and "output_chars" not in r

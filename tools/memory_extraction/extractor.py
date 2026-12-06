@@ -189,6 +189,19 @@ def _get_extraction_config() -> dict[str, Any]:
 # LLM dispatch
 # ---------------------------------------------------------------------------
 
+def _call_kind(system: str) -> str:
+    """Which extraction entry point made this call (for telemetry only): matched on the system prompt it sent."""
+    for name, kind in (
+        ("PER_TURN_SYSTEM", "per_turn"),
+        ("PRE_COMPRESS_SYSTEM", "pre_compress"),
+        ("SESSION_END_SYSTEM", "session_end"),
+        ("SESSION_END_CLEANUP_SYSTEM", "session_end_cleanup"),
+    ):
+        if system == getattr(_prompts, name, None):
+            return kind
+    return "other"
+
+
 def _call_extraction_llm(
     *,
     system: str,
@@ -236,7 +249,23 @@ def _call_extraction_llm(
     except Exception:
         pass
 
-    response = call_llm(**call_kwargs)
+    _kind = _call_kind(system)
+    _t0 = time.monotonic()
+    try:
+        response = call_llm(**call_kwargs)
+    except Exception as _exc:
+        # call_llm has already walked its fallbacks: an exception here means the extraction was LOST.
+        _log_telemetry({
+            "ts": _dt.datetime.now(_dt.UTC).isoformat(),
+            "kind": _kind,
+            "wall_s": round(time.monotonic() - _t0, 2),
+            "timeout": call_kwargs.get("timeout"),
+            "max_tokens": max_tokens,
+            "input_chars": len(system) + len(user),
+            "error": type(_exc).__name__,
+        })
+        raise
+    _wall_s = round(time.monotonic() - _t0, 2)
     content = response.choices[0].message.content
     if not isinstance(content, str):
         content = str(content) if content else ""
@@ -247,6 +276,13 @@ def _call_extraction_llm(
         "input_chars": len(system) + len(user),
         "output_chars": len(content),
         "usage": _maybe_extract_usage(response),
+        # which entry point, how long it took, the model that really answered (a cloud model here means the local call fell back),
+        # and the timeout it ran under
+        "kind": _kind,
+        "wall_s": _wall_s,
+        "model": str(getattr(response, "model", "") or ""),
+        "timeout": call_kwargs.get("timeout"),
+        "finish_reason": str(getattr(response.choices[0], "finish_reason", "") or ""),
     })
     # Cost accounting (fork-only): fold this call's spend into the module
     # ledger so the CLI exit path can add it to session_estimated_cost_usd.
