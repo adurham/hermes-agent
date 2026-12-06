@@ -15,7 +15,7 @@ from tools.memory_extraction import extractor as mex_extractor
 
 def _cfg(**over):
     base = {
-        "model": None, "provider": None, "timeout": 30, "timeout_per_turn": 30,
+        "model": None, "provider": None, "timeout": 30, "timeout_per_turn": 30, "timeout_session_end": 30,
         "max_tokens_per_turn": 1024, "max_tokens_session_end": 2048,
         "include_pre_compress": True, "auto_commit_session_end": False,
     }
@@ -137,3 +137,45 @@ def test_a_lost_call_is_logged_and_still_raises(monkeypatch):
         pass
     r = rows[-1]
     assert r["kind"] == "per_turn" and r["error"] == "TimeoutError" and "output_chars" not in r
+
+
+# ---- session end: long timeout when nobody waits (non-interactive), short inline timeout for a person at the exit prompt ----
+
+def _run_session_end(monkeypatch, *, interactive, cfg_over=None):
+    calls = []
+
+    def fake_llm(*, system, user, max_tokens, timeout=None):
+        calls.append({"system": system[:20], "timeout": timeout})
+        return '{"entries": []}'
+
+    monkeypatch.setattr(mex_extractor, "_call_extraction_llm", fake_llm)
+    monkeypatch.setattr(mex_extractor, "is_enabled", lambda: True)
+    monkeypatch.setattr(mex_extractor, "_get_extraction_config",
+                        lambda: _cfg(timeout=30, timeout_per_turn=180, timeout_session_end=180, **(cfg_over or {})))
+    monkeypatch.setattr(mex_extractor._buffer, "get_session_entries", lambda sid: [])
+    # one fake warm-store candidate so propose_cleanup actually reaches its LLM call
+    monkeypatch.setattr(mex_extractor, "_gather_cleanup_candidates",
+                        lambda *a, **k: [{"fact_id": 1, "content": "x", "category": "general"}])
+    try:
+        mex_extractor.on_session_end("sid-end", [{"role": "user", "content": "hi"}], interactive=interactive)
+    except Exception:
+        pass
+    return calls
+
+
+def test_non_interactive_session_end_uses_the_long_timeout_for_both_passes(monkeypatch):
+    calls = _run_session_end(monkeypatch, interactive=False)
+    assert calls, "session end made no LLM calls"
+    assert all(c["timeout"] == 180 for c in calls), calls
+
+
+def test_interactive_session_end_keeps_the_short_inline_timeout(monkeypatch):
+    calls = _run_session_end(monkeypatch, interactive=True)
+    assert calls and all(c["timeout"] in (None, 30) for c in calls), calls
+
+
+def test_timeout_session_end_defaults_to_the_shared_timeout():
+    assert _config_with({"memory_extraction": {}})["timeout_session_end"] == 30
+    assert _config_with({"memory_extraction": {"timeout": 45}})["timeout_session_end"] == 45
+    cfg = _config_with({"memory_extraction": {"timeout": 30, "timeout_session_end": 180}})
+    assert cfg["timeout"] == 30 and cfg["timeout_session_end"] == 180

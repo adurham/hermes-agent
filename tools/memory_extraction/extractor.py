@@ -155,6 +155,7 @@ def _get_extraction_config() -> dict[str, Any]:
                 "provider": None,
                 "timeout": settings.get("timeout", 30),
                 "timeout_per_turn": settings.get("timeout_per_turn", settings.get("timeout", 30)),
+                "timeout_session_end": settings.get("timeout_session_end", settings.get("timeout", 30)),
                 "max_tokens_per_turn": settings.get("max_tokens_per_turn", 1024),
                 "max_tokens_session_end": settings.get("max_tokens_session_end", 2048),
                 "include_pre_compress": settings.get("include_pre_compress", True),
@@ -167,6 +168,7 @@ def _get_extraction_config() -> dict[str, Any]:
             "provider": aux.get("provider"),
             "timeout": aux.get("timeout", 30),
             "timeout_per_turn": aux.get("timeout_per_turn", aux.get("timeout", 30)),
+            "timeout_session_end": aux.get("timeout_session_end", aux.get("timeout", 30)),
             "max_tokens_per_turn": aux.get("max_tokens_per_turn", 1024),
             "max_tokens_session_end": aux.get("max_tokens_session_end", 2048),
             "include_pre_compress": aux.get("include_pre_compress", True),
@@ -178,6 +180,7 @@ def _get_extraction_config() -> dict[str, Any]:
             "provider": None,
             "timeout": 30,
             "timeout_per_turn": 30,
+            "timeout_session_end": 30,
             "max_tokens_per_turn": 1024,
             "max_tokens_session_end": 2048,
             "include_pre_compress": True,
@@ -370,7 +373,7 @@ def on_turn_end(
                 max_tokens=int(cfg["max_tokens_per_turn"]),
                 # Runs in a background thread nobody waits on, and a local server shares its GPU with long prefills (a 40-50K
                 # token background review prefills for 30-45 s), so the short shared default timed out ~1 call in 3.
-                timeout=int(cfg["timeout_per_turn"]),
+                timeout=int(cfg.get("timeout_per_turn") or cfg.get("timeout") or 30),
             )
             entries = _prompts.parse_extraction_response(
                 response_text, max_entries=_prompts.MID_SESSION_MAX_ENTRIES,
@@ -524,6 +527,7 @@ def propose_cleanup(
     warm_store: Any = None,
     llm_caller: Any = None,
     max_tokens: int = 1024,
+    timeout: Optional[int] = None,
 ) -> list[dict[str, Any]]:
     """Propose cleanup actions on EXISTING warm facts for this session.
 
@@ -555,12 +559,14 @@ def propose_cleanup(
         llm_caller = _call_extraction_llm
 
     try:
+        _kw: dict[str, Any] = {"timeout": timeout} if timeout is not None else {}
         response_text = llm_caller(
             system=_prompts.SESSION_END_CLEANUP_SYSTEM,
             user=_prompts.session_end_cleanup_user(
                 messages or [], entries or [], candidates,
             ),
             max_tokens=max_tokens,
+            **_kw,
         )
     except Exception as e:
         logger.debug("memory cleanup: LLM call failed: %s", e)
@@ -762,14 +768,19 @@ def on_session_end(
         return summary
 
     cfg = _get_extraction_config()
+    # Nobody waits on a non-interactive session end (gateway eviction / background), and a local server shares its GPU with long
+    # background-review prefills, so those calls get the long timeout. A person at the exit prompt keeps the short inline one.
+    _se_timeout = None if interactive else int(cfg.get("timeout_session_end") or cfg.get("timeout") or 30)
 
     # Step 1: final extraction pass — reconcile buffer + final messages.
     final_entries: list[dict[str, Any]] = []
     try:
+        _se_kw: dict[str, Any] = {"timeout": _se_timeout} if _se_timeout is not None else {}
         response_text = _call_extraction_llm(
             system=_prompts.SESSION_END_SYSTEM,
             user=_prompts.session_end_user(messages or [], buffered),
             max_tokens=int(cfg["max_tokens_session_end"]),
+            **_se_kw,
         )
         final_entries = _prompts.parse_extraction_response(
             response_text, max_entries=_prompts.SESSION_END_MAX_ENTRIES,
@@ -789,7 +800,11 @@ def on_session_end(
     # there is no review gate on cleanup anymore.
     cleanup_proposals: list[dict[str, Any]] = []
     try:
-        cleanup_proposals = propose_cleanup(messages or [], final_entries)
+        cleanup_proposals = (
+            propose_cleanup(messages or [], final_entries, timeout=_se_timeout)
+            if _se_timeout is not None
+            else propose_cleanup(messages or [], final_entries)
+        )
     except Exception as e:
         logger.debug("memory cleanup: proposal pass failed: %s", e)
         cleanup_proposals = []
