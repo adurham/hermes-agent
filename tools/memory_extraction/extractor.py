@@ -154,6 +154,7 @@ def _get_extraction_config() -> dict[str, Any]:
                 "model": None,
                 "provider": None,
                 "timeout": settings.get("timeout", 30),
+                "timeout_per_turn": settings.get("timeout_per_turn", settings.get("timeout", 30)),
                 "max_tokens_per_turn": settings.get("max_tokens_per_turn", 1024),
                 "max_tokens_session_end": settings.get("max_tokens_session_end", 2048),
                 "include_pre_compress": settings.get("include_pre_compress", True),
@@ -165,6 +166,7 @@ def _get_extraction_config() -> dict[str, Any]:
             "model": aux.get("model", _DEFAULT_MODEL),
             "provider": aux.get("provider"),
             "timeout": aux.get("timeout", 30),
+            "timeout_per_turn": aux.get("timeout_per_turn", aux.get("timeout", 30)),
             "max_tokens_per_turn": aux.get("max_tokens_per_turn", 1024),
             "max_tokens_session_end": aux.get("max_tokens_session_end", 2048),
             "include_pre_compress": aux.get("include_pre_compress", True),
@@ -175,6 +177,7 @@ def _get_extraction_config() -> dict[str, Any]:
             "model": _DEFAULT_MODEL,
             "provider": None,
             "timeout": 30,
+            "timeout_per_turn": 30,
             "max_tokens_per_turn": 1024,
             "max_tokens_session_end": 2048,
             "include_pre_compress": True,
@@ -329,6 +332,9 @@ def on_turn_end(
                     assistant_msg=str(assistant_msg or ""),
                 ),
                 max_tokens=int(cfg["max_tokens_per_turn"]),
+                # Runs in a background thread nobody waits on, and a local server shares its GPU with long prefills (a 40-50K
+                # token background review prefills for 30-45 s), so the short shared default timed out ~1 call in 3.
+                timeout=int(cfg["timeout_per_turn"]),
             )
             entries = _prompts.parse_extraction_response(
                 response_text, max_entries=_prompts.MID_SESSION_MAX_ENTRIES,
