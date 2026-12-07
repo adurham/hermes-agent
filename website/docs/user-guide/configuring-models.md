@@ -214,6 +214,15 @@ providers:
     session_affinity_header: x-litellm-session-id
 ```
 
+**`request_class_header`** — the NAME of a header that tells a shared local inference server who a request is for, so it can admit a person's turn ahead of a job nobody is waiting on. Off unless set. Hermes sends one of three values: `interactive` (a person is waiting: a top-level agent on the CLI, TUI, desktop app or a chat platform), `normal` (a job with a deadline that nobody watches: memory extraction, cron, anything unrecognised) or `background` (nobody waits: the post-turn review, delegated subagents, cache warming, titles). It never labels a request more urgent than the agent that made it, so compression or vision inside a review fork is `background`. Meant for a local mlx-vlm lane carrying the fork's `X-MLX-Class` support; a server that ignores the header is unaffected.
+
+```yaml
+providers:
+  studio-mlx:
+    api: http://100.91.246.26:52600/v1
+    request_class_header: X-MLX-Class
+```
+
 **`discover_models`** — set to `false` (default `true`) to skip querying the endpoint's `/models` listing and use only the `models` you configured on the entry. Handy for gateways whose model listing is slow, unreliable, or noisy:
 
 ```yaml

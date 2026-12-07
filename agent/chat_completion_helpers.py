@@ -1557,7 +1557,12 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
     """
     from agent.opencode_affinity import merge_session_affinity_headers
 
+    from agent.request_class import class_for_agent, merge_request_class_header, set_ambient_class
+
     kwargs = _build_api_kwargs_for_mode(agent, api_messages, tools_for_api)
+    _cls = class_for_agent(agent)
+    set_ambient_class(_cls)                      # auxiliary calls made during this turn inherit it as their ceiling
+    merge_request_class_header(kwargs, getattr(agent, "base_url", None), _cls)
     return merge_session_affinity_headers(
         kwargs,
         getattr(agent, "provider", None),

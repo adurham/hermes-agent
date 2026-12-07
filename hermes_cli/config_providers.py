@@ -108,7 +108,8 @@ _CAMEL_ALIASES: dict[str, str] = {
     "defaultModel": "default_model",
     "contextLength": "context_length",
     "rateLimitDelay": "rate_limit_delay",
-    "sessionAffinityHeader": "session_affinity_header"}
+    "sessionAffinityHeader": "session_affinity_header",
+    "requestClassHeader": "request_class_header"}
 
 # Every field a provider entry may store its address under (v12 migrations write ``api``).
 ENDPOINT_ADDRESS_FIELDS = ("base_url", "url", "api",
@@ -123,7 +124,7 @@ _KNOWN_PROVIDER_KEYS = {
     "api_mode", "transport", "model", "default_model", "models", "models_discovered",
     "context_length", "rate_limit_delay", "request_timeout_seconds", "stale_timeout_seconds",
     "discover_models", "extra_body", "extra_headers", "capabilities", "ssl_ca_cert", "ssl_verify",
-    "catalog_provider", "session_affinity_header",
+    "catalog_provider", "session_affinity_header", "request_class_header",
     "gemini_api"}  # read by the gemini provider plugin (which Gemini API a model's calls use)
 
 
@@ -276,6 +277,7 @@ def _normalize_custom_provider_entry(
     # Per-provider extra HTTP headers may carry credentials — never log them downstream.
     _put("extra_headers", normalize_extra_headers(entry.get("extra_headers")))
     _put("session_affinity_header", _stripped("session_affinity_header"))
+    _put("request_class_header", _stripped("request_class_header"))
     _put("ssl_ca_cert", _stripped("ssl_ca_cert"))
 
     ssl_verify = entry.get("ssl_verify")
@@ -298,7 +300,7 @@ def _custom_provider_entry_to_provider_config(
     for field in (
         "name", "api_key", "key_env", "key_cmd", "models", "models_discovered", "context_length",
         "rate_limit_delay", "discover_models", "extra_body", "extra_headers",
-        "session_affinity_header", "ssl_ca_cert", "ssl_verify", "catalog_provider"):
+        "session_affinity_header", "request_class_header", "ssl_ca_cert", "ssl_verify", "catalog_provider"):
         if field in normalized:
             provider_entry[field] = normalized[field]
     if "model" in normalized:
@@ -528,6 +530,21 @@ def get_custom_provider_session_affinity_header(
     """
     for entry in _entries_for_route(base_url, custom_providers, config):
         header = entry.get("session_affinity_header")
+        if isinstance(header, str) and header.strip():
+            return header.strip()
+    return ""
+
+
+def get_custom_provider_request_class_header(
+    base_url: str,
+    custom_providers: Optional[list[dict[str, Any]]] = None,
+    config: Optional[dict[str, Any]] = None) -> str:
+    """Header NAME declared as ``request_class_header`` on the route-matching entry, else "".
+
+    Opt-in per provider (default off): Hermes only tells an endpoint who a request is for when that endpoint asked
+    (see agent/request_class.py)."""
+    for entry in _entries_for_route(base_url, custom_providers, config):
+        header = entry.get("request_class_header")
         if isinstance(header, str) and header.strip():
             return header.strip()
     return ""
