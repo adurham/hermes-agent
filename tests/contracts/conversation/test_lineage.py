@@ -1132,6 +1132,7 @@ def test_publish_stamps_unset_ancestors_with_the_parents_surface_and_carries_its
     store_a.sessions.create(_new("cp-sp-side", source="local"))
     store_a.sessions.end(SessionId("cp-sp-side"), "compression")
     assert store_a.sessions.set_pinned(SessionId("cp-sp-mid"), True) is True
+    assert store_a.sessions.set_hidden(SessionId("cp-sp-mid"), True) is True
     _publish(backend, scope_a, "cp-sp-mid", _child("cp-sp-tip", source="telegram"), [_msg("s")])
     child = store_a.sessions.get(SessionId("cp-sp-tip"))
     # CONTRACT: an unset parent surface leaves the child's own as its creation surface, stamped up the chain in the same publish.
@@ -1139,9 +1140,14 @@ def test_publish_stamps_unset_ancestors_with_the_parents_surface_and_carries_its
     assert [store_a.sessions.get(SessionId(sid)).created_source for sid in ("cp-sp-root", "cp-sp-mid", "cp-sp-side")] == ["telegram", "telegram", "local"]
     # CONTRACT: a continuation carries the parent's pin.
     assert child.pinned is True
+    # CONTRACT: and the parent's visibility — a hidden Bot Chat that compresses must not surface a
+    # visible segment (Bot Mode plumbing stays plumbing across the rotation).
+    assert child.hidden is True
     _publish(backend, scope_a, "cp-sp-tip", _child("cp-sp-next", source="cli"), [_msg("s")])
     # CONTRACT: a stamped parent surface is the child's creation surface whatever the child's own source.
     assert store_a.sessions.get(SessionId("cp-sp-next")).created_source == "telegram"
+    # CONTRACT: the carried hidden flag holds down the whole continuation chain.
+    assert store_a.sessions.get(SessionId("cp-sp-next")).hidden is True
 
 
 # ── durable compressor counters ────────────────────────────────────────────────

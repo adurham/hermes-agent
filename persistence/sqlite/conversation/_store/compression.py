@@ -337,8 +337,8 @@ def _publish_child_session_row(holder: StoreHolder, conn, parent, *, parent_sess
                    parent_session_id, cwd, git_branch, git_repo_root,
                    profile_name, user_id, session_key, chat_id, chat_type,
                    thread_id, display_name, origin_json, pinned, started_at,
-                   archived, auto_archived
-                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   archived, auto_archived, hidden
+                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             child_session_id, source, created_source, model, json.dumps(model_config) if model_config else None,
             system_prompt_hash, parent["tool_names"], parent_session_id, cwd or parent["cwd"], parent["git_branch"],
@@ -351,7 +351,11 @@ def _publish_child_session_row(holder: StoreHolder, conn, parent, *, parent_sess
             # Inherit the lineage's archive state so a manually archived chat stays uniformly
             # archived (a mixed lineage let the sweep re-stamp its fresh tip as auto-archived).
             (parent["archived"] or 0) if continuation else 0,
-            (parent["auto_archived"] or 0) if continuation else 0),
+            (parent["auto_archived"] or 0) if continuation else 0,
+            # Hidden is lineage state too: a hidden Bot Chat (Bot Mode plumbing) that compresses
+            # must not surface as a fresh visible segment in the sidebar. Reset/branch children are
+            # their own conversations and stay visible.
+            (parent["hidden"] or 0) if continuation else 0),
     )
 
 
@@ -412,7 +416,7 @@ def _publish_compression_child_on_conn(
         """SELECT ended_at, end_reason, cwd, git_branch, git_repo_root,
                       user_id, session_key, chat_id, chat_type,
                       thread_id, display_name, origin_json, profile_name, tool_names,
-                      archived, auto_archived, pinned, model_config, created_source
+                      archived, auto_archived, pinned, hidden, model_config, created_source
                FROM sessions WHERE id = ?""",
         (parent_session_id,),
     ).fetchone()
