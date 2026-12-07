@@ -19,6 +19,7 @@ import { MoreHorizontal } from '@/lib/icons'
 import { SESSION_ROW_AREAS } from '@/lib/session-row-slots'
 import { coarseElapsed } from '@/lib/time'
 import { useStoreSelector, useStoresSelector } from '@/lib/use-session-slice'
+import { CANONICAL_CHAT_TITLE } from '@/plugins/hermes-bots/canonical-chat'
 import { recordIaAction } from '@/store/ia-metrics'
 import { $interfaceMode, type InterfaceMode } from '@/store/interface-mode'
 import { $activeGatewayProfile, defaultAgentDisplayName } from '@/store/profile'
@@ -418,6 +419,15 @@ function SessionRow({ row, selected, surface, now, sortable, onMove, ...props }:
 
         if (surface === 'search') {
           recordIaAction('ia.search.selected')
+        }
+
+        // The agent's main chat is a Bot Mode chat: opening it is the bot's own open (the plugin
+        // fronts the tab it is already in), not a generic resume — that path refuses a chat whose
+        // open tile belongs to the bot workspace ("Another chat with the same ID is already open").
+        if (String(row.title || '').trim() === CANONICAL_CHAT_TITLE) {
+          props.onResumeSession(row.id, row)
+
+          return
         }
 
         if (event.metaKey || event.ctrlKey) {

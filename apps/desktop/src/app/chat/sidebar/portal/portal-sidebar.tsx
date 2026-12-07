@@ -7,6 +7,8 @@ import { type ComponentProps, type KeyboardEvent, type ReactNode, useEffect, use
 import { $sessionTileDragging } from '@/components/pane-shell/tree/store'
 import { Sidebar, SidebarContent } from '@/components/ui/sidebar'
 import { useI18n } from '@/i18n'
+import { CANONICAL_CHAT_TITLE } from '@/plugins/hermes-bots/canonical-chat'
+import { openRosterBot } from '@/plugins/hermes-bots/roster-actions'
 import {
   $portalAgentChatOrder,
   agentSidebarKey,
@@ -810,6 +812,27 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
               const allAgentSessionIds =
                 allSessionIdsByOwner.get(ownerBucketKey(owner.connectionId, owner.profile)) ?? NO_SESSION_IDS
 
+              // The agent's main chat IS the bot's chat: opening it goes through Bot Mode, which
+              // fronts the tab it is already in. A generic resume refuses it ("Another chat with the
+              // same ID is already open") because that tile belongs to the bot workspace.
+              const botRow = {
+                connectionId: agent.connectionId ?? undefined,
+                connectionKind: agent.connectionKind,
+                connectionLabel: agent.gateway,
+                name: agent.profile,
+                sourceScoped: Boolean(agent.connectionId),
+                targetProfile: agent.targetProfile || agent.profile
+              }
+              const openRow = (id: string, row?: Parameters<typeof shared.onResumeSession>[1]) => {
+                if (botModeLoaded && row && String(row.title || '').trim() === CANONICAL_CHAT_TITLE) {
+                  void openRosterBot(botRow, { label: agent.label })
+
+                  return
+                }
+
+                shared.onResumeSession(id, row)
+              }
+
               return (
                 <div className="portal-agent-sessions">
                   {!showArchived && (
@@ -824,7 +847,12 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
                       projectLoading={projectLoading}
                       projects={agentProjects.projects}
                       renderChats={projectChats => (
-                        <SimplifiedSessionList {...shared} searching={searching} sessions={projectChats} />
+                        <SimplifiedSessionList
+                          {...shared}
+                          onResumeSession={openRow}
+                          searching={searching}
+                          sessions={projectChats}
+                        />
                       )}
                       searching={searching || filtering}
                       sessionsByProject={sessionsByProject}
@@ -866,6 +894,7 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
                         ? rows => setAgentChatOrder(owner, arrangeAgentChats(rows))
                         : undefined
                     }
+                    onResumeSession={openRow}
                     sessions={looseSessions}
                   />
                 </div>
