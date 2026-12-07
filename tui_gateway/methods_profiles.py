@@ -9,6 +9,7 @@ import logging
 
 from hermes_cli.profiles_cache import yaml_scalar_to_json as _yaml_scalar_to_json
 from .method_ctx import HandlerRegistry, bind_module
+from .methods_session import _denied_source
 
 _registry = HandlerRegistry()
 method = _registry.method
