@@ -24524,3 +24524,14 @@ main-process `webContents.debugger` CPU profile rather than guessed at.
 **Fix.** `use-message-stream/response-parts.ts::replaceDraftResponseText` — every text part after the last NON-`end_turn` tool call is the close round's draft: all dropped, the summary takes the first dropped part's place (or is appended). Tools, close chips, reasoning and earlier-round narration are kept. Tests in `turn-close-replacement.test.tsx` (rejected+trailing shape; narration kept) fail on the previous tree, pass now.
 
 **Deploy.** Renderer-only: needs the Mac app rebuilt/installed (`pkill -9` the bundle, plain `hermes desktop`, verify `install-stamp.json`).
+
+
+## 2026-12-07 — a rejected end_turn prose ending was persisted, so every such turn stored its answer twice
+
+**Symptom (owner).** *"I keep getting duplicate results in output"* — session `20261207_085755_450da3`: `state.db` held the full answer as a prose assistant row (id 274381, `finish_reason=stop`), then the nudge as a user row (274382, "This turn used tools, so it cannot end with prose…"), then `end_turn`, then the summary row (274385) — the same text twice, with the nudge between. Any view that renders from the stored transcript (resume, reload, session search, other clients) shows both.
+
+**Cause.** `agent/turn_final_response_contract.py` REJECT stamps `_turn_contract_nudge` on the rejected prose row and on the nudge row, and `agent/turn_final_response.py` knows the flag. The persistence copy of the list (`session_rules/turns.py::_EPHEMERAL_SCAFFOLDING_FLAGS`, read by `agent/session_persistence.py`) never listed it, so both rows were committed (the docstring on `TURN_CONTRACT_NUDGE` says "never persisted"). Measured: 134 nudge rows across 120 sessions since 2026-11-04, each preceded by a persisted prose draft.
+
+**Fix.** `_turn_contract_nudge` added to `session_rules/turns.py::_EPHEMERAL_SCAFFOLDING_FLAGS` and to `agent/conversation_compression_scaffolding.py::_SYNTHETIC_USER_FLAGS` (a nudge must not survive compaction as user context either). Rows already in `state.db` are left as they are. `tests/agent/test_turn_contract.py::TestRejectedDraftIsNotDurable`.
+
+**Deploy.** Agent-side: reaches only processes started after the update.

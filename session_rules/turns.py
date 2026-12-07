@@ -1211,6 +1211,7 @@ _EPHEMERAL_SCAFFOLDING_FLAGS = (
     "_pre_verify_synthetic",
     "_kanban_stop_synthetic",  # kanban worker stop-guard
     "_dropped_toolcall_nudge",  # internal retry instruction; must not replay as user context
+    "_turn_contract_nudge",  # end_turn contract REJECT: the prose draft AND its nudge row; the close's summary is the reply
 )
 
 _IMAGE_PART_TYPES = {"image", "image_url", "input_image"}

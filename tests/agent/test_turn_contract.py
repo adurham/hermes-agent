@@ -935,3 +935,22 @@ class TestFinishTextResponseWiring:
         assert verdict.action == "break"
         assert verdict.final_response == self._PROSE
         assert messages[-1]["content"] == self._PROSE
+
+
+class TestRejectedDraftIsNotDurable:
+    """A REJECTed prose ending (and its nudge row) must not reach state.db: the close's summary is
+    the reply, so persisting the draft too stored the same answer twice (134 rows / 120 sessions
+    by 2026-12-07)."""
+
+    def test_the_rejected_draft_and_its_nudge_are_ephemeral(self):
+        from session_rules.turns import _is_ephemeral_scaffolding
+
+        draft = {"role": "assistant", "content": "Here is the answer.", "_turn_contract_nudge": True}
+        nudge = {"role": "user", "content": "nudge", "_turn_contract_nudge": True}
+        assert _is_ephemeral_scaffolding(draft)
+        assert _is_ephemeral_scaffolding(nudge)
+
+    def test_the_nudge_is_user_role_scaffolding_for_compression(self):
+        from agent.conversation_compression_scaffolding import is_user_role_scaffolding
+
+        assert is_user_role_scaffolding({"role": "user", "content": "x", "_turn_contract_nudge": True})
