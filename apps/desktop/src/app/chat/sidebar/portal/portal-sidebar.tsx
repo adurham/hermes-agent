@@ -825,7 +825,9 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
               }
               const openRow = (id: string, row?: Parameters<typeof shared.onResumeSession>[1]) => {
                 if (botModeLoaded && row && String(row.title || '').trim() === CANONICAL_CHAT_TITLE) {
-                  void openRosterBot(botRow, { label: agent.label })
+                  // Its OWN tab, never the focused one: an in-place open replaces whatever chat is
+                  // already there (another agent's Bot Chat), which reads as that chat vanishing.
+                  void openRosterBot(botRow, { intent: 'tab', label: agent.label })
 
                   return
                 }
