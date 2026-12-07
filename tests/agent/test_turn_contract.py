@@ -954,3 +954,12 @@ class TestRejectedDraftIsNotDurable:
         from agent.conversation_compression_scaffolding import is_user_role_scaffolding
 
         assert is_user_role_scaffolding({"role": "user", "content": "x", "_turn_contract_nudge": True})
+
+    def test_every_loop_scaffolding_flag_is_also_non_durable(self):
+        # The loop pops these rows from `messages` at turn end; persistence keeps its own copy of
+        # the list. A flag known to the loop but not to persistence is committed to state.db —
+        # the bug that stored every rejected end_turn draft twice.
+        from agent.turn_final_response import _EPHEMERAL_SCAFFOLDING_FLAGS as loop_flags
+        from session_rules.turns import _EPHEMERAL_SCAFFOLDING_FLAGS as durable_flags
+
+        assert set(loop_flags) <= set(durable_flags)
