@@ -238,13 +238,17 @@ function hidePersistedBotSession(bot: RosterRow, sessionId: string, profileOverr
 }
 
 // Titles Bot Mode itself mints for its plumbing sessions. Bot-to-bot CLI
-// handoffs (`hermes -p <bot> chat --in ~ -c "Bot Chat" --create-if-missing`)
+// handoffs (`hermes -p <bot> chat --in ~ -c "Agent Inbox" --create-if-missing`)
 // create sessions with EXACTLY these titles; the "Group: " prefix is the
 // member-session title ensureGroupChatSession has
 // used since group chats shipped. Exact/prefix matching is deliberate — a
 // user's real conversation inside a bot profile keeps whatever title the
 // user gave it and is never touched.
-const BOT_MODE_SWEEP_TITLES = new Set(['Bot Chat', 'Agent Inbox'])
+//
+// "Bot Chat" is deliberately NOT swept: that row is the agent's MAIN chat and
+// the Agents sidebar lists it first under its agent, so hiding it would empty
+// the fold. Only the plumbing titles a user never opens are swept.
+const BOT_MODE_SWEEP_TITLES = new Set(['Agent Inbox'])
 const BOT_MODE_SWEEP_MIN_AGE_SECONDS = 5 * 60
 
 function isBotModeSweepTitle(title: null | string | undefined) {

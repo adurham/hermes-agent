@@ -1,4 +1,5 @@
 import type { SessionInfo } from '@/hermes'
+import { CANONICAL_CHAT_TITLE } from '@/plugins/hermes-bots/canonical-chat'
 import type { AgentChatOrder } from '@/store/agent-sidebar-preferences'
 import type { SidebarOrdering } from '@/store/layout'
 import { type SessionDotState, sessionStatusBucket, type SessionStatusBucket, sessionStatusRank } from '@/store/session-dot-state'
@@ -61,6 +62,12 @@ function sortKeyOf(
   }
 }
 
+/** The agent's MAIN chat: the canonical "Bot Chat" the agent row itself opens. It leads the fold
+ *  under its agent whatever the sort — a bot's forever-chat is not one of its side threads. */
+function isMainChat(row: SessionInfo): boolean {
+  return String(row.title || '').trim() === CANONICAL_CHAT_TITLE
+}
+
 /** Order one agent's (or Pinned's) sessions by the active sort key; `updated`/`manual` preserve drag order. */
 export function sortPortalSessions(
   rows: readonly SessionInfo[],
@@ -69,10 +76,11 @@ export function sortPortalSessions(
   manualOrder?: AgentChatOrder
 ): SessionInfo[] {
   const rank = sortKeyOf(ordering, dotStates)
+  const main = (row: SessionInfo) => (isMainChat(row) ? 0 : 1)
 
   if (!rank) {
-    return orderAgentChats([...rows], manualOrder)
+    return orderAgentChats([...rows], manualOrder).sort((a, b) => main(a) - main(b))
   }
 
-  return [...rows].sort((a, b) => rank(a) - rank(b) || activityOf(b) - activityOf(a))
+  return [...rows].sort((a, b) => main(a) - main(b) || rank(a) - rank(b) || activityOf(b) - activityOf(a))
 }

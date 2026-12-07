@@ -735,11 +735,10 @@ function ensureCanonicalChat(
       {
         profile: backendTargetProfile(route, name),
         title: CANONICAL_CHAT_TITLE,
-        // Always born hidden from the global sidebar — Bot Mode sessions are
-        // plugin-owned. Core applies this via the generic `hidden` flag
-        // (deferred as pending_hidden until the row exists); older gateways
-        // ignore the unknown param and it stays visible.
-        hidden: true,
+        // The canonical Bot Chat IS the agent's main chat: it is listed first under its agent in
+        // the Agents sidebar, so it is minted visible. (`hidden` was Bot Mode's plumbing flag; the
+        // sidebar's per-agent fold is where this row belongs, and the sweep must not re-hide it.)
+        hidden: false,
         // Explicit contract (PR #97008): this session's runtime always follows
         // the member profile's CURRENT config. Resume must NOT restore the
         // stored model/provider pin from an old row — that left bot DMs stuck

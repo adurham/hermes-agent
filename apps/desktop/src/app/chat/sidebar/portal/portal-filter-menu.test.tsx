@@ -82,6 +82,17 @@ describe('portal-session-filter (HADESK-247)', () => {
       sortPortalSessions([s1, s2, s3], 'updated', dots, { at: 500_000, ids: ['s3', 's1', 's2'] }).map(s => s.id)
     ).toEqual(['s3', 's1', 's2'])
   })
+
+  it('leads the agent fold with its main chat, whatever the sort', () => {
+    // The canonical "Bot Chat" is the agent's forever-chat: it is not one of
+    // its side threads, so no sort key may sink it below them.
+    const mainChat = makeSessionInfo({ id: 'main', last_active: 1, started_at: 1, title: 'Bot Chat' })
+    const rows = [s1, mainChat, s2, s3]
+
+    for (const ordering of ['created', 'status', 'tokens', 'cost', 'updated'] as const) {
+      expect(sortPortalSessions(rows, ordering, dots, { at: 500_000, ids: ['s3', 's1', 's2'] })[0].id).toBe('main')
+    }
+  })
 })
 
 describe('PortalFilterMenu & PortalActiveFilterBar (HADESK-247)', () => {

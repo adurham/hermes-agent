@@ -226,7 +226,8 @@ describe('no registry row → create', () => {
 
     expect(opened).toEqual({ openedId: 'fresh-1', registryId: 'fresh-1' })
     expect(calls.find(call => call.method === 'session.create')?.params).toMatchObject({
-      hidden: true,
+      // The agent's main chat: visible, so it is listed first under its agent.
+      hidden: false,
       title: 'Bot Chat'
     })
     // Same click gesture as the lookup: the create dials foreground too, while

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 const gatewayState = atom<'closed' | 'open'>('closed')
 
 const listPersistedSessions = vi.fn(async (_route: unknown, options: { profile: string }) => ({
-  sessions: [{ id: `${options.profile}-bot`, profile: options.profile, started_at: 1, title: 'Bot Chat' }]
+  sessions: [{ id: `${options.profile}-inbox`, profile: options.profile, started_at: 1, title: 'Agent Inbox' }]
 }))
 
 const setPersistedSessionHidden = vi.fn(
@@ -82,8 +82,8 @@ describe('Bot Mode hidden-session reconciliation lifecycle', () => {
     expect(setPersistedSessionHidden).toHaveBeenCalledTimes(6)
     expect(setPersistedSessionHidden.mock.calls.map(([, options]) => options)).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ hidden: true, profile: 'alpha', sessionId: 'alpha-bot' }),
-        expect.objectContaining({ hidden: true, profile: 'beta', sessionId: 'beta-bot' })
+        expect.objectContaining({ hidden: true, profile: 'alpha', sessionId: 'alpha-inbox' }),
+        expect.objectContaining({ hidden: true, profile: 'beta', sessionId: 'beta-inbox' })
       ])
     )
     expect(request.mock.calls.some(([method]) => method === 'session.list' || method === 'session.set_hidden')).toBe(

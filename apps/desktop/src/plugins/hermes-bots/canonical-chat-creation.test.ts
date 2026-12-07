@@ -133,10 +133,11 @@ describe('the lazy row is materialized before anything else touches it', () => {
     expect(events).toEqual(['session.list', 'session.create', 'session.title', 'open:stored-1'])
   })
 
-  it('always creates hidden — Bot Mode sessions have no visibility pref', async () => {
-    // Canonical Bot Chats are plugin-owned forever-chats, never scratch
-    // conversations, so `hidden` is unconditional. The `$hideBotChats` user
-    // pref that used to gate it is gone.
+  it('creates the canonical chat VISIBLE — it is the agent’s main chat', async () => {
+    // The Bot Chat is listed first under its agent in the Agents sidebar, so it
+    // must be a normal visible session; `hidden: true` (the old plumbing flag)
+    // would leave the agent's fold empty. The `$hideBotChats` user pref that
+    // once gated this is gone.
     let created: Record<string, unknown> | null = null
 
     respondWith((method, params) => {
@@ -153,7 +154,7 @@ describe('the lazy row is materialized before anything else touches it', () => {
     await createCanonicalChat('alpha')
 
     expect(created).toMatchObject({
-      hidden: true,
+      hidden: false,
       title: 'Bot Chat',
       // The PR #97008 contract: the canonical Bot Chat's runtime always
       // follows the profile's CURRENT config on resume — never the stored
