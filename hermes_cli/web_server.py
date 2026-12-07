@@ -1392,10 +1392,6 @@ def _on_server_started(
 
     _best_effort("loop noise filter install", _install_noise_filter)
 
-    # Loop stall reporter (CF-1): a 2s call_later tick whose drift equals any GIL stall, so a
-    # stalled-loop WS drop is diagnosable from the log. It names the collection in flight when that
-    # is what stopped the loop, and re-arms faulthandler's C timer so the stacks are captured
-    # mid-stall rather than after it. call_later (not a task) dies with the loop — nothing to cancel.
     # The dashboard/desktop backend is as long-lived as the gateway (multi-GB, 100+ threads) but never
     # got the gateway's GC tuning: measured 2026-12-07, ``event loop stalled 15-20s ... attribution=gc
     # gen2`` several times an hour, dropping desktop WebSockets. Freeze the startup heap and raise the
@@ -1407,6 +1403,10 @@ def _on_server_started(
 
     _best_effort("gc tuning for long-lived backend", _tune_gc)
 
+    # Loop stall reporter (CF-1): a 2s call_later tick whose drift equals any GIL stall, so a
+    # stalled-loop WS drop is diagnosable from the log. It names the collection in flight when that
+    # is what stopped the loop, and re-arms faulthandler's C timer so the stacks are captured
+    # mid-stall rather than after it. call_later (not a task) dies with the loop — nothing to cancel.
     from hermes_cli.loop_watchdog import default_dump_path, install as _install_loop_watchdog
 
     _best_effort("loop stall reporter install", lambda: _install_loop_watchdog(
