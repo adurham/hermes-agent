@@ -8,6 +8,7 @@ import { $sessionTileDragging } from '@/components/pane-shell/tree/store'
 import { Sidebar, SidebarContent } from '@/components/ui/sidebar'
 import { useI18n } from '@/i18n'
 import { CANONICAL_CHAT_TITLE } from '@/plugins/hermes-bots/canonical-chat'
+import { $lastRoster, botRosterKey } from '@/plugins/hermes-bots/data'
 import { openRosterBot } from '@/plugins/hermes-bots/roster-actions'
 import {
   $portalAgentChatOrder,
@@ -605,6 +606,7 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
     }
   }, [agents, all, backendSupport, pendingProjectNewChat, selectedStoredSessionId])
   const botModeLoaded = useBotModeLoaded()
+  const rosterBots = useStore($lastRoster)
   useEffect(() => {
     if (!sectionsEl || typeof ResizeObserver === 'undefined') {
       return
@@ -815,7 +817,11 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
               // The agent's main chat IS the bot's chat: opening it goes through Bot Mode, which
               // fronts the tab it is already in. A generic resume refuses it ("Another chat with the
               // same ID is already open") because that tile belongs to the bot workspace.
-              const botRow = {
+              //
+              // Use the ROSTER row when it exists: fronting an already-open chat needs its
+              // `canonical_session` (the ids the open tile is keyed by), which the agent row of this
+              // sidebar does not carry.
+              const listed = {
                 connectionId: agent.connectionId ?? undefined,
                 connectionKind: agent.connectionKind,
                 connectionLabel: agent.gateway,
@@ -823,6 +829,7 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
                 sourceScoped: Boolean(agent.connectionId),
                 targetProfile: agent.targetProfile || agent.profile
               }
+              const botRow = rosterBots.find(row => botRosterKey(row) === botRosterKey(listed)) ?? listed
               const openRow = (id: string, row?: Parameters<typeof shared.onResumeSession>[1]) => {
                 if (botModeLoaded && row && String(row.title || '').trim() === CANONICAL_CHAT_TITLE) {
                   // Its OWN tab, never the focused one: an in-place open replaces whatever chat is
