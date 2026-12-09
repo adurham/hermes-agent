@@ -996,6 +996,12 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     agent._tool_snapshot_selection = tool_selection_key(enabled_toolsets, disabled_toolsets)  # tools[] freeze gate
     agent.tools = agent_tool_surface(agent, tool_schemas.get_tool_definitions(
         enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets, quiet_mode=agent.quiet_mode) or [])
+
+    # Turn-close contract (agent/end_turn.py): registered AFTER the toolset assembly and the
+    # drops. valid_tool_names (the dispatch gate) derives from the same list so the two cannot
+    # disagree; tools/mcp_tool_agent.py rebuilds register it the same way. Latches the prompt flag.
+    from agent.end_turn import register_end_turn
+    agent.tools = register_end_turn(agent, agent.tools or [], names=set())
     agent.valid_tool_names = {tool["function"]["name"] for tool in agent.tools} if agent.tools else set()
     # Kanban guidance is session-static for the dispatcher-owned worker only. Profiles may
     # expose kanban_show interactively, and children/cron runs inherit the env var, without
