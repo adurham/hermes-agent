@@ -9,6 +9,22 @@ notice. ``resume`` removes it and operation resumes on the next tick — no rest
 from __future__ import annotations
 
 import argparse
+import inspect
+
+
+def _estop_takes_restart_token() -> bool:
+    """True when this checkout's ``agent.estop.engage`` carries the fork's restart-token half.
+
+    The sentinel machinery is a separate port (agent/estop.py + the gateway boot lift); until it
+    lands, a plain ``pause``/``resume`` must keep working and a tagged one must fail loudly rather
+    than write an untagged sentinel a killed restart would leave behind.
+    """
+    from agent.estop import engage
+
+    try:
+        return "restart_token" in inspect.signature(engage).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def cmd_pause(args: argparse.Namespace) -> int:
@@ -16,8 +32,17 @@ def cmd_pause(args: argparse.Namespace) -> int:
     from agent.estop import engage, get_state, is_engaged
 
     reason = getattr(args, "reason", None)
+    restart_token = getattr(args, "restart_token", None)
+    if restart_token:
+        if not _estop_takes_restart_token():
+            print("✗ This checkout's agent.estop does not support a machine-tagged pause "
+                  "(--restart-token); refusing to write an untagged sentinel a killed restart "
+                  "would leave behind.")
+            return 1
+        path = engage(reason=reason, restart_token=restart_token)
+    else:
+        path = engage(reason=reason)
     already = is_engaged()
-    path = engage(reason=reason)
     state = get_state() or {}
     verb = "Still paused" if already else "Hermes paused"
     detail = f" — reason: {state['reason']}" if state.get("reason") else ""
@@ -27,6 +52,11 @@ def cmd_pause(args: argparse.Namespace) -> int:
         "    Cron dispatch, kanban dispatch, and new gateway turns (messaging and interactive\n"
         "    CLI, TUI and Desktop turns alike) are on hold. In-flight work keeps running.\n"
         "    Run `hermes resume` to lift the pause.")
+    if restart_token:
+        print(
+            f"    Machine-tagged for a restart ({restart_token}): the gateway boot that completes\n"
+            "    this restart lifts it on its own, so a restart that cannot resume (killed mid-wait)\n"
+            "    leaves no pause behind. An untagged `hermes pause` is never lifted this way.")
     return 0
 
 
@@ -34,6 +64,22 @@ def cmd_resume(args: argparse.Namespace) -> int:
     """Disengage the global emergency stop."""
     from agent.estop import disengage, sentinel_path
 
+    restart_token = getattr(args, "restart_token", None)
+    if restart_token:
+        # Narrow resume: a restart lifts only the sentinel it wrote. An operator's pause (no
+        # token, or a token that is not this one) is left engaged.
+        try:
+            from agent.estop import release_restart
+        except ImportError:
+            print("✗ This checkout's agent.estop does not support --restart-token; "
+                  "use plain `hermes resume` to lift the pause (it lifts any sentinel).")
+            return 1
+        lifted = release_restart(restart_token)
+        if lifted:
+            print(f"▶️  Hermes resumed — the restart's own sentinel is gone ({lifted}).")
+        else:
+            print(f"No sentinel carries the restart token {restart_token!r} — nothing to lift.")
+        return 0
     if disengage():
         print("▶️  Hermes resumed — dispatch picks up on the next tick.")
     else:
@@ -52,9 +98,19 @@ def build_pause_parser(subparsers) -> None:
             "running finish; in-flight work is never killed.")
     pause_parser.add_argument(
         "--reason", default=None, help="Optional reason stored in the sentinel and shown to users")
+    pause_parser.add_argument(
+        "--restart-token", default=None, metavar="TOKEN",
+        help="Tag this pause as written BY a restart: the gateway boot that completes the restart "
+             "lifts it automatically (a pause that would otherwise outlive its restart when the "
+             "restarting script is killed mid-wait). Omit for an operator pause — an untagged "
+             "sentinel is only ever lifted by `hermes resume`.")
     pause_parser.set_defaults(func=cmd_pause)
 
     resume_parser = subparsers.add_parser(
         "resume", help="Lift the emergency stop set by `hermes pause`",
         description="Remove the ESTOP sentinel; dispatch resumes on the next tick.")
+    resume_parser.add_argument(
+        "--restart-token", default=None, metavar="TOKEN",
+        help="Lift ONLY the sentinel carrying this restart token (a restart cleaning up after "
+             "itself); an operator's pause is left engaged.")
     resume_parser.set_defaults(func=cmd_resume)

@@ -834,7 +834,7 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
     from terminal_backends.process_registry import process_registry
     from agent.completion_notices.awaiting import release as release_in_flight, take_ready
     from tui_gateway import notification_park
-    from agent.completion_notices.rendering import format_process_notification
+    from agent.completion_notices.rendering import format_process_notification, should_surface_notification
     process_registry.restore_completions()  # first consumer in a TUI process (#123265)
     queue = process_registry.completion_queue
     emitted = session.setdefault("_notification_emitted", set())
@@ -867,6 +867,14 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
             ready = take_ready(queue, 0 if parked else 0.5)
             if not parked and not ready:
                 continue
+            # v1's completion policy: a child's raw process completion belongs to its delegation
+            # result, not the parent chat. The fork held these requeued while the owning subagent
+            # ran; that hold retires with the process_registry completion-hold trio (S5), so apply
+            # the surviving policy at admission instead: drop what v1 would not surface.
+            hidden = [e for e in ready if not should_surface_notification(e)]
+            if hidden:
+                ready = [e for e in ready if not any(e is h for h in hidden)]
+                release_in_flight(hidden)
             handle(parked + ready, None)
         except Exception as exc:
             # This thread is the session's only path to notifications, /loop, /heartbeat and its
