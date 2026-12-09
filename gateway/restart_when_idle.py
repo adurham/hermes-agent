@@ -305,6 +305,11 @@ def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
     # Bound THIS wait: a restart the owner asked for has to converge. request_service_restart swaps
     # in the (longer) update bound when an update adopts or starts the wait.
     runner._restart_wait_bound = float(getattr(runner, "_restart_wait_timeout", 0.0) or 0.0)
+    # Hold dispatch from the moment the restart is requested: the idle wait counts in-flight
+    # workers, and a dispatcher that keeps filling freed slots can keep that count above zero
+    # forever (observed: a 40-minute wait that never converged). The hold clears when this
+    # process exits; an aborted/forced restart is still followed by the same exit.
+    runner._dispatch_hold = {"reason": "restart requested", "since": time.time()}
     if getattr(runner, "_restart_force_event", None) is None:
         runner._restart_force_event = asyncio.Event()
 
@@ -339,6 +344,10 @@ def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
             chat_restart = getattr(runner, "_restart_command_source", None) is not None
             runner._restart_command_source = None  # a /restart's requester: the next restart is not theirs
             runner._restart_force_event = None
+            # The failed restart will not exit: a hold left behind stops every future dispatch.
+            if isinstance(getattr(runner, "_dispatch_hold", None), dict) \
+                    and runner._dispatch_hold.get("reason") == "restart requested":
+                runner._dispatch_hold = None
             budgets = runner.__dict__.pop("_budgets_before_force", None)
             if budgets is not None:  # the force expected a stop that never came: drain as before it
                 runner._restart_drain_timeout, runner._cron_drain_timeout = budgets
@@ -469,8 +478,12 @@ def cancel_update_pause(runner) -> dict[str, bool]:
     runner._restart_detached = False
     runner._restart_via_service = False
     runner._restart_force_event = None
-    # No wait is pending any more: a stale update bound must not bound the next (plain) restart wait.
+    # No wait is pending any more: a stale update bound must not bound the next (plain) restart wait,
+    # and a stale dispatch hold must not keep the kanban dispatcher spawning nothing forever.
     runner._restart_wait_bound = 0.0
+    if isinstance(getattr(runner, "_dispatch_hold", None), dict) \
+            and runner._dispatch_hold.get("reason") == "restart requested":
+        runner._dispatch_hold = None
     budgets = runner.__dict__.pop("_budgets_before_force", None)
     if budgets is not None:
         runner._restart_drain_timeout, runner._cron_drain_timeout = budgets
