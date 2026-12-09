@@ -1157,10 +1157,12 @@ export const watchSessionTiles = paneMirror<SessionTile>({
   render: storedSessionId => <SessionTilePane storedSessionId={storedSessionId} />,
   tabWrap: (storedSessionId, tab) => <SessionTabMenu {...tileTabTarget(storedSessionId)}>{tab}</SessionTabMenu>,
   tabActions: storedSessionId => props => <SessionTabActionsMenu {...props} {...tileTabTarget(storedSessionId)} />,
-  // A tile's tab drags like a sidebar row — stack / split / drop-to-link — with
-  // its tap (activate) preserved. Always takes the drag.
-  tabDrag: (storedSessionId, event, onTap) => {
-    startSessionDrag(tileDragPayload(storedSessionId), event, { onTap })
+  // A tile's tab drags like a sidebar row's tap (activate) + double-tap (hide
+  // bar) gestures, but its OWN drag is reorder-only (never the sidebar row's
+  // full stack/split/link language) — see startSessionDrag's `reorder` mode.
+  // Always takes the drag.
+  tabDrag: (storedSessionId, event, onTap, reorder) => {
+    startSessionDrag(tileDragPayload(storedSessionId), event, { onTap, reorder })
 
     return true
   },
