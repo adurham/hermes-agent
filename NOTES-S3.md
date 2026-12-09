@@ -161,3 +161,181 @@ from the fork's file of the same name). Deviation: the fork's
 `conversation turn:` fields are an S1 RETIRE unit, so the assertion would fail on
 the merged tree. The two builder/result-entry contracts and a new
 `TestProgressRelayIdentity` class replace it.
+
+---
+
+## Unit 3 — role routing: `delegate_task(agent_type=<role>)` → `model_by_role` bundle (ADOPT-UPSTREAM)
+
+**Not ported as code.** The ~700-line fork router (`tools/delegate_tool_routing.py`,
+the role hunks in `spawn.py`/`child_run.py`/`delegate_task_tool.py`,
+`hermes_cli/personas.py` getters) stays retired; v1.0.0's
+`delegation.backend` seam + the already-installed `advanced-delegation` plugin
+(`delegation.backend: model_map`) replace it. Nothing to delete on this tree —
+none of it exists here — and per PORTER the live config is **not** edited.
+
+**Config migration (owner applies at cutover), generated from the live configs
+and validated against the plugin's own parser:**
+`NOTES-S3.config-migration.yaml`, one block per profile (default + comma/hub/nest/
+ps5/shark/switch-pm). It contains 96 options in total (18 default, 13 × 6 PM) and
+every one is accepted by `advanced-delegation`'s `configured_options()`.
+
+Field mapping:
+
+| fork (`delegation.*`) | v1.0.0 (`delegation.backends.model_map`) |
+| --- | --- |
+| `model_by_role.<r>.model` | `options[].model` |
+| `model_by_role.<r>.provider` | `options[].provider` |
+| `model_by_role.<r>.base_url` / `api_mode` / `api_key` / `service_tier` | same keys on the option |
+| `model_by_role.<r>.fallback: {provider, model}` | `options[].fallback_providers: [{provider, model}]` |
+| `model_by_role.<r>.pinned: true` | `options[].fallback_providers: []` (no entry in the live configs uses `pinned`) |
+| `reasoning_effort_by_role.<r>` | `options[].reasoning_effort` (see Unit 4) |
+| `delegation.model_by_role` | delete |
+| `delegation.backend` (unset/`default`) | `model_map` |
+| `delegation.backends.model_map.default` | new: `mid-coder` |
+
+Order matters: the list order is the order the calling model sees in the
+`option` enum. The generated file keeps the config's own order.
+
+**Prompt/skill migration.** v1.0.0's default backend REFUSES `agent_type` on a
+task (`agent/subagents/routes.py::_route_one`: "does not take 'agent_type'"), and
+the tool handler drops a top-level `agent_type` silently. Rewrite
+`agent_type=<role>` → `option: <role>` **per task** (the fork's "put it on the
+CALL" advice is wrong on v1.0.0: a top-level `option` is not read by the schema or
+the handler). The 8 owner files that mention it:
+
+1. `software-development/comma-drive-review/SKILL.md`
+2. `software-development/parallel-module-build/SKILL.md`
+3. `sunnypilot-fork-ops/SKILL.md`
+4. `devops/mac-studio-llm-serving/SKILL.md`
+5. `devops/home-assistant-control/SKILL.md`
+6. `devops/home-assistant-control/references/equipment-manual-review.md`
+7. `autonomous-ai-agents/hermes-agent/SKILL.md`
+8. `autonomous-ai-agents/hermes-agent/references/background-systems.md`
+
+No cron job or prompt file under `~/.hermes/cron` mentions `agent_type` today
+(grep 2026-12-09). The `delegate-context` plugin's shim (Unit 1) covers any
+straggler until the rewrite lands, including the single-goal form.
+
+**Built-in `/delegation` command.** Nothing to drop: v1.0.0 has no built-in
+`delegation` command (`grep -rn delegation hermes_cli/commands.py` → no hits), so
+the plugin's `/delegation` and `hermes delegation` own the name once the plugin is
+enabled (it already is in all 7 profiles).
+
+**Fork-only keys to delete with the router** (owned by this unit's `action` plus
+sibling RETIRE units, listed here so the cutover is one pass):
+`delegation.model_by_role`, `delegation.reasoning_effort_by_role`,
+`delegation.auto_route`, `delegation.max_iterations_by_role`,
+`delegation.ruflo_path`, `delegation.personas_path`. Keep
+`delegation.fallback_providers` only if you want it inherited by un-routed tasks:
+every generated option carries its own `fallback_providers`.
+
+**Known behaviour changes** (the unit's `risk`, restated for the cutover):
+* until prompts/skills say `option:`, every `agent_type` call is refused (the
+  plugin shim softens this while installed);
+* `delegation.backend` is single-valued: `model_map` excludes `profile_routes`;
+* a role whose primary provider cannot resolve is refused instead of running on
+  its fallback bundle (never observed: 0 "Fallback engaged" in any log);
+* `orchestrator`/`leaf` spawn-role keys cannot be expressed per option (Unit 4).
+
+---
+
+## Unit 4 — `delegation.reasoning_effort_by_role` (ADOPT-UPSTREAM)
+
+**Folded into the migration above**, no code ported: each role's effort became
+`options[].reasoning_effort` in `NOTES-S3.config-migration.yaml`
+(`reviewer high`, `jr-coder none`, `mid-coder max`, `sr-coder max`,
+`local-researcher xhigh`, `local-tester none`, `local-code-analyzer none`,
+`route-reviewer max`, `sonnet-5-5 medium` — see the caveat below; every PM
+profile's own levels are preserved per role).
+
+* **`orchestrator`/`leaf` have no per-option home.** The fork used them only for
+  children with no persona effort. `delegation.reasoning_effort` is now that
+  fallback and is already set: `max` in the default profile, `high` in the 6 PM
+  profiles. If you want PM nested orchestrators at the fork's `max`, raise
+  `delegation.reasoning_effort` to `max` in those 6 configs.
+* **`sonnet-5-5` gains `medium`.** The fork's `_normalize_entry_fields` ignored an
+  entry-level `reasoning_effort`, so `model_by_role.sonnet-5-5.reasoning_effort:
+  medium` was inert and that route inherited. The generated option honours it
+  (`reasoning_effort: medium`, line 121 of the migration file). Delete that line
+  if the old inherit behaviour is wanted — this is the only option whose thinking
+  level changes.
+* Core's `_child_reasoning` by-role branch and the `personas.py` getters/setters
+  are fork-only; there is nothing to delete on v1.0.0.
+
+---
+
+## Result
+
+**Ported: 4 / 4 units (0 unported).** Plus one cross-slice core patch the audit
+assigns to S3 from S8's KEEP unit.
+
+| # | unit | verdict | outcome | commit |
+| --- | --- | --- | --- | --- |
+| 1 | persona prompt injection | PLUGIN | plugin half 1 in `plugins-out/delegate-context` | `1c5fec1535e` |
+| 2 | cross-session glue (cwd-collision warning) | PLUGIN | plugin half 2, same dir; send_to_parent/list_agents gating not portable (tools retired by S2) | `b71c19aa3e7` |
+| 3 | role routing → `model_by_role` | ADOPT-UPSTREAM | config migration generated + validated, notes only | this file / `NOTES-S3.config-migration.yaml` |
+| 4 | `reasoning_effort_by_role` | ADOPT-UPSTREAM | folded into the migration, notes only | this file |
+| — | persona/profile identity stamps (S8) | cross-slice | core patch + contract + tests | `de03734c6bc` |
+
+### Tests actually run (all from the worktree root)
+
+```
+env -u PYTHONPATH <venv>/bin/python -m pytest \
+  tests/tools/test_delegate_dispatch_identity.py \
+  tests/agent/test_subagent_progress.py \
+  tests/tui_gateway/test_subagent_snapshot.py \
+  tests/tui_gateway/contracts \
+  tests/tools/test_delegate.py \
+  tests/tools/test_delegation_profile_route.py \
+  ~/sandbox/v1.0.0/plugins-out/delegate-context/tests -q
+→ 212 passed
+```
+
+Plugin-only run: `pytest ~/sandbox/v1.0.0/plugins-out/delegate-context/tests -q`
+→ **30 passed**. `hermes plugins validate
+~/sandbox/v1.0.0/plugins-out/delegate-context` → **Validation passed** (manifest,
+capability probe, declared hooks, built-in collisions, security scan, no core
+override).
+
+Wider neighbour runs, for the record:
+* `tests/agent/subagents` → 227 passed, 19 failed — **identical on `v1.0-base`**
+  (verified by stash control); the 19 are environment failures (git worktree /
+  resumable-sweep storage), not this port.
+* `test_delegate.py + test_async_delegation.py + test_delegate_kanban_isolation.py
+  + test_delegation_profile_route.py` as one command → 2 failed in
+  `test_delegation_profile_route.py`; **the same 2 fail on clean `v1.0-base`**
+  with the same order (test-order pollution from the async/kanban modules), and
+  the file passes 21/21 on its own on this branch.
+
+### Deviations from the units' `action`
+
+1. **One plugin, not two.** The cross-session unit says to hang its hooks on
+   S2's messaging/visibility plugin; S2 RETIREd that work, so there is nothing to
+   hang them on. Both halves live in `delegate-context` because v1.0.0
+   shallow-merges `modify` directives per top-level key — two plugins both
+   rewriting `tasks` would clobber each other rather than compose.
+2. **Persona block keeps the fork's `# RUFLO PERSONA:` header** (the unit's
+   `action` described body + separator only), and the `agent_type`→`option` shim
+   is implemented for all three call shapes (per-task, top-level, single-goal).
+3. **Identity stamps touch 4 files beyond the audit's list**
+   (`tui_gateway/contracts/events.py`,
+   `tui_gateway/contracts/profiles_vault_complete_foreign_subagents.py`, and the
+   two regenerated `apps/shared/src/gateway-contract.*` artefacts) because the
+   gateway contract gate rejects unknown fields; without them `subagent.list`
+   raises `ContractViolation` and 4 snapshot tests fail.
+4. **`test_delegate_dispatch_identity.py` drops the fork's turn-context log
+   class** (S1 RETIREs those log fields) and gains a progress-relay class.
+
+### Cutover checklist (owner)
+
+1. `cp -r ~/sandbox/v1.0.0/plugins-out/delegate-context ~/.hermes/plugins/` and
+   confirm `delegate-context` is in `plugins.enabled` (same home as the 2 persona
+   files `~/.hermes/personas/{research/local-researcher,comma/route-reviewer}.md`).
+2. Apply `NOTES-S3.config-migration.yaml` per profile; delete the fork keys listed
+   in Unit 3. Decide the two open choices: `sonnet-5-5` effort line, and whether
+   PM `delegation.reasoning_effort` should rise to `max`.
+3. Rewrite `agent_type=` → per-task `option:` in the 8 skill files; start a new
+   session (`/new`) so the `delegate_task` schema is rebuilt with the option enum.
+4. Re-point the `session-awareness` plugin at the `sessions` table (S2 unit 5) if
+   the cross-session announcements are wanted; otherwise the collision warning
+   only sees sessions that load `delegate-context`.
