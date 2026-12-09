@@ -260,3 +260,41 @@ class GatewayRuntimeInitMixin:
         self._scale_to_zero_refusals: int = 0
         self._scale_to_zero_no_suspend_logged: bool = False
         self._scale_to_zero_direct_platform_logged: bool = False
+
+
+def boot_lift_restart_estop(*, boot_started_at: float | None = None) -> list:
+    """THE boot seat: lift the ESTOP a restart wrote — and only that one.
+
+    Called by ``gateway.run_bootstrap._start_gateway_runtime`` immediately after this process has
+    claimed the gateway pid file: the moment at which "this process is the gateway for this home"
+    is proven rather than assumed. Constructing a ``GatewayRunner`` is NOT that proof — the test
+    suite, the desktop's web server and ad-hoc callers construct one too, and a clear from that
+    path could lift a restart pause another process is still draining.
+
+    ``hermes_safe_restart.sh`` pauses new work, drains, restarts the unit, then resumes; a restart
+    that SIGKILLs the script leaves the pause standing (measured 40 min past the boot it belonged
+    to, with six frozen clocks, a refused deploy gate and 13 interrupted admissions). This boot IS
+    the completion of that pause, so it lifts the sentinel under ``agent.estop``'s narrow rule: a
+    body that parses, a ``restart_token``, and an ``engaged_at`` older than ``boot_started_at``.
+    An operator's ``hermes pause`` (no token), a torn/empty body and a sentinel written after this
+    boot all stand; the read surfaces keep naming whichever one does.
+
+    Degradation: the restart-token sentinel family (``agent/estop.clear_completed_restart``) is
+    S1/S6's half of this package. On a tree without it this seat is a no-op rather than a crash.
+    """
+    from agent import estop
+    clear = getattr(estop, "clear_completed_restart", None)
+    if not callable(clear):
+        return []
+    try:
+        cleared = clear(boot_started_at=boot_started_at)
+    except Exception:
+        logger.warning("boot: could not lift a restart's ESTOP sentinel", exc_info=True)
+        return []
+    for record in cleared or ():
+        logger.warning(
+            "boot: lifted the ESTOP a restart wrote (token %s, engaged %s, reason: %s) — %s",
+            record.get("restart_token"), record.get("engaged_at"), record.get("reason") or "none",
+            record.get("path"),
+        )
+    return list(cleared or ())

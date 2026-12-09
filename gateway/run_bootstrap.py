@@ -930,6 +930,9 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
     deadlocks); ``force`` starts without consulting the host owner at all; ``idle_exit`` arms the
     unmanaged idle exit (``gateway.run_idle_exit``) for a client-started daemon; ``sessions_only``
     starts no messaging platform and no cron ticker (``gateway.run_sessions_only``)."""
+    # The clock a restart-tagged ESTOP must precede to be ours to lift: captured before any
+    # claim/wait so a sentinel written later in this boot belongs to a later restart.
+    _boot_started_at = time.time()
     from gateway.run import (
         GatewayRunner,
         _enable_multiplex_log_routing,
@@ -999,6 +1002,13 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
     if not _start_gateway_claim_pid_file(force=force):
         release_gateway_runtime_lock()
         return False
+
+    # This process is THE gateway for this home now (the claim above is the proof), so the restart
+    # a tagged ESTOP was written for ends here: lift exactly that sentinel before any dispatch
+    # decision. Never from GatewayRunner construction — the test suite builds runners too, and a
+    # clear there could lift a restart pause another process is still draining.
+    from gateway.run_runtime_init import boot_lift_restart_estop
+    boot_lift_restart_estop(boot_started_at=_boot_started_at)
 
     _control_server = None
     runner = None
