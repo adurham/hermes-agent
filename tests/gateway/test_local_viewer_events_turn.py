@@ -664,3 +664,26 @@ def test_subagent_roster_survives_a_parent_rebuild():
     finally:
         for sid in ('live-child', 'other-profile', 'other-conv'):
             _unregister_subagent(sid)
+
+
+def test_completion_payload_marks_a_replaced_final_content_for_a_local_viewer():
+    """A turn-contract close whose reply replaced the streamed final carries the flag so the viewer
+    settles its draft bubble onto the close text instead of painting both. A plain streamed turn
+    carries nothing (the stream WAS the delivery)."""
+    from gateway.session_settlement_recovery import completion_payload
+
+    row = {'admission_id': 'a1', 'request_id': 'r1'}
+    captured = {'result': {'local_viewer': True, 'final_content_replaced': True,
+                           'final_response': 'the close summary'}}
+    complete = completion_payload(row, {'outcome': 'completed'}, None, captured)
+    assert complete['final_content_replaced'] is True
+    assert complete['text'] == complete['content'] == 'the close summary'
+
+    plain = completion_payload(row, {'outcome': 'completed'}, None,
+                               {'result': {'local_viewer': True, 'final_response': 'streamed reply'}})
+    assert 'final_content_replaced' not in plain
+
+    # A messaging (non-viewer) turn never gets the viewer-only field.
+    messaging = completion_payload(row, {'outcome': 'completed'}, None,
+                                   {'result': {'final_content_replaced': True, 'final_response': 'x'}})
+    assert 'final_content_replaced' not in messaging
