@@ -176,6 +176,29 @@ def destructive_ops(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return [op for op in ops if (op or {}).get("action") in _BG_DELETE_ACTIONS]
 
 
+def auto_apply_enabled() -> bool:
+    """``memory.auto_apply`` — apply memory writes that would otherwise be staged.
+
+    The owner's "full automatic memory management" posture (FORK.md 2026-10-17): with the flag
+    on, an unattended background-review consolidation (``patch``/``remove``, single or in a
+    batch) is applied through the normal write path instead of being staged for a review nobody
+    works. An explicit ``memory.write_approval: true`` wins — asking for approval means approval
+    is required wherever this would skip staging. Any unset/invalid value -> False (upstream
+    staging behaviour)."""
+    try:
+        from approval import write_approval as wa
+        if wa.write_approval_enabled(wa.MEMORY):
+            return False
+        from hermes_cli.config import cfg_get, load_config
+        value = cfg_get(load_config(), wa.MEMORY, "auto_apply", default=False)
+        if isinstance(value, bool):
+            return value
+        return isinstance(value, str) and value.strip().lower() in {
+            "on", "true", "yes", "1", "approve", "enabled"}
+    except Exception:
+        return False
+
+
 def _background_delete_gate(store, action, operations, target="memory", content=None,
                             old_text=None) -> Optional[str]:
     """Fail-closed operation gate for unattended background-review forks (#105921): ``add``
@@ -183,10 +206,16 @@ def _background_delete_gate(store, action, operations, target="memory", content=
     single or inside a batch — are never applied unattended. The op is staged in the pending
     store instead of merely denied: the fork's own review summary is never published back, so
     a plain denial would drop the consolidation request with no surfacing path at all. A
-    staging failure fails closed to a plain denial."""
+    staging failure fails closed to a plain denial.
+
+    ``memory.auto_apply`` disables the gate: the owner has opted the unattended review into
+    full automatic memory management, so the op proceeds to the normal write path — where
+    ``memory.write_approval`` still applies and, when on, still stages."""
     from tools.skill_provenance import is_unattended_review
 
     if not is_unattended_review():
+        return None
+    if auto_apply_enabled():
         return None
     payload = ({"action": "batch", "target": target, "operations": operations}
                if operations is not None else
