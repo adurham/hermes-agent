@@ -257,6 +257,13 @@ export function beginLayoutHydration(): void {
   layoutHydrating = true
 }
 
+/** True while the boot pass is still reconciling the persisted tree. Tile-order
+ *  bookkeeping skips these commits: a hydration prune is not a user edit, and
+ *  persisting its intermediate array is how a dragged tab's slot got lost. */
+export function isLayoutHydrating(): boolean {
+  return layoutHydrating
+}
+
 /** Resume share recording after hydration settles. */
 export function endLayoutHydration(): void {
   layoutHydrating = false
@@ -1363,6 +1370,14 @@ export function declareDefaultTree(tree: LayoutNode, simpleTree: LayoutNode = tr
   }
 }
 
+/** Center docks: the strip slot, either a pane id or a RESOLVER evaluated at
+ *  INSERT time. An array-ordered mirror (session tiles) can only name its slot
+ *  once the siblings adopted before it are already in the tree — capturing the
+ *  slot at registration (or, worse, persisting it from an earlier drag) is how
+ *  a re-adopted tab came back at the END of the strip instead of its place. */
+export type DockBeforeResolver = (tree: LayoutNode, groupId: string) => null | string | undefined
+export type DockBefore = DockBeforeResolver | null | string | undefined
+
 /**
  * LIVE pane adoption — a `panes` contribution that isn't in the tree yet
  * (a plugin registered after boot, incl. runtime-loaded ones) joins the
@@ -1383,7 +1398,7 @@ interface PaneDockHint {
   pane: string
   pos: DropPosition
   /** Center docks: stack BEFORE this pane id (the strip divider's slot). */
-  before?: null | string
+  before?: DockBefore
   /** Enforced dock invariant: the pane is re-homed onto this hint's anchor
    *  on EVERY boot when it isn't already in the declared relationship —
    *  no one-time token, and user placement does not exempt it. Once per
@@ -1402,6 +1417,12 @@ writeKey('hermes.desktop.paneDockHeals.v1', null)
 // against a live user — a mid-session drag out of the anchor strip sticks
 // until the next launch, so there is never a tug-of-war.
 const enforcedDocksThisBoot = new Set<string>()
+
+/** The pane id a center dock lands before, resolved NOW against the tree the
+ *  insert is about to touch (see `DockBeforeResolver`). */
+function resolveDockBefore(before: DockBefore, tree: LayoutNode, groupId: string): null | string | undefined {
+  return typeof before === 'function' ? before(tree, groupId) : before
+}
 
 /**
  * Reopen the enforcement window. The ledger protects a user's mid-session
@@ -1470,7 +1491,7 @@ function enforceDockedPanes(
       const moved = movePaneOp(next, pane.id, {
         groupId: anchor.id,
         pos: dock.pos,
-        before: dock.before
+        before: resolveDockBefore(dock.before, next, anchor.id)
       })
 
       if (moved !== next) {
@@ -1487,7 +1508,7 @@ function enforceDockedPanes(
       continue
     }
 
-    next = insertAtGroup(without, target, pane.id, 'center', dock.before, false) ?? next
+    next = insertAtGroup(without, target, pane.id, 'center', resolveDockBefore(dock.before, without, target), false) ?? next
   }
 
   return next
@@ -1536,7 +1557,10 @@ export function adoptContributedPanes(): void {
   const have = new Set(allPaneIds(next))
 
   for (const pane of anchorsFirst(missing, id => dataOf(id)?.dock?.pane)) {
-    const landing = resolveAdoptTarget(next, pane.id, dataOf, {
+    // The dock hint's `before` may be a resolver (see DockBefore); resolveAdoptTarget
+    // only needs the static pane id, and the resolved slot is evaluated against the
+    // tree the INSERT touches, so narrow it here and re-resolve below.
+    const landing = resolveAdoptTarget(next, pane.id, dataOf as (id: string) => AdoptPaneHint | undefined, {
       defaultPlacement: 'right',
       have,
       mainPaneId: mainId
@@ -1558,7 +1582,7 @@ export function adoptContributedPanes(): void {
           landing.groupId,
           pane.id,
           landing.pos,
-          landing.before,
+          resolveDockBefore(dataOf(pane.id)?.dock?.before, next, landing.groupId),
           false,
           recalledEdgeWeights(pane.id, landing.anchorPaneId)
         ) ?? next
