@@ -144,6 +144,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # turn), "cold" (first turn of a session only).
         "service_tier": "",
         "fast_auto_seconds": 60,
+        # Turn-close contract (agent/end_turn.py): a turn that used a tool must end by calling
+        # end_turn(status, summary, open_items) instead of prose. Off until a full session reads
+        # closed > 0, rejected = 0, escaped = 0 in ~/.hermes/state/turn_contract.json.
+        "turn_contract": False,
+        # Hard ceiling on how many times a turn is handed back to the model because it closed
+        # with agent-owned work (open_items entries whose owner is "agent"). It is a runaway
+        # stop, not a per-item budget: re-entries that actually run tools are legitimate and
+        # cheap, while an idle re-close (no tool call) spends the rejection budget instead.
+        # 0 restores the old behaviour (deliver any close as-written).
+        "turn_continuations": 20,
         # Responses-only `text.verbosity` (never chat_completions): "" = not sent, or low | medium | high.
         "text_verbosity": "",
         "daybreak": False,  # opt-in; only catalog-listed Codex models (agent/codex_service_tiers.py)
