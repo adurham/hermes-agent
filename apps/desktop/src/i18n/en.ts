@@ -3939,6 +3939,8 @@ export const en: Translations = {
     openDownloadPage: 'Open download page',
     latestBody: 'You’re running the latest version.',
     latestBodyBackend: 'The backend is running the latest version.',
+    backendStaleBody:
+      'The backend is running older code than its own checkout — update it (or restart the gateway) to load it.',
     latestBodyBackendTrack: track => `The backend is running the latest version (${track}).`,
     latestBodyBackendAhead: track => `The backend is ahead of the latest release (${track}).`,
     allSetTitle: 'You’re all set',

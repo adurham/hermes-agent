@@ -15,6 +15,7 @@ import {
   $backendUpdateApply,
   $backendUpdateChecking,
   $backendUpdateStatus,
+  $desktopVersion,
   $updateApply,
   $updateChecking,
   $updateStatus,
@@ -79,6 +80,12 @@ interface UpdateStatusInput {
   rollback?: (version: string) => string
   /** Names a stable release the updater refuses, so this install stays where it is. */
   held?: (version: string) => string
+  /**
+   * The connected backend PROCESS reports a commit older than its own checkout: a `hermes
+   * update` moves the tree, but the process keeps the code it loaded until something restarts
+   * it. Without this the row calls such a backend "the latest version".
+   */
+  backendOutOfSync?: boolean
 }
 
 export function deriveUpdateStatus(input: UpdateStatusInput): UpdateStatusView {
@@ -114,6 +121,7 @@ function availableLine(
 
 function ordinaryUpdateStatus({
   apply,
+  backendOutOfSync,
   checking,
   held,
   latestRelease,
@@ -125,7 +133,8 @@ function ordinaryUpdateStatus({
   const behind = status?.behind ?? 0
   // behind is null when the exact count is unknowable (shallow clone): the
   // backend flags that case via updateAvailable instead of a number.
-  const updateAvailable = behind > 0 || Boolean(status?.updateAvailable)
+  const staleBackend = Boolean(backendOutOfSync) && target === 'backend'
+  const updateAvailable = behind > 0 || Boolean(status?.updateAvailable) || staleBackend
   const supported = status?.supported !== false
   const applying = apply.applying || apply.stage === 'restart'
   const readyToRestart = updateAvailable && !applying && target === 'client' && Boolean(status?.preparedVersion)
@@ -168,7 +177,12 @@ function ordinaryUpdateStatus({
       ? u.updateStagedReady
       : prestaging
         ? u.updatePreparingBackground
-        : availableLine(status, behind, u, rollback)
+        : // A source check speaks about the CHECKOUT, so without this the row
+          // says "latest" while the loaded backend process is commits behind —
+          // exactly what an in-place `hermes update` with no restart leaves.
+          staleBackend && behind <= 0 && !status?.updateAvailable
+          ? u.backendStaleBody
+          : availableLine(status, behind, u, rollback)
 
     return {
       applying,
@@ -438,11 +452,29 @@ export function UpdateStatusCard({
   return <UpdateStatusCardBody showReleaseNotes={showReleaseNotes} target={target} />
 }
 
+/** The backend reports the commit it LOADED (its own /api/health), not its checkout's HEAD: an
+ *  update moves the tree and the process keeps running the code it booted with until something
+ *  restarts it. False whenever either side is unreadable — a guess here would be a false alarm. */
+export function backendRunningOldCode(
+  version: DesktopVersionInfo | null,
+  status: DesktopUpdateStatus | null
+): boolean {
+  const loaded = version?.backendCommit
+  const head = status?.currentSha
+
+  if (!loaded || !head) {
+    return false
+  }
+
+  return !head.startsWith(loaded) && !loaded.startsWith(head)
+}
+
 /** One target's derived update state plus a forced re-check, shared by the status card and the
  *  redesign's About rows (856:6778). */
 export function useUpdateStatusView(target: UpdateTarget) {
   const { t } = useI18n()
   const u = t.updates
+  const version = useStore($desktopVersion)
   const isBackend = target === 'backend'
   const status = useStore(isBackend ? $backendUpdateStatus : $updateStatus)
   const checking = useStore(isBackend ? $backendUpdateChecking : $updateChecking)
@@ -451,6 +483,7 @@ export function useUpdateStatusView(target: UpdateTarget) {
 
   const view = deriveUpdateStatus({
     apply,
+    backendOutOfSync: isBackend && backendRunningOldCode(version, status),
     checking,
     held: t.settings.about.channel.heldBody,
     latestRelease: t.settings.about.channel.latestRelease,

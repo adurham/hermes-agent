@@ -7,7 +7,7 @@ import { en } from '@/i18n/en'
 import type { UpdateApplyState } from '@/store/updates'
 import { $backendUpdateApply, $backendUpdateStatus, $updateApply, $updateStatus } from '@/store/updates'
 
-import { deriveUpdateStatus, UpdateStatusCard, VersionHero } from './update-status'
+import { backendRunningOldCode, deriveUpdateStatus, UpdateStatusCard, VersionHero } from './update-status'
 
 // VersionHero is the shared About/overlay hero. Its module imports the real
 // updates store graph; mock it shallowly — these tests exercise the hero's
@@ -19,6 +19,9 @@ vi.mock('@/store/updates', async () => {
     $backendUpdateApply: atom<UpdateApplyState | null>(null),
     $backendUpdateChecking: atom<boolean>(false),
     $backendUpdateStatus: atom<DesktopUpdateStatus | null>(null),
+    // useUpdateStatusView reads the connected build's own commit to flag a backend
+    // process running older code (the stale-backend detection).
+    $desktopVersion: atom(null),
     $updateApply: atom<UpdateApplyState | null>(null),
     $updateChecking: atom<boolean>(false),
     $updateStatus: atom<DesktopUpdateStatus | null>(null),
@@ -519,4 +522,66 @@ it('shows a check error as a selectable log, and the retirement notice as prose'
   })
   expect(retired.error).toBe(en.updates.discontinuedBody)
   expect(retired.errorIsLog).toBeUndefined()
+})
+
+// A `hermes update` moves the tree; the backend process keeps the code it loaded until
+// something restarts it. That gap must read as stale, not as "the latest version".
+describe('a backend running older code than its checkout', () => {
+  const current = {
+    supported: true,
+    behind: 0,
+    updateAvailable: false,
+    currentSha: 'b'.repeat(40),
+    targetSha: 'b'.repeat(40)
+  }
+
+  it('is not reported as latest', () => {
+    const view = deriveUpdateStatus({
+      apply: IDLE_APPLY,
+      backendOutOfSync: true,
+      checking: false,
+      status: current,
+      target: 'backend',
+      u: en.updates
+    })
+
+    expect(view.updateAvailable).toBe(true)
+    expect(view.line).toBe(en.updates.backendStaleBody)
+    expect(view.tone).toBe('available')
+  })
+
+  it('leaves the client row alone', () => {
+    const view = deriveUpdateStatus({
+      apply: IDLE_APPLY,
+      backendOutOfSync: true,
+      checking: false,
+      status: current,
+      target: 'client',
+      u: en.updates
+    })
+
+    expect(view.line).toBe(en.updates.latestBody)
+    expect(view.updateAvailable).toBe(false)
+  })
+})
+
+describe('backendRunningOldCode', () => {
+  const head = 'c'.repeat(40)
+  const versionWith = (backendCommit?: string): DesktopVersionInfo =>
+    ({ appVersion: '1.0.0', backendCommit }) as DesktopVersionInfo
+
+  it('flags a loaded commit that differs from the checkout head', () => {
+    expect(backendRunningOldCode(versionWith('d'.repeat(40)), { supported: true, currentSha: head })).toBe(true)
+  })
+
+  it('accepts a loaded commit that matches the head, including a short sha', () => {
+    expect(backendRunningOldCode(versionWith(head), { supported: true, currentSha: head })).toBe(false)
+    expect(backendRunningOldCode(versionWith(head.slice(0, 8)), { supported: true, currentSha: head })).toBe(false)
+  })
+
+  it('stays quiet when nothing is readable', () => {
+    expect(backendRunningOldCode(versionWith(undefined), { supported: true, currentSha: head })).toBe(false)
+    expect(backendRunningOldCode(versionWith(head), { supported: true })).toBe(false)
+    expect(backendRunningOldCode(null, null)).toBe(false)
+  })
 })

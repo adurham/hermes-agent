@@ -1018,7 +1018,10 @@ export const enRedesign: RedesignOverlay = {
   updates: {
     applyStatus: {
       noReturn: 'Backend didn’t come back online. The update may not have completed — check the machine running Hermes.'
-    }
+    },
+    // Reworded for the shell that says "machine", not "backend".
+    backendStaleBody:
+      'This machine is running older code than its own checkout — update it (or restart it) to load that code.'
   },
   freeTier: {
     busyBody: wait =>
