@@ -19,7 +19,10 @@ Two failure amplifiers when the auxiliary compression route times out:
 from types import SimpleNamespace
 
 from agent import context_compressor
-from agent.auxiliary_client import _call_fallback_candidate_sync
+from agent.auxiliary_client import (
+    _AUX_CONNECT_TIMEOUT_SECONDS,
+    _call_fallback_candidate_sync,
+)
 from agent.context_compressor import ContextCompressor
 from tests.fakes.fake_llm_provider import MODEL_ID, Error
 
@@ -55,7 +58,14 @@ def test_fallback_candidate_call_uses_entry_timeout(hermes_home):
         effective_extra_body={}, reasoning_config=None,
     )
     assert resp is not None
-    assert seen.get("timeout") == 240.0
+    # The entry's budget lands as the READ budget; the connect phase keeps its own short cap, so a
+    # stalled handshake on the fallback endpoint cannot re-burn the entry's timeout either.
+    wire = seen.get("timeout")
+    assert wire is not None, "the fallback request carried no timeout"
+    assert wire.read == 240.0
+    assert wire.write == wire.pool == 240.0
+    assert wire.connect == _AUX_CONNECT_TIMEOUT_SECONDS
+    assert wire.read != 30.0  # not the primary's burned budget
 
 
 # ---------------------------------------------------------------------------

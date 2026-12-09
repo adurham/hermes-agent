@@ -25,6 +25,40 @@ logger = logging.getLogger("agent.conversation_loop")
 
 _INLINE_THINK_RE = re.compile(r'<think>|<thinking>|<reasoning>', re.IGNORECASE)
 
+# Re-prompts for a reasoning-only response (no visible text, no tool call), indexed by attempt.
+# The thinking-only prefill stub is stripped by the send-time sanitizer on every route, so
+# without a user-level steer each retry replays the identical request and a model stuck
+# deliberating just repeats itself.
+_THINKING_ONLY_STEERS = (
+    "[System: Your last response contained only reasoning, with no visible text and no tool call. "
+    "Stop deliberating. Choose the simplest reasonable option now and act: issue the next tool call, "
+    "or write your final answer.]",
+    "[System: Your last two responses contained only reasoning. Do not weigh the alternatives again. "
+    "Your next output must be a tool call or the final answer text, nothing else. If the decision is "
+    "minor, pick one option and proceed.]",
+)
+
+# Provider-private replay carriers ride reasoning_details as '<provider>.native_assistant'
+# (same convention agent/transports/chat_completions.py filters on the wire).
+_NATIVE_CARRIER_SUFFIX = ".native_assistant"
+
+
+def _is_native_carrier(detail: Any) -> bool:
+    kind = detail.get("type") if isinstance(detail, dict) else getattr(detail, "type", None)
+    return isinstance(kind, str) and kind.endswith(_NATIVE_CARRIER_SUFFIX)
+
+
+def _model_reasoning_details(details: Any) -> bool:
+    """True when ``reasoning_details`` holds actual model reasoning. A provider-private
+    native-history carrier is replay data attached to EVERY response on its route, so a
+    carrier-only empty is NOT thinking-only — counting it burned two useless prefill calls
+    (the prefill stubs are dropped from the API copy) before each real retry."""
+    if not details:
+        return False
+    if isinstance(details, (list, tuple)):
+        return any(not _is_native_carrier(d) for d in details)
+    return not _is_native_carrier(details)
+
 # The persisted user-row display kinds the gateway types as machinery: the self-injected
 # internal_notification turn plus the producer-notice cards (background-process completions,
 # async delegation results). Mirrors gateway.response_filters.MACHINERY_DISPLAY_KINDS;
@@ -338,7 +372,7 @@ def recover_empty_response(
     _has_structured = bool(
         getattr(assistant_message, "reasoning", None)
         or getattr(assistant_message, "reasoning_content", None)
-        or getattr(assistant_message, "reasoning_details", None)
+        or _model_reasoning_details(getattr(assistant_message, "reasoning_details", None))
         or _has_inline_thinking
     )
     if _has_structured and agent._thinking_prefill_retries < 2:
@@ -350,7 +384,14 @@ def recover_empty_response(
         agent._buffer_diagnostic_status(
             f"↻ Thinking-only response — requesting completion ({agent._thinking_prefill_retries}/2)"
         )
-        agent._empty_response_retry_hint = _CODEX_INCOMPLETE_NUDGE
+        # The reminder alone is one fixed text, so a model stuck deliberating replays the same
+        # request; the steer escalates per attempt (stop deliberating → act now). Both ride the
+        # request-local hint, so nothing synthetic or reasoning-shaped enters the transcript and
+        # the wire keeps alternating (no tool → user run to repair).
+        _steer = _THINKING_ONLY_STEERS[
+            min(agent._thinking_prefill_retries, len(_THINKING_ONLY_STEERS)) - 1
+        ]
+        agent._empty_response_retry_hint = f"{_CODEX_INCOMPLETE_NUDGE}\n\n{_steer}"
         final_response = None
         return _verdict("continue")
 

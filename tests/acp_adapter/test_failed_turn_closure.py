@@ -18,6 +18,7 @@ import asyncio
 import json
 import sqlite3
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -36,6 +37,8 @@ class _LoopbackProvider:
     def __init__(self) -> None:
         self.script: list[dict] = []
         self.requests: list[dict] = []
+        # Seconds to hold the NEXT request open (a slow model); reset after it is used.
+        self.delay_next: float = 0.0
         provider = self
 
         class _Handler(BaseHTTPRequestHandler):
@@ -45,7 +48,8 @@ class _LoopbackProvider:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 provider.requests.append(body)
-                spec = provider.script.pop(0)
+                spec = provider.script.pop(0) if provider.script else {"finish_reason": "stop", "content": ""}
+                delay, provider.delay_next = provider.delay_next, 0.0
                 # A safety refusal that arrives as an HTTP error (400 / provider APIError) rather than
                 # an HTTP-200 finish_reason: return the error body with the flagged text so the agent
                 # classifies it as content_policy_blocked on the exception path.
@@ -59,6 +63,9 @@ class _LoopbackProvider:
                     self.end_headers()
                     self.wfile.write(payload)
                     return
+                if delay:
+                    # A slow model: lets a test land the owner's Stop while the request is in flight.
+                    time.sleep(float(delay))
                 delta = {"role": "assistant", "content": spec["content"]}
                 usage = {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
                 if body.get("stream"):
@@ -367,6 +374,137 @@ def test_failed_turn_boundary_is_idempotent_on_the_durable_tail_and_skips_contex
     assert (messages[-1]["role"], messages[-1]["content"]) == ("assistant", PARTIAL_FAILED_TURN_NOTICE)  # a tool ran: hedge
     assert db.messages.latest_conversation_role(sid) == "assistant"
     db.close()
+
+
+def test_interrupted_turn_boundary_says_stopped_not_not_processed(tmp_path, monkeypatch):
+    """A Stop (or a watchdog) ends the durable tail, but it is NOT a failed request: the request was
+    accepted and the model may have been answering it. Closing it with the failed copy read as the
+    assistant refusing the work ("it is refusing to answer me"); the interrupt copy names the stop,
+    keeps the tool-effect hedge, and names a system producer that asked for it (#fork stop copy)."""
+    from types import SimpleNamespace
+
+    from agent.conversation_loop import _close_durable_failed_turn
+    from agent.turn_failure_copy import (
+        FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE, interrupted_turn_notice,
+    )
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    db = open_persistence(profile_scope(home=tmp_path))
+    sid = "s1"
+    seed_session(db, sid, "acp", model="m")
+    seed_messages(db, sid, {"role": "user", "content": "why are you chasing this thread"})
+
+    written: list[dict] = []
+
+    def flush(messages):
+        last = messages[-1]
+        seed_messages(db, sid, {"role": last["role"], "content": last["content"]})
+        written.append(dict(last))
+
+    agent = SimpleNamespace(_session_db=db, persistence=db, session_id=sid, _flush_messages_to_session_db=flush)
+    messages = [{"role": "user", "content": "why are you chasing this thread"}]
+    _close_durable_failed_turn(agent, {
+        "completed": False, "interrupted": True, "failed": False,
+        "turn_exit_reason": "interrupted_during_api_call",
+        "interrupt_reason": "explicit stop requested", "messages": messages,
+    })
+    boundary = written[-1]
+    assert boundary["content"] == (
+        "You stopped this turn before the model finished its reply, so there is no answer to it. "
+        "Send the message again to get one."
+    )
+    assert FAILED_TURN_NOTICE not in boundary["content"]
+    assert boundary["display_kind"] == FAILED_TURN_DISPLAY_KIND  # still a boundary, never a reply
+
+    # A supersede names no issuer in the trimmed copy: it must not blame the owner's Stop, and
+    # stays the neutral stopped wording (the fork's per-issuer wording fired 0 times in 6 days).
+    seed_messages(db, sid, {"role": "user", "content": "and why the other thread"})
+    _close_durable_failed_turn(agent, {
+        "completed": False, "interrupted": True, "failed": False,
+        "turn_exit_reason": "interrupted_by_user",
+        "interrupt_reason": "user sent a new message",
+        "interrupt_message": "and why the other thread",
+        "messages": [{"role": "user", "content": "and why the other thread"}],
+    })
+    assert written[-1]["content"] == (
+        "This turn was stopped before the model finished its reply, so there is no answer to it. "
+        "Send the message again to get one."
+    )
+    assert "You stopped" not in written[-1]["content"]
+
+    # A stop that lands after a tool already ran keeps the hedge and stays neutral (the issuer is
+    # not part of the trimmed copy), so a watchdog stop cannot be read as the owner's own Stop.
+    call = {"id": "t1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
+    trailing = [
+        {"role": "user", "content": "run the probe"},
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "t1", "content": "ok"},
+    ]
+    seed_messages(
+        db, sid,
+        {"role": "user", "content": "run the probe"},
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "t1", "content": "ok"},
+    )
+    _close_durable_failed_turn(agent, {
+        "completed": False, "interrupted": True, "failed": False,
+        "turn_exit_reason": "interrupted_by_system(turn_timeout)", "messages": trailing,
+        "current_turn_user_idx": 0,
+    })
+    assert written[-1]["content"] == (
+        "This turn was stopped before the model finished its reply. Some actions may already "
+        "have run; verify their effects before resending."
+    )
+
+    # A result that minted no exit reason gets the neutral wording, never a guess about who stopped.
+    seed_messages(db, sid, {"role": "user", "content": "neutral case"})
+    _close_durable_failed_turn(agent, {
+        "completed": False, "interrupted": True, "failed": False,
+        "messages": [{"role": "user", "content": "neutral case"}],
+    })
+    assert written[-1]["content"] == interrupted_turn_notice(
+        [{"role": "user", "content": "neutral case"}], interrupt_reason=None,
+    )
+    db.close()
+
+
+def test_live_cancelled_turn_persists_the_stop_copy(acp):
+    """End-to-end through a real ``AIAgent`` and a real provider request: the owner cancels while the
+    model is still generating. The durable tail must be the stop boundary worded from the cause the
+    loop recorded — never "your request was not processed", which is what the Desktop played back as
+    the assistant refusing the work."""
+    provider, prompt, conversation_rows, db, sid, _conn, server = acp
+
+    provider.script = []
+    provider.delay_next = 2.0  # the turn's own request stays open while we Stop it
+    turn = threading.Thread(target=prompt, args=("why are you chasing this thread",), daemon=True)
+    turn.start()
+
+    def _is_the_turn(body):
+        return any(
+            m.get("role") == "user" and "why are you chasing this thread" in str(m.get("content"))
+            for m in body.get("messages") or ()
+        )
+
+    deadline = time.time() + 10
+    while not any(_is_the_turn(b) for b in provider.requests) and time.time() < deadline:
+        time.sleep(0.02)
+    assert any(_is_the_turn(b) for b in provider.requests), "the model request never reached the provider"
+
+    asyncio.run(server.cancel(sid))  # the owner's Stop, mid-request
+    turn.join(20)
+    assert not turn.is_alive(), "the cancelled turn never returned"
+
+    rows = conversation_rows()
+    assert [r[0] for r in rows] == ["user", "assistant"], rows
+    assert rows[-1][1] == (
+        "You stopped this turn before the model finished its reply, so there is no answer to it. "
+        "Send the message again to get one."
+    )
+    stored = db.messages.read_transcript(sid)
+    boundary = [m for m in stored if m.role == "assistant"][-1]
+    assert boundary.display_kind == "failed_turn"
 
 
 def test_prompt_after_cancel_keeps_the_unanswered_request(acp):

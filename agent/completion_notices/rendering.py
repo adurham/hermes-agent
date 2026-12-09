@@ -232,8 +232,18 @@ def _notice_lines(results) -> list[str]:
     return ["", *notice] if notice else []
 
 
-def _preamble(evt: dict, title: str, intro: str, completed_at: float, *, with_goal: bool) -> list[str]:
-    """Shared preamble: title, intro, blank, dispatch time, [goal], context/toolsets, role+model."""
+def _preamble(
+    evt: dict, title: str, intro: str, completed_at: float, *, with_goal: bool,
+    model_label: "str | None" = None,
+) -> "list[str]":
+    """Shared preamble: title, intro, blank, dispatch time, [goal], context/toolsets, role+model.
+
+    ``model_label``, when given, overrides the raw ``evt['model']`` dispatch default in the
+    final line. Callers with a live child result (single-task or batch) resolve this via
+    ``_result_model_label``/the batch per-task-model logic so a task that silently failed over
+    to a different model renders with the ⚠ marker instead of reporting the model it was
+    merely DISPATCHED with — see ``_single_completion_model_label``/``_batch_model_label``.
+    """
     lines = [title, intro, ""]
     dispatched_at = evt.get("dispatched_at")
     if isinstance(dispatched_at, (int, float)):
@@ -245,8 +255,75 @@ def _preamble(evt: dict, title: str, intro: str, completed_at: float, *, with_go
         lines.append(f"Context you provided: {evt['context']}")
     if evt.get("toolsets"):
         lines.append(f"Toolsets: {', '.join(evt['toolsets'])}")
-    lines.append(f"Role: {evt.get('role') or 'leaf'}" + (f"   Model: {evt['model']}" if evt.get("model") else ""))
+    role = evt.get("role") or "leaf"
+    model = model_label or evt.get("model")
+    # A known model always renders (the post-failover ⚠ label wins over the dispatch default);
+    # an unknown one omits the field rather than printing "Model: ?".
+    lines.append(f"Role: {role}" + (f"   Model: {model}" if model else ""))
     return lines
+
+
+def _result_model_label(entry: dict) -> "str | None":
+    """Render one completion entry's model, marking an active failover.
+
+    ``entry`` carries ``model`` (the EFFECTIVE model, resolved live off the child when it
+    finished) plus ``fallback_active`` / ``primary_model`` describing whether that model was
+    the one the child was dispatched with. Entries produced before those keys existed simply
+    have no fallback state and render as the bare slug.
+    """
+    from agent.failover_state import format_model_label
+
+    return format_model_label(
+        entry.get("model"),
+        fallback_active=entry.get("fallback_active", False),
+        primary_model=entry.get("primary_model"),
+    )
+
+
+def _single_completion_model_label(evt: dict) -> "str | None":
+    """The single-task completion's actual (post-failover) model, when known.
+
+    ``evt`` for a single (non-batch) async_delegation completion carries the same
+    live-resolved ``model``/``fallback_active``/``primary_model`` keys a batch result entry
+    does (delegate_tool's result build resolves them off the child at completion) — reuse
+    ``_result_model_label`` so a silent provider failover renders with its ⚠ marker here too,
+    not just in the batch path.
+    """
+    if not evt.get("model"):
+        return None
+    return _result_model_label(evt)
+
+
+def _batch_task_models(results: list) -> "dict[object, str]":
+    """Each task's actual (post-failover) model, keyed by ``task_index``, when known.
+
+    Shared by ``_batch_model_label`` (collapses to the header line) and the per-task
+    wall (names each task's model inline when the batch is heterogeneous).
+    """
+    return {
+        r.get("task_index"): _result_model_label(r)
+        for r in results
+        if isinstance(r, dict) and r.get("model")
+    }
+
+
+def _batch_model_label(task_models: "dict[object, str]", default_model: "str | None") -> "str | None":
+    """Per-task models, when known, override the batch's dispatch-default ``model``.
+
+    The batch-level ``model`` is only the dispatch default (``delegation.by_provider.<p>.model``
+    / ``delegation.model``); a per-task pin (explicit ``model``, an ``agent_type`` role map, or
+    auto-route) makes every child's ACTUAL model invisible here otherwise, and the header would
+    confidently misreport what every task ran on. Each result also carries its own failover
+    state, so a task that silently switched providers renders with the ⚠ marker via
+    ``_result_model_label`` instead of being reported as if it ran on its configured model.
+    Returns None when every task matches the batch default (the plain ``evt['model']`` line is
+    already correct and this stays a no-op), a single label when every task's ACTUAL model
+    agrees, or an explicit "batch default; per-task varies" note when they don't.
+    """
+    distinct = set(task_models.values())
+    if not distinct or distinct == {default_model}:
+        return None
+    return next(iter(distinct)) if len(distinct) == 1 else f"{default_model} (batch default; per-task varies)"
 
 
 def _format_task_failure_notice(evt: dict, deleg_id: str) -> str:
@@ -292,6 +369,8 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
     n, n_unit = len(goals) or len(results), len(results) or len(goals)
     group = evt.get("group")
     unit = f"group '{group}' ({n_unit} subagent(s))" if group is not None else f"{n_unit} subagent(s)"
+    task_models = _batch_task_models(results)
+    default_model = evt.get("model")
     lines = _preamble(
         evt,
         f"[ASYNC DELEGATION BATCH COMPLETE — {deleg_id}]",
@@ -299,7 +378,8 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
         "below. Any other units from the same delegate_task call report separately as they finish. You may have "
         "moved on since dispatching — act on these or re-dispatch if things have changed. If you are still waiting "
         "on siblings, end your turn after acting on this one.",
-        completed_at, with_goal=False)
+        completed_at, with_goal=False,
+        model_label=_batch_model_label(task_models, default_model))
     lines[-1] += f"   Total duration: {evt.get('total_duration_seconds', evt.get('duration_seconds', '?'))}s"
     lines += _recovery_lines(evt)
     if evt.get("stalled_after_quiet_seconds") is not None and any(r.get("status") in _STOPPED for r in results):
@@ -311,6 +391,9 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
     # Config-level rejection notice BEFORE the per-task wall — a rejected
     # delegation model fails every task identically and must not stay buried.
     lines += _notice_lines(results)
+    # Heterogeneous batch: name each task's model inline too, so the mix is
+    # auditable at a glance rather than only summarized in the header.
+    distinct_task_models = set(task_models.values())
     for r in sorted(results, key=lambda x: x.get("task_index", 0)):
         idx, r_truncated = r.get("task_index", 0), _is_truncated(r)
         r_status, r_summary, r_error = r.get("status", "?"), r.get("summary"), r.get("error")
@@ -319,6 +402,7 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
         header = (f"--- {icon} TASK {idx + 1}/{n}" + (f": {r_goal}" if r_goal else "") + f"  (status={r_status}"
                   + (f", api_calls={r['api_calls']}" if r.get("api_calls") else "")
                   + (f", {r['duration_seconds']}s" if r.get("duration_seconds") is not None else "")
+                  + (f", model={task_models[idx]}" if len(distinct_task_models) > 1 and task_models.get(idx) else "")
                   + (", TRUNCATED: hit max_iterations — work may be incomplete" if r_truncated else ""))
         lines += ["", header + ") ---"]
         if r_status in _DONE and r_summary:
@@ -376,7 +460,8 @@ def _format_async_delegation(evt: dict) -> str:
         "A background subagent you dispatched earlier has finished. You may "
         "have moved on since dispatching it; the full task source is below so "
         "you can act on the result or re-dispatch if things have changed.",
-        completed_at, with_goal=True)
+        completed_at, with_goal=True,
+        model_label=_single_completion_model_label(evt))
     lines += _notice_lines([evt]) + [
         f"Status: {status}" + (f"   API calls: {evt['api_calls']}" if evt.get("api_calls") is not None else "")
         + f"   Duration: {evt.get('duration_seconds', '?')}s"

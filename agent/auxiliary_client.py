@@ -1494,7 +1494,7 @@ class _CodexCompletionsAdapter:
         wire_aliases = resp_kwargs.pop("_wire_aliases", None) or {}
         issuer_kind = resp_kwargs.pop("_issuer_kind", None)
         issuer_model = str(resp_kwargs.get("model") or model)
-        total_timeout = timeout if isinstance(timeout, (int, float)) and timeout > 0 else None
+        total_timeout = _timeout_seconds(timeout) if _is_positive_timeout(timeout) else None
         guard = _CodexStreamGuard(self._client, total_timeout, no_progress_timeout=kwargs.get("no_progress_timeout"))
         deadline_hit = False
         try:
@@ -6438,8 +6438,74 @@ def _merge_aux_extra_body(
     return merged_extra
 
 
-def _build_call_kwargs(
-    provider: str, model: str, messages: list, temperature: Optional[float] = None,
+# ── The connect-phase budget ──────────────────────────────────────────────────────────────────────
+# A stalled TCP connect or TLS handshake is diagnosable in seconds; a reasoning model generating for
+# ten minutes is healthy and must not be cut. So the request timeout is split: the CONNECT phase gets
+# its own short cap while read/write/pool keep the task's whole generation budget.
+#
+# A bare scalar cannot express that split. openai-python hands ``timeout=300`` to httpx as
+# ``httpx.Timeout(300)``, which applies the FULL generation budget to the connect phase, so a dead edge
+# burns ``auxiliary.<task>.timeout`` (and, for a retryable task, its same-provider retry) before the
+# fallback chain is even tried. ps5-pm spent 20 minutes on a stalled handshake before moving on
+# (2026-11-23: ``httpx.ConnectTimeout: The handshake operation timed out``).
+_AUX_CONNECT_TIMEOUT_SECONDS = 10.0
+
+
+def _wire_timeout(timeout: Any) -> Any:
+    """The ``timeout`` for a request: a short CONNECT cap plus *timeout* for read/write/pool.
+
+    Non-budgets (``None``, 0, negative, unparseable) pass through unchanged, keeping the "no
+    per-request override, the client's own timeout governs" meaning. Idempotent: an ``httpx.Timeout``
+    is returned as-is, so a rebuilt or re-sent request keeps the split it already carries.
+    """
+    import httpx  # lazy: httpx/SSL costs ~0.3 s of CLI startup (see the availability-stub note above)
+    if isinstance(timeout, (httpx.Timeout, bool)):
+        return timeout  # already split / not a budget: never turn True into a 1 s timeout
+    try:
+        seconds = float(timeout)
+    except (TypeError, ValueError):
+        return timeout
+    if seconds <= 0:
+        return timeout
+    # Never RAISE the connect budget above the caller's own: a deliberately tiny timeout stays tiny.
+    return httpx.Timeout(seconds, connect=min(_AUX_CONNECT_TIMEOUT_SECONDS, seconds))
+
+
+def _is_positive_timeout(timeout: Any) -> bool:
+    """True for a real positive budget: a number, or a wire ``httpx.Timeout`` with a positive read.
+
+    Deliberately not ``float(timeout) > 0``: a string like ``"30"`` is a caller bug, and forwarding it
+    to an SDK as a timeout is worse than leaving the client's own default in place.
+    """
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
+        return float(timeout) > 0
+    read = getattr(timeout, "read", None)
+    return isinstance(read, (int, float)) and not isinstance(read, bool) and float(read) > 0
+
+
+def _timeout_seconds(timeout: Any, default: Optional[float] = None) -> Optional[float]:
+    """The generation budget behind a wire ``timeout`` (a float or an ``httpx.Timeout``).
+
+    Internal guards do arithmetic on this number — ``_aux_stream_total_ceiling``,
+    ``_anthropic_no_progress_timeout``, the Codex stream guard, the "timed out after Ns" log — and must
+    never receive the wire object. ``httpx.Timeout.read`` IS that budget; the connect cap is
+    deliberately invisible here. A plain number is returned as given, so a caller's ``timeout=30``
+    still logs as ``30`` and not ``30.0``.
+    """
+    if timeout is None:
+        return default
+    read = getattr(timeout, "read", None)
+    if isinstance(read, (int, float)) and not isinstance(read, bool):
+        return read
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
+        return timeout
+    try:
+        return float(timeout)
+    except (TypeError, ValueError):
+        return default
+
+
+def _build_call_kwargs(    provider: str, model: str, messages: list, temperature: Optional[float] = None,
     max_tokens: Optional[int] = None, tools: Optional[list] = None, timeout: float = 30.0,
     extra_body: Optional[dict] = None, reasoning_config: Optional[dict] = None,
     base_url: Optional[str] = None, task: Optional[str] = None,
@@ -6449,7 +6515,7 @@ def _build_call_kwargs(
     ``no_progress_timeout`` is a Codex-Responses-only extra (consumed by
     ``_CodexCompletionsAdapter.create``'s ``**kwargs`` catch-all); callers must only pass it
     when the resolved client is a ``CodexAuxiliaryClient`` — real SDK clients don't accept it."""
-    kwargs: dict[str, Any] = {"model": model, "messages": without_data_use(messages), "timeout": timeout}
+    kwargs: dict[str, Any] = {"model": model, "messages": without_data_use(messages), "timeout": _wire_timeout(timeout)}
     if no_progress_timeout is not None:
         kwargs["no_progress_timeout"] = no_progress_timeout
     effective_base = base_url or (_current_custom_base_url() if provider == "custom" else "")
@@ -6511,6 +6577,8 @@ def _build_call_kwargs(
     # Conversation affinity (OpenCode relay, opt-in custom-provider header) — same key as the main
     # turn so compression/title/vision calls stay on the conversation's warm backend.
     from agent.opencode_affinity import merge_session_affinity_headers
+    from agent.request_class import class_for_aux, merge_request_class_header
+    merge_request_class_header(kwargs, base_url, class_for_aux(task))
     return merge_session_affinity_headers(kwargs, provider, base_url, _runtime_main_value("session_id") or None)
 
 
@@ -6724,10 +6792,7 @@ _AUX_STREAM_CEILING_MULTIPLIER = 4.0
 def _aux_stream_total_ceiling(effective_timeout: Optional[float]) -> float:
     """Absolute wall-clock bound for a streamed aux call; generous by design (the idle
     timeout is the real guard — this only stops a one-token-per-idle-window trickle)."""
-    try:
-        timeout = float(effective_timeout) if effective_timeout is not None else 0.0
-    except (TypeError, ValueError):
-        timeout = 0.0
+    timeout = _timeout_seconds(effective_timeout) or 0.0  # a wire httpx.Timeout carries the budget in .read
     return max(_AUX_STREAM_CEILING_FLOOR_SECONDS, _AUX_STREAM_CEILING_MULTIPLIER * timeout)
 
 
@@ -7698,7 +7763,7 @@ def _aux_recovery_ladder(
     route = _LadderRoute(
         client, task, tag, async_mode, base_info, resolved_provider, resolved_model,
         resolved_base_url, resolved_api_key, resolved_api_mode, final_model, main_runtime, route_info,
-        kwargs.get("timeout"))
+        _timeout_seconds(kwargs.get("timeout")))
     resp, first_err, kwargs, repairs = yield from _ladder_parameter_rungs(
         _failure(route, first_err), route, kwargs, max_tokens)
     if first_err is None:

@@ -1095,6 +1095,7 @@ def build_cache_parity_fork(
         # The parent's markers as they are now (5m before its first pause, 1h after): same bytes, same cache.
         review_agent._cache_ttl = agent._cache_ttl
     review_agent._memory_write_origin = review_agent._memory_write_context = write_origin
+    review_agent._request_class = "background"  # a post-turn review: nobody waits (agent/request_class.py)
     # Fork-turn log tag: the fork shares the parent's session_id (and model on the
     # same-model path), so its turn-start/turn-exit log lines are otherwise
     # indistinguishable from live turns (#118693).
@@ -1224,7 +1225,13 @@ def _review_tool_whitelist(
     # Read-only file tools: denying read_file/search_files caused a per-review denial storm that
     # starved the loop (read_file also registers the read with the read-before-write guard).
     # Write tools stay denied — autonomous maintenance goes through skill_manage's validation.
-    whitelist |= {"read_file", "search_files"}
+    # ``end_turn`` is the turn-close contract's tool (agent/end_turn.py). It is appended to the
+    # inherited schema AFTER toolset assembly, so it is never in the toolset-derived set above,
+    # but the model is told to call it on every contracted turn: denying it produced a
+    # "Background review denied non-whitelisted tool: end_turn" storm and turned every review
+    # close into a harness error. Allowing it only admits the call (the schema is inherited
+    # like the rest of the tools[] array), so prompt-cache parity is untouched.
+    whitelist |= {"read_file", "search_files", "end_turn"}
     # ``extra_tools`` admits named parent tools (e.g. a human-gated proposal tool). The whitelist
     # can only admit, never advertise: a listed tool must already exist in the inherited schema.
     # Read-only file tools are whitelisted too (#61521, #39996): the model naturally reaches for

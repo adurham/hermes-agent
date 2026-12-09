@@ -691,6 +691,9 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
     ("_iteration_budget_warning_injected", False),
     ("_run_budget_wrapup_injected", False), ("_verification_stop_nudges", 0),
     ("_pre_verify_nudges", 0), ("_lsp_turn_end_notes", 0),
+    # Turn-close contract: a payload left by a turn that ended some other way must never be
+    # delivered as the next turn's answer, and the rejection/continuation budgets restart.
+    ("_end_turn_payload", None), ("_turn_contract_rejections", 0), ("_turn_continuations", 0),
 )
 
 
@@ -1105,12 +1108,15 @@ def _memory_turn_start_and_prefetch(
         if not is_trivial_prompt(_query):
             ext_prefetch_cache = agent._memory_manager.prefetch_all(_query, session_id=agent.session_id) or ""
     # Deterministic recall indicator via _emit_status so the model can't silently
-    # drop injected memory.
+    # drop injected memory. Suppressed on surfaces that opted out (chat platforms),
+    # where the line arrives as its own push notification every turn.
     if ext_prefetch_cache:
         with suppress(Exception):
-            _recall_indicator = agent._memory_manager.describe_recall()
-            if _recall_indicator:
-                agent._emit_status(_recall_indicator)
+            from agent import display as _agent_display
+            if _agent_display.memory_indicator_enabled():
+                _recall_indicator = agent._memory_manager.describe_recall()
+                if _recall_indicator:
+                    agent._emit_status(_recall_indicator)
     return ext_prefetch_cache
 
 

@@ -29,7 +29,7 @@ from hermes_cli.timeouts import get_provider_request_timeout, get_provider_stale
 from hermes_constants import PARTIAL_STREAM_STUB_ID, FINISH_REASON_LENGTH
 from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
-    _extract_status_code)
+    _extract_status_code, policy_refusal_fallback_enabled)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
 from agent.errors import EmptyStreamError
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
@@ -1482,7 +1482,12 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
     """
     from agent.opencode_affinity import merge_session_affinity_headers
 
+    from agent.request_class import class_for_agent, merge_request_class_header, set_ambient_class
+
     kwargs = _build_api_kwargs_for_mode(agent, api_messages, tools_for_api)
+    _cls = class_for_agent(agent)
+    set_ambient_class(_cls)                      # auxiliary calls made during this turn inherit it as their ceiling
+    merge_request_class_header(kwargs, getattr(agent, "base_url", None), _cls)
     return merge_session_affinity_headers(
         kwargs,
         getattr(agent, "provider", None),
@@ -1497,6 +1502,13 @@ def _build_api_kwargs_for_mode(agent, api_messages: list, tools_for_api: list | 
     reasoning_config = _reasoning_config_for_wire(agent)
     if tools_for_api is None:
         tools_for_api = agent.tools
+    # Last mile for the turn-close contract: whatever built this array (toolset assembly, a
+    # session pin restored by tools.mcp_tool_agent, a surface rebuild), a contracted prompt must
+    # not ship without the tool it tells the model to call — and the same call registers the
+    # dispatch gate: on the wire but not dispatchable was the 2026-10-25 failure. Idempotent.
+    if tools_for_api:
+        from agent.end_turn import register_end_turn
+        tools_for_api = register_end_turn(agent, tools_for_api)
     # The one place request_overrides are consumed: static /fast values are already pinned
     # in agent.request_overrides; auto/cold windows layer the fast override per request.
     request_overrides = effective_request_overrides(agent)
@@ -1970,12 +1982,25 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
     """Switch to the next fallback model/provider in the chain; False when exhausted. Swaps client,
     model slug and provider in place so the retry loop continues on the new backend; client
     construction goes through resolve_provider_client (no duplicated provider→key mappings)."""
+    # A safety refusal is not an outage (``fallback.on_policy_refusal``, default off): the chain
+    # covers an unavailable provider, an overloaded model and a spent allowance, and none of them
+    # is what a refusal means. Guarded here rather than at each caller so every refusal path
+    # (HTTP 200 finish_reason=content_filter, a classified 400 content block, a filter-killed
+    # stream) obeys the same rule and falls through to its own typed refusal result.
+    if reason is FailoverReason.content_policy_blocked and not policy_refusal_fallback_enabled():
+        logger.info(
+            "Fallback declined: %s is a refusal, not an outage (fallback.on_policy_refusal=false); "
+            "the turn stays on %s/%s", getattr(reason, "value", reason), agent.provider, agent.model)
+        return False
     from agent.fallback_cooldown import (
-        _arm_rate_limit_cooldown, _fallback_chain_exhausted, switch_deferred_by_reset,
+        _arm_primary_restore_hold, _arm_rate_limit_cooldown, _fallback_chain_exhausted, switch_deferred_by_reset,
     )
     from agent.fallback_notice import announce_fallback_switch, fallback_trigger_text
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
+    # Captured before this walk mutates it: a chain failover away from an already active
+    # fallback means the primary was not the failing source (the anti-flap hold must not arm).
+    was_fallback_active = bool(getattr(agent, "_fallback_activated", False))
     cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
     while True:
         if agent._fallback_index >= len(agent._fallback_chain):
@@ -2005,9 +2030,14 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             notice = (
                 f"⚠️ Model fallback: {old_model} via {old_provider} could not respond "
                 f"({fallback_trigger_text(agent, reason)}); using {fb_model} via {fb_provider}.")
+            hold_seconds = _arm_primary_restore_hold(agent, reason, was_fallback_active=was_fallback_active)
             if cooldown_seconds is not None:
                 remaining = max(0, math.ceil(agent._rate_limited_until - hermes_time.deadline_clock()))
                 notice += f" Primary retry eligible in ~{remaining} s; recovery is not guaranteed."
+            elif hold_seconds is not None:
+                notice += (
+                    f" Primary restore probe held ~{math.ceil(hold_seconds)} s "
+                    f"(anti-flap guard); recovery is not guaranteed.")
             announce_fallback_switch(agent, notice)
             # ``_fallback_activated`` is also reused by `/model --once` restoration; separate
             # provenance so the restore path only emits a recovery notice after a real fallback.

@@ -436,6 +436,11 @@ _CONTROL_STATE: dict[str, Any] = {
     # batch — no interrupt, no new user turn (role alternation preserved).
     "_pending_steer": None,
     "_pending_steer_lock": threading.Lock,
+    # Mid-turn machine notices (agent/interrupt_control.py::push_notice): a gateway delivery the
+    # session's RUNNING turn takes at its own drain instead of waiting for it to end. Same delivery
+    # seam as /steer, but the row keeps its own display kind and carries no out-of-band user marker.
+    "_pending_notices": None,
+    "_pending_notices_lock": threading.Lock,
     # Active-turn redirect: keep the valid turn prefix, cancel only the in-flight request,
     # rebuild the tail with the correction. Drained at a role-safe boundary.
     "_pending_redirect": None,
@@ -996,6 +1001,12 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     agent._tool_snapshot_selection = tool_selection_key(enabled_toolsets, disabled_toolsets)  # tools[] freeze gate
     agent.tools = agent_tool_surface(agent, tool_schemas.get_tool_definitions(
         enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets, quiet_mode=agent.quiet_mode) or [])
+
+    # Turn-close contract (agent/end_turn.py): registered AFTER the toolset assembly and the
+    # drops. valid_tool_names (the dispatch gate) derives from the same list so the two cannot
+    # disagree; tools/mcp_tool_agent.py rebuilds register it the same way. Latches the prompt flag.
+    from agent.end_turn import register_end_turn
+    agent.tools = register_end_turn(agent, agent.tools or [], names=set())
     agent.valid_tool_names = {tool["function"]["name"] for tool in agent.tools} if agent.tools else set()
     # Kanban guidance is session-static for the dispatcher-owned worker only. Profiles may
     # expose kanban_show interactively, and children/cron runs inherit the env var, without
@@ -1259,6 +1270,15 @@ def _apply_agent_section(agent, _agent_cfg):
         agent._auto_recovery_cycles = max(int(_agent_section.get("auto_recovery_cycles", 5)), 0)
     except (TypeError, ValueError):
         agent._auto_recovery_cycles = 5
+    # Circuit breaker for the ladder: after this many consecutive IDENTICAL failures (same provider,
+    # endpoint, model and error class, with no token received) within 30 min, stop the ladder and
+    # report the crash-loop instead of replaying the request. 0 disables the breaker.
+    try:
+        agent._auto_recovery_identical_failure_limit = max(
+            int(_agent_section.get("auto_recovery_identical_failure_limit", 2)), 0
+        )
+    except (TypeError, ValueError):
+        agent._auto_recovery_identical_failure_limit = 2
 
 
 def _positive_int(raw: Any, *, reject: tuple = ()) -> Optional[int]:

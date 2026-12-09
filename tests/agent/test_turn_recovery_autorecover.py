@@ -157,3 +157,20 @@ def test_interrupt_during_ladder_wait_returns_interrupted_result():
     verdict, retry = _settle(agent, _Err(503, "down"))
     assert verdict.action == "return" and verdict.result["interrupted"] is True
     assert retry.auto_recovery_cycles_used == 1
+
+
+def test_apply_agent_section_reads_the_identical_failure_limit():
+    """The breaker's limit is a config read with the ladder's own default (2) and no negative values:
+    a bad or absent value must leave the breaker armed, not disable it by accident."""
+    from agent.agent_init import _apply_agent_section
+
+    def _limit(cfg):
+        agent = SimpleNamespace(run_budget_seconds=None)
+        _apply_agent_section(agent, cfg)
+        return agent._auto_recovery_identical_failure_limit
+
+    assert _limit({"agent": {"environment_probe": False}}) == 2
+    assert _limit({"agent": {"auto_recovery_identical_failure_limit": 7, "environment_probe": False}}) == 7
+    assert _limit({"agent": {"auto_recovery_identical_failure_limit": 0, "environment_probe": False}}) == 0
+    assert _limit({"agent": {"auto_recovery_identical_failure_limit": -3, "environment_probe": False}}) == 0
+    assert _limit({"agent": {"auto_recovery_identical_failure_limit": "nope", "environment_probe": False}}) == 2
