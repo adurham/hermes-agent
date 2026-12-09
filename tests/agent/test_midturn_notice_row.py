@@ -42,6 +42,22 @@ def test_an_empty_notice_is_refused():
     assert not agent._pending_notices
 
 
+def test_every_agent_gets_its_own_notice_buffer_and_lock():
+    """The slots live in ``_CONTROL_STATE`` beside the steer buffer, so an initialized agent carries them
+    before the first push (a surface that reads them early must not AttributeError) — and the lock is a
+    factory, so two agents never share one."""
+    from types import SimpleNamespace
+
+    from agent.agent_init import _CONTROL_STATE, _set_defaults
+
+    a, b = SimpleNamespace(), SimpleNamespace()
+    for target in (a, b):
+        _set_defaults(target, {k: _CONTROL_STATE[k] for k in ("_pending_notices", "_pending_notices_lock")})
+
+    assert a._pending_notices is None
+    assert a._pending_notices_lock is not b._pending_notices_lock
+
+
 def test_a_buffered_notice_withdraws_its_own_ticket_only():
     agent = Agent()
     assert _push(agent, ticket="adm-1") is True
