@@ -1571,3 +1571,82 @@ class TestDefaultTaskId:
         assert kt._default_task_id("") == worker_env
         assert kt._default_task_id("   ") == worker_env
         assert kt._default_task_id(None) == worker_env
+
+
+# ---------------------------------------------------------------------------
+# Settlement arguments (settlement / subject / subject_sha256)
+# ---------------------------------------------------------------------------
+
+class TestSettlementArguments:
+    """v1.0.0's strict `_kanban_handler` rejected these with
+    "unknown parameter(s): settlement, subject, subject_sha256 ... Nothing
+    changed", so every lane completion that follows the publish skill failed and
+    the card stayed ready. The three optional arguments must be accepted and
+    forwarded to the kernel."""
+
+    def test_complete_accepts_and_records_settlement(self, worker_env, tmp_path):
+        from tools import kanban_tools as kt
+        target = tmp_path / "landed.txt"
+        target.write_text("the bytes\n", encoding="utf-8")
+        out = json.loads(kt._handle_complete({
+            "summary": "wrote the file",
+            "settlement": "landed",
+            "subject": str(target),
+        }))
+        assert out.get("ok") is True, out
+        from hermes_cli import kanban_db as kb
+        from hermes_cli import kanban_db_connect as kbc
+        conn = kbc.connect()
+        try:
+            row = conn.execute(
+                "SELECT settlement, subject_path, subject_state FROM tasks WHERE id = ?",
+                (worker_env,),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row["settlement"] == "landed"
+        assert row["subject_path"] == str(target)
+        assert row["subject_state"] == "present"
+
+    def test_complete_sha_mismatch_is_a_recoverable_tool_error(self, worker_env, tmp_path):
+        from tools import kanban_tools as kt
+        target = tmp_path / "other.txt"
+        target.write_text("actual bytes\n", encoding="utf-8")
+        out = json.loads(kt._handle_complete({
+            "summary": "claims a landing",
+            "settlement": "landed",
+            "subject": str(target),
+            "subject_sha256": "deadbeefdeadbeef",
+        }))
+        assert out.get("error"), out
+        assert "Nothing changed" in out["error"]
+        from hermes_cli import kanban_db as kb
+        from hermes_cli import kanban_db_connect as kbc
+        conn = kbc.connect()
+        try:
+            row = conn.execute(
+                "SELECT status, settlement FROM tasks WHERE id = ?", (worker_env,),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row["status"] == "running"
+        assert row["settlement"] is None
+
+    def test_request_review_accepts_settlement(self, worker_env):
+        from tools import kanban_tools as kt
+        out = json.loads(kt._handle_request_review({
+            "summary": "Fix is armed but NOT LANDED; nothing was written",
+            "settlement": "deferred",
+        }))
+        assert out.get("ok") is True, out
+        from hermes_cli import kanban_db as kb
+        from hermes_cli import kanban_db_connect as kbc
+        conn = kbc.connect()
+        try:
+            row = conn.execute(
+                "SELECT status, settlement FROM tasks WHERE id = ?", (worker_env,),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row["status"] == "review"
+        assert row["settlement"] == "deferred"
