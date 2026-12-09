@@ -65,6 +65,8 @@ except ImportError:
 
 WEB_DIST = Path(os.environ["HERMES_WEB_DIST"]) if "HERMES_WEB_DIST" in os.environ else Path(__file__).parent / "web_dist"
 _log = logging.getLogger(__name__)
+# Process-lifetime guard for the dashboard's one-time GC tuning (_tune_gc_for_long_lived_process).
+_GC_TUNED = False
 
 
 from hermes_cli.web_server_lifecycle import (
@@ -1253,6 +1255,130 @@ def _publish_host_rendezvous(host: str, port: int) -> None:
     hr.cleanup_on_exit(role)
 
 
+def _tune_gc_for_long_lived_process() -> None:
+    """Freeze the startup heap and raise the collection thresholds, once.
+
+    The dashboard/desktop backend is as long-lived as the gateway (multi-GB, 100+ threads) but
+    never got the gateway's GC tuning: measured 2026-12-07, ``event loop stalled 15-20s ...
+    attribution=gc gen2`` several times an hour, dropping desktop WebSockets. A full collection
+    walks the whole live graph with the GIL held, so ``gc.freeze()`` moves everything alive at
+    startup into the permanent generation and the raised thresholds make a full collection rare.
+    Idempotent; the gateway's own helper is not carried (its slice ships it as a plugin).
+    """
+    global _GC_TUNED
+    if _GC_TUNED:
+        return
+    import gc
+
+    try:
+        gc.collect(generation=2)          # settle any startup garbage first
+        freeze = getattr(gc, "freeze", None)
+        if freeze is not None:
+            freeze()                      # ... then make the survivors permanent
+        # Default is (700, 10, 10) = one full collection per ~70k allocations; this is one per ~2M.
+        gc.set_threshold(5_000, 20, 20)
+    except Exception:
+        _log.debug("Failed to tune garbage collection for the dashboard", exc_info=True)
+    _GC_TUNED = True
+
+
+def _install_loop_stall_reporter(
+    loop,
+    *,
+    interval_s: float = 2.0,
+    stall_threshold_s: float = 5.0,
+    stack_dump_after_s: float | None = 8.0,
+    dump_path: str | None = None,
+    log=None,
+) -> None:
+    """Report every loop stall with its duration and an attribution; capture stacks mid-stall.
+
+    The bare heartbeat only said "stalled"; this names the collection in flight when that is what
+    stopped the loop, and re-arms ``faulthandler``'s C timer on every tick so the stacks are
+    dumped WHILE whatever holds the GIL still holds it. ``call_later`` (not a task) dies with the
+    loop — nothing to cancel. The fork's ``hermes_cli/loop_watchdog.py`` is retired with S4, so
+    the essential reporter lives here, in the only caller the dashboard has.
+    """
+    import faulthandler
+    import gc
+    import os
+    import threading
+    import time
+
+    log = log or _log
+    threshold = max(0.0, float(stall_threshold_s))
+    interval = max(0.05, float(interval_s))
+    started = {"generation": None, "at": 0.0}
+    recent: list[dict] = []
+
+    def _on_gc(phase, info) -> None:
+        # Cheap by construction: no formatting, no logging under the GIL during the collection.
+        now = time.monotonic()
+        if phase == "start":
+            started["generation"], started["at"] = info.get("generation"), now
+        else:
+            generation, at = started["generation"], started["at"]
+            started["generation"] = None
+            if at:
+                recent.append({"generation": generation, "started_at": at, "duration_s": now - at})
+                del recent[:-8]
+
+    gc.callbacks.append(_on_gc)
+    if dump_path is None:
+        try:
+            from hermes_constants import get_default_hermes_root
+
+            dump_path = os.path.join(str(get_default_hermes_root()), "logs", "loop_stall_stacks.log")
+        except Exception:
+            dump_path = None
+    dump_file = None
+    if dump_path:
+        try:
+            os.makedirs(os.path.dirname(dump_path) or ".", exist_ok=True)
+            dump_file = open(dump_path, "a", encoding="utf-8")  # windows-footgun: ok (append-only stack log)
+        except OSError:
+            dump_file = None
+
+    def _generation_name(generation) -> str:
+        return {0: "gen0", 1: "gen1", 2: "gen2"}.get(generation, f"gen{generation}")
+
+    def _attribution() -> str:
+        if started["generation"] is not None:
+            return (f"attribution=gc {_generation_name(started['generation'])} in flight for "
+                    f"{time.monotonic() - started['at']:.1f}s (a full collection holds the GIL "
+                    "for its whole length)")
+        parts = ["attribution=gc idle"]
+        if recent:
+            last = recent[-1]
+            age = max(0.0, time.monotonic() - last["started_at"] - last["duration_s"])
+            parts.append(f"last {_generation_name(last['generation'])} "
+                         f"{last['duration_s']:.1f}s {age:.0f}s ago")
+        parts.append(f"threads={threading.active_count()}")
+        parts.append("a blocking call on the loop is the other cause: see the stack dump"
+                     if dump_file is not None else "no stack dump armed")
+        return "; ".join(parts)
+
+    def _tick(expected: float) -> None:
+        now = loop.time()
+        drift = now - expected
+        if drift >= threshold:
+            log.warning("event loop stalled %.1fs (GIL pressure suspected); %s%s",
+                        drift, _attribution(),
+                        f"; stacks: {dump_path}" if dump_file is not None else "")
+        if dump_file is not None and stack_dump_after_s:
+            try:
+                faulthandler.cancel_dump_traceback_later()
+                faulthandler.dump_traceback_later(
+                    float(stack_dump_after_s), repeat=False, file=dump_file)
+            except (AttributeError, RuntimeError, ValueError, OSError):
+                pass
+        loop.call_later(interval, _tick, now + interval)
+
+    loop.call_later(interval, _tick, loop.time() + interval)
+    log.info("loop watchdog armed (dashboard): tick=%.1fs stall_threshold=%.1fs stack_dump=%s",
+             interval, threshold, f"after {stack_dump_after_s:.1f}s" if stack_dump_after_s else "off")
+
+
 def _on_server_started(
     server,
     *,
@@ -1403,21 +1529,18 @@ def _on_server_started(
 
     _best_effort("loop noise filter install", _install_noise_filter)
 
-    # Loop heartbeat watchdog (CF-1): a 2s call_later tick whose drift equals
-    # any GIL stall, so a stalled-loop WS drop is diagnosable from the log.
-    # call_later (not a task) dies with the loop — nothing to cancel.
-    _hb_interval = 2.0
-    _hb_stall_threshold = 5.0
-    _hb_loop = asyncio.get_running_loop()
+    # The dashboard/desktop backend is as long-lived as the gateway (multi-GB, 100+ threads) but
+    # never got the gateway's GC tuning: measured 2026-12-07, "event loop stalled 15-20s ...
+    # attribution=gc gen2" several times an hour, dropping desktop WebSockets. Freeze the startup
+    # heap and raise the thresholds exactly as the gateway does.
+    _best_effort("gc tuning for long-lived backend", _tune_gc_for_long_lived_process)
 
-    def _loop_heartbeat(expected: float) -> None:
-        now = _hb_loop.time()
-        drift = now - expected
-        if drift > _hb_stall_threshold:
-            _log.warning("event loop stalled %.1fs (GIL pressure suspected)", drift)
-        _hb_loop.call_later(_hb_interval, _loop_heartbeat, now + _hb_interval)
-
-    _hb_loop.call_later(_hb_interval, _loop_heartbeat, _hb_loop.time() + _hb_interval)
+    # Loop stall reporter (CF-1): a 2s call_later tick whose drift equals any GIL stall, so a
+    # stalled-loop WS drop is diagnosable from the log. It names the collection in flight when that
+    # is what stopped the loop, and re-arms faulthandler's C timer so the stacks are captured
+    # mid-stall rather than after it. call_later (not a task) dies with the loop — nothing to cancel.
+    _best_effort("loop stall reporter install",
+                 lambda: _install_loop_stall_reporter(asyncio.get_running_loop()))
 
 
 def _windows_serve_loop_factory(config):
