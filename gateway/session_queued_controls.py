@@ -22,14 +22,28 @@ from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
 
-# A steer carries plain text and its presentation only. Attachments, finite runs, classic-CLI turns,
-# native envelopes and automation rows are whole turns: neither verb may drop what they carry.
-_TEXT_ONLY = frozenset({'text', 'surface_v1', 'display_v1', 'local_operator_v1'})
+# What a steer hands the running turn: the row's TEXT and the way it is presented. Nothing else.
+_CARRIED_TEXT = frozenset({'text', 'surface_v1', 'display_v1', 'local_operator_v1'})
+# Run-mode flags are not content: they say how the row was going to run as ITS OWN turn (single-query
+# clarify, auto-approve). A steer never starts that turn — it hands the text to the turn already
+# running, which keeps its own mode — so a row carrying them is steerable. It is never REPLACEABLE: the
+# edited copy is re-admitted without them, silently changing what the row was going to be, and the
+# producer that asked for that mode gets neither.
+_RUN_MODE = frozenset({'finite', 'unattended'})
+# A local automation row carries its route's identity instead of a presentation. Its text is still a
+# whole instruction, and the gateway has the primitive that hands one to a running turn mid-flight
+# (push_notice, the completion handoff), so it is steerable — as a NOTICE, never as a user row. Editing
+# it is refused: a human-authored copy must not inherit the route's identity, and dropping it would
+# orphan the continuation the route is waiting on.
+_LOCAL_AUTOMATION = frozenset({'local_automation_v1'})
 # Sessions launched from an interactive local surface (classic CLI, TUI, Desktop, ACP editor): their
 # plain-text rows are prompt.submit input, whose observers settle a ``steered``/``cancelled`` row.
-# ``desktop`` is the label a Desktop chat migrated from main keeps (hermes_state_local_migration).
-# cron, kanban, a2a and hosted-room (bot_room) producers read a saved result for every outcome they
-# do not name, so a transfer or replacement would strand them: never offered, refused by name.
+# The label is read off the row by ``_launch_labels``: an owner-local row is STORED ``local`` with the
+# creating surface in ``created_source`` (session_local_title), while a chat migrated from main keeps
+# ``desktop`` in ``source`` and an older row keeps its creating label there. ``local`` itself is not a
+# surface and never admits a row on its own (session_policy._NOT_A_SURFACE).
+# cron, kanban, a2a and hosted-room (bot_room) producers read a saved result for every outcome they do
+# not name, so a transfer or replacement would strand them: never offered, refused by name.
 _INTERACTIVE_SOURCES = frozenset({'cli', 'tui', 'gui', 'desktop', 'acp'})
 _UNREAD = object()
 
@@ -41,31 +55,53 @@ def handlers(connection):
             'prompt.resume_queue': partial(resume_queue, connection)}
 
 
+def _launch_labels(value):
+    """The surface labels a session's row records: the ``(source, created_source)`` pair ``_interactive``
+    cached, or a single label a caller seeded into ``launch_sources`` directly."""
+    if isinstance(value, str):
+        return frozenset({value})
+    return frozenset(label for label in value if label)
+
+
 def _interactive(authority, session_id):
-    """The session's frozen launch source (a local session's row records it) names a local surface.
-    One plain read per session, cached (``get_session`` flushes token counts, a write), done by the
-    readers of ``read_then_lock`` outside the stream lock. Read into a local: a retirement may drop the
-    cached entry meanwhile."""
+    """Whether the session was launched from an interactive local surface, read as the row's labels.
+    One read per session, cached, done by the readers of ``read_then_lock`` outside the stream lock.
+    ``sessions.get`` is the read that carries ``created_source`` (the picker columns do not), and on
+    the loop its usage barrier never waits (``flush_for_read``). Read into a local: a retirement may
+    drop the cached entry meanwhile."""
     sources = authority.launch_sources
-    source = sources.get(session_id, _UNREAD)
-    if source is _UNREAD:
-        found = authority_persistence(authority).sessions.list_row(session_id)
-        if found is None:
+    labels = sources.get(session_id, _UNREAD)
+    if labels is _UNREAD:
+        row = authority_persistence(authority).sessions.get(session_id)
+        if row is None:
             return False
-        source = sources[session_id] = found.source
-    return source in _INTERACTIVE_SOURCES
+        labels = sources[session_id] = (row.source, row.created_source)
+    return bool(_launch_labels(labels) & _INTERACTIVE_SOURCES)
 
 
 def queued_controls(authority, row):
     """The queued-row verbs this owner serves for ``row``: a client shows only these (an older owner
-    lists none, so its clients show none)."""
+    lists none, so its clients show none).
+
+    The row's shape decides, not the producer: input text (anything a steer can carry whole) gets both
+    verbs; a row whose only extras are run-mode flags or a local automation descriptor gets ``steer``
+    alone, because steering hands its TEXT to the running turn and never re-runs or re-admits the row.
+    A row carrying content a steer cannot carry (attachments, a native envelope, a hidden note) gets
+    none."""
     payload = row.get('payload') or {}
     text = payload.get('text')
-    if (row.get('status') != 'queued' or set(payload) - _TEXT_ONLY or not isinstance(text, str) or not text.strip()
+    if (row.get('status') != 'queued' or not isinstance(text, str) or not text.strip()
             or (payload.get('display_v1') or {}).get('kind') == 'hidden'
             or not _interactive(authority, row['target_session_id'])):
         return []
-    return ['steer', 'replace']
+    extra = set(payload) - _CARRIED_TEXT
+    if not extra:
+        return ['steer', 'replace']
+    if extra <= _RUN_MODE and all(type(payload[key]) is bool for key in extra):
+        return ['steer']
+    if extra == _LOCAL_AUTOMATION and _automation_descriptor(payload) is not None:
+        return ['steer']
+    return []
 
 
 def pending_rows(authority, ref):
