@@ -1,0 +1,20 @@
+--- a/foreman/detector.py
++++ b/foreman/detector.py
+@@ -1651,7 +1651,16 @@
+     notes = list(notes or [])
+     if not notes:
+         return ""
+-    shown = "; ".join("%s: %s" % (n.location, n.message) for n in notes[:2])
++    # The list mixes finding objects (`.location` / `.message`) with plain error strings such as
++    # "could not read the SARIF report ..."; formatting every entry as a finding raised
++    # AttributeError inside gate_command, which surfaced as "foreman: pre_tool_call failed".
++    def _one(n) -> str:
++        location, message = getattr(n, "location", None), getattr(n, "message", None)
++        if location is None and message is None:
++            return str(n)
++        return "%s: %s" % (location or "(no location)", message or "")
++
++    shown = "; ".join(_one(n) for n in notes[:2])
+     more = " (+%d more)" % (len(notes) - 2) if len(notes) > 2 else ""
+     return "SARIF: %d note(s), not blocking: %s%s" % (len(notes), shown, more)
+ 
