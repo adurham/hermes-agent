@@ -115,7 +115,11 @@ interface PaneChrome extends PaneSizing {
    *  tab's tap (activate) so that gesture survives. Returns whether it took the
    *  drag; `false` (or absent) defers to `startPaneDrag` — e.g. the workspace
    *  tab on a fresh draft, nothing to link. */
-  tabDrag?: (event: React.PointerEvent<HTMLElement>, onTap: () => void) => boolean
+  tabDrag?: (
+    event: React.PointerEvent<HTMLElement>,
+    onTap: () => void,
+    reorder: { groupId: string; strip: HTMLElement }
+  ) => boolean
   /** Suppress the zone header while THIS pane is active — full-page views
    *  (artifacts/skills/plugin pages) are not tab-able surfaces. The flag is
    *  live: the workspace contribution re-registers it on route changes. */

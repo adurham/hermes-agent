@@ -616,7 +616,12 @@ function beginOrTapTabDrag(params: {
     return
   }
 
-  if (!chrome.tabDrag?.(e, onTap)) {
+  // A pane may own its tab drag (a session tab speaks the session drop language — link/stack/
+  // split) — it needs the strip it lives in, so the fork's three-argument chrome.tabDrag contract
+  // is honoured here; `false` falls through to the generic pane move.
+  const owned = strip ? chrome.tabDrag?.(e, onTap, { groupId, strip }) : false
+
+  if (!owned) {
     startPaneDrag(paneId, e, onTap, strip ? { groupId, strip } : undefined, title)
   }
 }

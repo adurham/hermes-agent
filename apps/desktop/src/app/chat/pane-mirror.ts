@@ -13,6 +13,7 @@ import { setTreePaneParked } from '@/components/pane-shell/tree/parked-panes'
 import type { TabActionsMenu } from '@/components/pane-shell/tree/renderer/track-model'
 import {
   adoptContributedPanes,
+  type DockBefore,
   registerPaneCloser,
   removeTreePane,
   treePanesWithPrefix
@@ -22,7 +23,7 @@ import { registry } from '@/contrib/registry'
 import type { TileDock } from '@/store/session-states'
 
 interface DockHint {
-  before: null | string | undefined
+  before: DockBefore
   pane: string
   pos: TileDock
 }
@@ -40,8 +41,9 @@ export interface PaneMirror<T> {
   dir?: (tile: T) => TileDock | undefined
   /** Pane to dock against (default `workspace`) — a drop's target zone. */
   anchor?: (tile: T) => string | undefined
-  /** Center docks: the strip slot (stack before this pane id). */
-  before?: (tile: T) => null | string | undefined
+  /** Center docks: the strip slot (a pane id, or a resolver evaluated at
+   *  insertion — see DockBefore). */
+  before?: (tile: T) => DockBefore
   minWidth: string
   /** A declared width (a fixed track), read on every sync: a change re-registers the tiles. */
   width?: () => string | undefined
@@ -72,9 +74,14 @@ export interface PaneMirror<T> {
   tabWrap?: (key: string, tab: ReactElement) => ReactNode
   /** The same menu from a button (see PaneChrome.tabActions). */
   tabActions?: (key: string) => TabActionsMenu | undefined
-  /** Override the tile's TAB drag (session drop language: stack/split/link).
-   *  Returns whether it took the drag (see PaneChrome.tabDrag). */
-  tabDrag?: (key: string, event: ReactPointerEvent<HTMLElement>, onTap: () => void) => boolean
+  /** Override the tile's TAB drag (session drop language: reorder within its
+   *  own strip only). Returns whether it took the drag (see PaneChrome.tabDrag). */
+  tabDrag?: (
+    key: string,
+    event: ReactPointerEvent<HTMLElement>,
+    onTap: () => void,
+    reorder: { groupId: string; strip: HTMLElement }
+  ) => boolean
   /** Wired as the pane's closer (tab Close). */
   close: (key: string) => void
   /** A tile that leaves the source but should keep its live body: its pane
@@ -114,7 +121,11 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
     tabActions: cfg.tabActions ? () => cfg.tabActions!(key) : undefined,
     // returns boolean (handled) — see PaneChrome.tabDrag
     tabDrag: cfg.tabDrag
-      ? (event: ReactPointerEvent<HTMLElement>, onTap: () => void) => cfg.tabDrag!(key, event, onTap)
+      ? (
+          event: ReactPointerEvent<HTMLElement>,
+          onTap: () => void,
+          reorder: { groupId: string; strip: HTMLElement }
+        ) => cfg.tabDrag!(key, event, onTap, reorder)
       : undefined,
     tabLead: cfg.tabLead ? () => cfg.tabLead!(key) : undefined,
     tabTitle: cfg.tabTitle ? () => cfg.tabTitle!(key) : undefined,

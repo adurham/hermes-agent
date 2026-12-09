@@ -446,6 +446,166 @@ describe('list session-scroll restore', () => {
     }
   })
 
+  it('disarms the follow for a reader who left the bottom without a wheel, so the next growth cannot re-pin them', async () => {
+    // The live trace (2026-10-30, `[scroll-trace]`) showed every deep reading position destroyed
+    // 4-28ms after it was taken, each yank landing on use-stick-to-bottom's own target
+    // (scrollHeight - 1 - clientHeight) — the library's follow, not an app write — and the session
+    // then recorded as `{kind:'bottom'}`. The moves that got yanked were single scroll events of
+    // hundreds to thousands of px: scrollbar drags, keyboard pages, find-in-page reveals. Those
+    // never reach the library's `handleWheel` escape, and its only other one — `handleScroll`'s
+    // isScrollingUp check — returns early whenever a content resize landed in the same frame, which
+    // a live turn does every few frames. This is that case: a growth and the reader's scroll in the
+    // same frame, with no wheel event anywhere.
+    const previousObserver = globalThis.ResizeObserver
+    const observers = new Set<{ callback: ResizeObserverCallback; targets: Set<Element> }>()
+
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        targets = new Set<Element>()
+        constructor(public callback: ResizeObserverCallback) {
+          observers.add(this)
+        }
+        observe(target: Element) {
+          this.targets.add(target)
+        }
+        unobserve(target: Element) {
+          this.targets.delete(target)
+        }
+        disconnect() {
+          this.targets.clear()
+        }
+      }
+    )
+
+    const { container, unmount } = render(
+      <ScrollHarness isRunning messages={sessionMessages('drag', 6)} sessionKey="drag" />
+    )
+
+    const vp = viewportEl(container)
+
+    const deliverContentResize = () => {
+      for (const observer of observers) {
+        const targets = [...observer.targets].filter(el => el.getAttribute('data-slot') === 'aui_thread-content')
+
+        if (targets.length) {
+          observer.callback(
+            targets.map(target => ({ target, contentRect: { height: scrollHeightValue } })) as ResizeObserverEntry[],
+            observer as unknown as ResizeObserver
+          )
+        }
+      }
+    }
+
+    try {
+      await settleScroll(10)
+      expect(vp.scrollTop).toBe(SCROLL_H - CLIENT_H)
+      expect(vp.dataset.following).toBe('true')
+
+      const readingTop = SCROLL_H - CLIENT_H - 1500
+
+      // The reader drags the scrollbar: ONE scroll event, no wheel, in the same frame as a growth.
+      act(() => {
+        scrollHeightValue += 300
+        deliverContentResize()
+
+        vp.scrollTop = readingTop
+        vp.dispatchEvent(new Event('scroll'))
+      })
+
+      await settleScroll(6)
+
+      // The follow is disarmed by the app's own classifier, not left to the library's escape.
+      expect(vp.dataset.following).toBe('false')
+
+      // Streamed growth arrives; the reader stays where they left off.
+      act(() => {
+        scrollHeightValue += 400
+        deliverContentResize()
+      })
+
+      await settleScroll(6)
+      expect(vp.scrollTop).toBe(readingTop)
+    } finally {
+      unmount()
+      vi.stubGlobal('ResizeObserver', previousObserver)
+    }
+  })
+
+  it('does not re-pin a settled reader to the bottom when the transcript grows under them', async () => {
+    // Same defect as the case above, reached without a resize landing in the scroll's own frame: a
+    // settled reader who leaves the bottom (a scrollbar drag, a keyboard page, a find-in-page
+    // reveal) must not be dragged back by the next streamed chunk. Its writer is the library's
+    // follow, which only runs while the library still believes it is at the bottom.
+    const previousObserver = globalThis.ResizeObserver
+    const observers = new Set<{ callback: ResizeObserverCallback; targets: Set<Element> }>()
+
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        targets = new Set<Element>()
+        constructor(public callback: ResizeObserverCallback) {
+          observers.add(this)
+        }
+        observe(target: Element) {
+          this.targets.add(target)
+        }
+        unobserve(target: Element) {
+          this.targets.delete(target)
+        }
+        disconnect() {
+          this.targets.clear()
+        }
+      }
+    )
+
+    const { container, unmount } = render(
+      <ScrollHarness isRunning messages={sessionMessages('settled', 6)} sessionKey="settled" />
+    )
+
+    const vp = viewportEl(container)
+
+    const deliverContentResize = () => {
+      for (const observer of observers) {
+        const targets = [...observer.targets].filter(el => el.getAttribute('data-slot') === 'aui_thread-content')
+
+        if (targets.length) {
+          observer.callback(
+            targets.map(target => ({ target, contentRect: { height: scrollHeightValue } })) as ResizeObserverEntry[],
+            observer as unknown as ResizeObserver
+          )
+        }
+      }
+    }
+
+    try {
+      await settleScroll(10)
+      expect(vp.scrollTop).toBe(SCROLL_H - CLIENT_H)
+
+      // The reader leaves the bottom (no wheel) in a frame of its own, so the growth below arrives
+      // against a settled reader rather than in the same frame as the scroll.
+      const readingTop = SCROLL_H - CLIENT_H - 1200
+
+      act(() => {
+        vp.scrollTop = readingTop
+        vp.dispatchEvent(new Event('scroll'))
+      })
+
+      await settleScroll(6)
+
+      act(() => {
+        scrollHeightValue += 400
+        deliverContentResize()
+      })
+
+      await settleScroll(6)
+      expect(vp.scrollTop).toBe(readingTop)
+    } finally {
+      unmount()
+      vi.stubGlobal('ResizeObserver', previousObserver)
+    }
+  })
+
   it('does not follow a composer-only resize while a turn is running (#118482)', async () => {
     // Typing in the composer grows the clearance spacer, not the transcript.
     // The follow is keyed on transcript height, so it must not pull the reader.
@@ -521,6 +681,91 @@ describe('list session-scroll restore', () => {
           return CLIENT_H
         }
       })
+      unmount()
+      vi.stubGlobal('ResizeObserver', previousObserver)
+    }
+  })
+
+  it('re-pins a live turn that one unpinnable frame left above the tail, with no reader intent', async () => {
+    // The follow used to be keyed on the PREVIOUS frame's distance from the bottom. A frame that
+    // could not be pinned — an inline edit holding the viewport, a composer-only resize moving the
+    // reference — left that sample outside the band, so every later chunk of the same turn skipped
+    // the re-pin and the view stayed a message above the tail until the pill was clicked. That is
+    // the "it doesn't stay pinned to the bottom" report; the follow's intent, not a stale position
+    // sample, has to decide.
+    const previousObserver = globalThis.ResizeObserver
+    const observers = new Set<{ callback: ResizeObserverCallback; targets: Set<Element> }>()
+
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        targets = new Set<Element>()
+        constructor(public callback: ResizeObserverCallback) {
+          observers.add(this)
+        }
+        observe(target: Element) {
+          this.targets.add(target)
+        }
+        unobserve(target: Element) {
+          this.targets.delete(target)
+        }
+        disconnect() {
+          this.targets.clear()
+        }
+      }
+    )
+
+    const { container, unmount } = render(
+      <ScrollHarness isRunning messages={sessionMessages('parked', 4)} sessionKey="parked" />
+    )
+
+    const vp = viewportEl(container)
+
+    const deliverContentResize = () => {
+      for (const observer of observers) {
+        const targets = [...observer.targets].filter(el => el.getAttribute('data-slot') === 'aui_thread-content')
+
+        if (targets.length) {
+          observer.callback(
+            targets.map(target => ({ target, contentRect: { height: scrollHeightValue } })) as ResizeObserverEntry[],
+            observer as unknown as ResizeObserver
+          )
+        }
+      }
+    }
+
+    try {
+      await settleScroll(10)
+      expect(vp.scrollTop).toBe(SCROLL_H - CLIENT_H)
+
+      const raf = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(() => 0)
+
+      try {
+        // An inline edit holds the viewport while its bubble grows: this frame is deliberately
+        // not followed, so the position sample ends up outside the bottom band.
+        vp.setAttribute('data-editing', 'true')
+
+        act(() => {
+          scrollHeightValue += 400
+          deliverContentResize()
+        })
+
+        expect(vp.scrollTop).toBe(SCROLL_H - CLIENT_H)
+
+        // The edit closes and the turn streams on. The reader never moved, so the next chunk must
+        // return them to the tail instead of leaving them a screen above it.
+        vp.removeAttribute('data-editing')
+
+        act(() => {
+          scrollHeightValue += 300
+          deliverContentResize()
+        })
+
+        expect(vp.scrollTop).toBe(scrollHeightValue - CLIENT_H)
+      } finally {
+        raf.mockRestore()
+      }
+    } finally {
       unmount()
       vi.stubGlobal('ResizeObserver', previousObserver)
     }
@@ -1011,8 +1256,14 @@ describe('list session-scroll restore', () => {
     }
 
     act(() => window.dispatchEvent(new Event('beforeunload')))
-    expect(getThreadScrollPosition('lost')).toEqual({ kind: 'offset', fromBottom: SCROLL_H - CLIENT_H })
-    expect(viewportEl(container).scrollTop).toBe(0)
+    // An unreachable offset is released to the BOTTOM, not left at the top of the loaded rows: a
+    // reader stranded there is at neither their position nor the tail, with nothing left that would
+    // move them. The bottom is the landing a session with no remembered position gets, and "Show
+    // earlier messages" remains the explicit retry path when the pages are actually available.
+    expect(getThreadScrollPosition('lost')).toEqual({ kind: 'bottom' })
+    // The stick-to-bottom target sits one pixel above the true bottom (its `scrollHeight - 1 -
+    // clientHeight`), which is where a released restore parks.
+    expect(viewportEl(container).scrollTop).toBe(SCROLL_H - CLIENT_H - 1)
 
     if (outcome === 'failed') {
       expect(expandWindow).toHaveBeenCalledTimes(1)

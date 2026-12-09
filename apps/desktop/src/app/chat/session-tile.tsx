@@ -29,7 +29,7 @@ import { ReasoningMenuPanel } from '@/app/shell/reasoning-menu-panel'
 import { formatRefValue } from '@/components/assistant-ui/directive-text'
 import { CenteredThreadSpinner } from '@/components/assistant-ui/thread/status'
 import { BotChatTabLead, botChatTabMenuItems, useCanonicalBotChatSession } from '@/components/chat-agent-tab'
-import { findGroupOfPane } from '@/components/pane-shell/tree/model'
+import { findGroupOfPane, type LayoutNode } from '@/components/pane-shell/tree/model'
 import type { TabActionsMenu, TabActionsMenuProps } from '@/components/pane-shell/tree/renderer/track-model'
 import { $layoutTree, closeTreePane, moveTreePane, setTreeGroupTabStrip } from '@/components/pane-shell/tree/store'
 import {
@@ -77,6 +77,7 @@ import {
   type SessionTile,
   sessionTileDelegate
 } from '@/store/session-states'
+import { stripSlotBefore } from '@/store/session-tile-order'
 import { $portalShell, usePortalShell } from '@/store/shell-variant'
 import type { SessionInfo } from '@/types/hermes'
 
@@ -1074,6 +1075,12 @@ export const workspaceTabActions = (): TabActionsMenu | undefined => {
   return selected ? props => <SessionTabActionsMenu {...props} {...workspaceTabTarget(selected)} /> : undefined
 }
 
+/** The strip slot a tile re-adopts into — see `stripSlotBefore`. */
+const tileStripSlot =
+  (storedSessionId: string) =>
+  (tree: LayoutNode, groupId: string): null | string | undefined =>
+    stripSlotBefore($sessionTiles.get(), storedSessionId, tree, groupId)
+
 const tileTabTarget = (storedSessionId: string): SessionTabMenuTarget => ({
   extraItems: kit => botChatTabMenuItems(kit, storedSessionId),
   onClose: () => requestCloseSessionTile(storedSessionId),
@@ -1121,7 +1128,7 @@ export const watchSessionTiles = paneMirror<SessionTile>({
   prefix: 'session-tile',
   dir: t => t.dir,
   anchor: t => t.anchor,
-  before: t => t.before,
+  before: t => tileStripSlot(t.storedSessionId),
   minWidth: '20rem',
   title: tileCaption,
   // Classic keeps the status dot; Portal chat tabs carry no icon/dot (Figma 00 · Global).
@@ -1150,10 +1157,12 @@ export const watchSessionTiles = paneMirror<SessionTile>({
   render: storedSessionId => <SessionTilePane storedSessionId={storedSessionId} />,
   tabWrap: (storedSessionId, tab) => <SessionTabMenu {...tileTabTarget(storedSessionId)}>{tab}</SessionTabMenu>,
   tabActions: storedSessionId => props => <SessionTabActionsMenu {...props} {...tileTabTarget(storedSessionId)} />,
-  // A tile's tab drags like a sidebar row — stack / split / drop-to-link — with
-  // its tap (activate) preserved. Always takes the drag.
-  tabDrag: (storedSessionId, event, onTap) => {
-    startSessionDrag(tileDragPayload(storedSessionId), event, { onTap })
+  // A tile's tab drags like a sidebar row's tap (activate) + double-tap (hide
+  // bar) gestures, but its OWN drag is reorder-only (never the sidebar row's
+  // full stack/split/link language) — see startSessionDrag's `reorder` mode.
+  // Always takes the drag.
+  tabDrag: (storedSessionId, event, onTap, reorder) => {
+    startSessionDrag(tileDragPayload(storedSessionId), event, { onTap, reorder })
 
     return true
   },

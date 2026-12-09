@@ -457,7 +457,8 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
       Boolean(payload?.response_transformed),
       typeof payload?.status === 'string' ? payload.status : undefined,
       payload?.response_reused === true,
-      typeof payload?.failure_reason === 'string' ? payload.failure_reason : undefined
+      typeof payload?.failure_reason === 'string' ? payload.failure_reason : undefined,
+      payload?.final_content_replaced === true
     )
 
     // The continuation a pause waited for has ended: sends held for it go now. Interrupted to be continued

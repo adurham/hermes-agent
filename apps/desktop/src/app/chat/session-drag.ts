@@ -21,6 +21,13 @@
  * Zones that don't host a chat surface are NOT targets — the overlay never
  * lights them, so a release there must not commit either (one truth).
  *
+ * A TAB's own drag (`reorder` set — see `session-tile.tsx`/`controller.tsx`)
+ * is confined to its own strip: reorder-only, exactly like a plain pane tab
+ * drag's in-strip mode (drag-session.ts). It never enters the zone-move
+ * mode (no zone/edge/link targeting, no `$treeDragging` sentinel, no dashed
+ * drop overlay) — tearing a tab out to dock/link it elsewhere is a sidebar
+ * ROW drag's job, not a tab's.
+ *
  * This replaced the native-HTML5 drag + SessionTileDropBridge: riding the
  * native DnD layer meant macOS's cancel snap-back animation, a `dragend`
  * held hostage until that animation finished, an Esc the page never even
@@ -40,6 +47,7 @@ import {
   snapshotStrips,
   snapshotZones,
   startDragSession,
+  stripSlots,
   type StripSnapshot,
   subZonePosition
 } from '@/components/pane-shell/tree/renderer/drag-session'
@@ -47,11 +55,13 @@ import {
   $treeDragging,
   closeTreePane,
   type DropHint,
+  reorderTreePanes,
   revealTreePane,
   SESSION_TILE_DRAG
 } from '@/components/pane-shell/tree/store'
 import type { EngineZone, ZoneRect } from '@/components/pane-shell/tree/zones-engine'
 import { translateNow } from '@/i18n'
+import { reorderCommitHaptic } from '@/lib/reorder'
 import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
 import { notifyError } from '@/store/notifications'
 import { requestFreshSession } from '@/store/profile'
@@ -119,12 +129,15 @@ function snapshotSurfaces(): SurfaceSnapshot[] {
  *  is byte-identical to what the zone overlay paints. */
 
 /**
- * Begin dragging a session — a sidebar row OR a tile's own tab (same drop
- * language either way: stack, split, or composer link). Sub-threshold releases
- * stay ordinary clicks, so `opts.onTap` (activate the tile) rides the tab's
- * gesture; Esc aborts instantly. A stack/split commits through
- * `openSessionTile`, which OPENS a new tile from a sidebar row and MOVES the
- * existing one when its tab is the drag source.
+ * Begin dragging a session — a sidebar row (full drop language: stack,
+ * split, or composer link) OR a tile's/the workspace's own TAB (`reorder`
+ * set — reorder within its own strip only, never zone/split/link). Sub-
+ * threshold releases stay ordinary clicks, so `opts.onTap` (activate the
+ * tile) rides the tab's gesture; Esc
+ * aborts instantly. A sidebar-row stack/split commits through
+ * `openSessionTile`, which OPENS a new tile or MOVES an existing one; a
+ * tab's reorder commits through `reorderTreePane` directly (its own strip
+ * only — no possibility of ending up in another zone).
  */
 export function startSessionDrag(
   payload: SessionDragPayload,
@@ -139,6 +152,7 @@ export function startSessionDrag(
      * resolve one drop twice.
      */
     pins?: boolean
+    reorder?: { groupId: string; strip: HTMLElement }
   }
 ) {
   const pins = opts?.pins !== false
@@ -150,6 +164,15 @@ export function startSessionDrag(
   let projectRows: ProjectRowSnapshot[] = []
   let pinTarget: { el: HTMLElement; rect: ZoneRect } | null = null
   let unpinTargets: { el: HTMLElement; rect: ZoneRect }[] = []
+
+  // The pane THIS session actually occupies on screen right now — the loaded
+  // main session lives at 'workspace', every other open session at its own
+  // 'session-tile:<id>'. Re-dropping a tab in its OWN strip must exclude
+  // itself from the slot list (and the post-commit reveal must front the
+  // pane that's really there) — using the tile-prefixed id unconditionally
+  // was wrong for the main tab, so its own strip never excluded it and the
+  // reveal targeted a pane that doesn't exist for it.
+  const ownPaneId = payload.id === $selectedStoredSessionId.get() ? 'workspace' : `session-tile:${payload.id}`
 
   // Commit intent, updated per resolved move (the machinery flushes the final
   // move before commit, so these always match the released-at position).
@@ -169,6 +192,12 @@ export function startSessionDrag(
     hoveredProjectRow?.removeAttribute(PROJECT_ROW_DROP_ATTR)
     hoveredProjectRow = null
   }
+
+  // Tab-reorder mode: the strip's own slot geometry, snapshotted once (same
+  // fixed-layout guarantee zone/strip snapshots rely on), and the pending
+  // insertion slot (flushed on commit — never a live shuffle mid-drag).
+  const reorderStrip = opts?.reorder ? { groupId: opts.reorder.groupId, slots: stripSlots(opts.reorder.strip) } : null
+  let reorderBefore: null | string | undefined
 
   const setUnpinHover = (el: HTMLElement | null) => {
     unpin = el !== null
@@ -202,6 +231,15 @@ export function startSessionDrag(
     onTap: opts?.onTap,
 
     onEngage() {
+      source?.style.setProperty('opacity', '0.45')
+
+      // Tab-reorder drags never enter zone mode — no zone/strip snapshots,
+      // no $treeDragging sentinel, so the dashed zone-move overlay never
+      // lights up for a tab's own drag (only a sidebar row's).
+      if (reorderStrip) {
+        return
+      }
+
       zones = snapshotZones()
       strips = snapshotStrips()
       surfaces = snapshotSurfaces()
@@ -231,7 +269,6 @@ export function startSessionDrag(
       unpinTargets = fromPinned
         ? queryAllVisible<HTMLElement>(UNPIN_DROP_SELECTOR).map(el => ({ el, rect: snapRect(el) }))
         : []
-      source?.style.setProperty('opacity', '0.45')
       // The same sentinel the zone overlay + chat surfaces key off — the
       // whole drop language (sheets, pills, caret, link overlay) lights up.
       $treeDragging.set(SESSION_TILE_DRAG)
@@ -248,6 +285,17 @@ export function startSessionDrag(
     },
 
     resolveMove(x, y): DropHint | null {
+      // Tab-reorder mode: ALWAYS resolves inside its own strip — there is no
+      // tear-off, no zone targeting, no deny area. The strip renders its own
+      // insertion divider off this same hint (StripDropCaret).
+      if (reorderStrip) {
+        const stack = slotBefore(reorderStrip.slots, x, ownPaneId)
+
+        reorderBefore = stack.before
+
+        return { kind: 'group', groupId: reorderStrip.groupId, groupIds: [reorderStrip.groupId], pos: 'center', stack }
+      }
+
       if (pinTarget && rectContains(pinTarget.rect, x, y)) {
         split = null
         link = null
@@ -309,7 +357,7 @@ export function startSessionDrag(
       if (strip) {
         // Exclude the tile's OWN tab from the slots so re-dropping it in its
         // home strip reorders cleanly (a no-op for a sidebar-row drag).
-        const stack = slotBefore(strip.slots, x, `session-tile:${payload.id}`)
+        const stack = slotBefore(strip.slots, x, ownPaneId)
         split = { anchor: host.pane, before: stack.before, pos: 'center' }
         link = null
 
@@ -338,6 +386,19 @@ export function startSessionDrag(
     },
 
     onCommit() {
+      if (reorderStrip) {
+        // Slot -> index among the OTHER tabs (reorderTreePanes inserts there).
+        const others = reorderStrip.slots.map(slot => slot.id).filter(id => id !== ownPaneId)
+        const toIndex = reorderBefore ? others.indexOf(reorderBefore) : others.length
+
+        if (toIndex >= 0) {
+          reorderTreePanes(reorderStrip.groupId, [ownPaneId], toIndex)
+          reorderCommitHaptic()
+        }
+
+        return
+      }
+
       if (split) {
         const fromMain = payload.id === $selectedStoredSessionId.get()
         const ownerRoute = payload.ownerRoute
@@ -354,8 +415,12 @@ export function startSessionDrag(
         }
         // A tile for this session may already exist (openSessionTile is
         // idempotent — e.g. persisted from an earlier run): a drop must never
-        // feel dead, so front/unhide/un-dismiss it either way.
-        revealTreePane(`session-tile:${payload.id}`)
+        // feel dead, so front/unhide/un-dismiss it either way. Reveal the
+        // pane that ACTUALLY carries this session (workspace for the loaded
+        // main session, its own tile pane otherwise) — revealing a
+        // `session-tile:` pane that doesn't exist for the main session was a
+        // silent no-op.
+        revealTreePane(ownPaneId)
 
         // Dragging MAIN's own tab out is a MOVE. A session lives in exactly one
         // surface (two panes on one runtime would fight over it), so once the

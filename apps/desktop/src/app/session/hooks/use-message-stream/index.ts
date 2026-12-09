@@ -63,7 +63,7 @@ import { terminalCompletionState } from './completion-terminal-state'
 import { useGatewayEventHandler } from './gateway-event'
 import { handleServerRequest as dispatchServerRequest } from './gateway-event/server-requests'
 import { bindReceiptUserRows } from './receipt-user-rows'
-import { currentResponseParts, mergeCurrentResponseText } from './response-parts'
+import { currentResponseParts, mergeCurrentResponseText, replaceDraftResponseText } from './response-parts'
 import { admitSegmentDelta, admitSegmentSeal, type SegmentCursor, type SegmentStamp } from './segment-identity'
 import { completionErrorText, delegateTaskPayloads, streamFlushFloor } from './utils'
 
@@ -834,7 +834,8 @@ export function useMessageStream({
       responseTransformed?: boolean,
       status?: string,
       responseReused?: boolean,
-      failureReason?: string
+      failureReason?: string,
+      finalContentReplaced?: boolean
     ) => {
       let shouldHydrate = false
 
@@ -886,6 +887,13 @@ export function useMessageStream({
           }
 
           const visibleFinalText = stripGeneratedImageEchoes(finalText, generatedImageEchoSources(parts)).trim()
+
+          // The turn-close contract's summary REPLACED this message's streamed draft. Merging
+          // would keep the draft above the closing tool chip and stack the summary under it —
+          // one reply painted twice (the draft usually restates the summary). Replace instead.
+          if (finalContentReplaced) {
+            return replaceDraftResponseText(parts, visibleFinalText, occurredAt)
+          }
 
           // Partial terminal errors carry the whole retained assistant buffer,
           // not just the response after the last tool (unlike healthy finals).
@@ -1022,6 +1030,13 @@ export function useMessageStream({
               existing.interim || keepFailedPartialText ? existing.parts : currentResponseParts(existing.parts)
             ).trim()
 
+            // Every text part in the bubble, not just the suffix after its last tool call. A
+            // settled close keeps its summary ABOVE the closing `end_turn` chip, so the suffix
+            // is empty there and the suffix-only comparison below cannot see the reply that is
+            // already painted — a second completion of the same turn then appends it again
+            // (the transcript read as the answer twice, second copy under the tool cards).
+            const existingBubbleText = partsText(existing.parts).trim()
+
             // The last assistant row is a sealed interim (a tool-call turn or a
             // verify-on-stop candidate — `message.interim` fires for BOTH, see
             // tui_gateway `_load_interim_assistant_messages`). When the final
@@ -1070,11 +1085,11 @@ export function useMessageStream({
               existing.pending ||
               failureRepeatsErrorCard ||
               settlesPersistedRow ||
-              (!interimBoundaryPending && finalText && existingText === finalText)
+              (finalText && (existingText === finalText || existingBubbleText === finalText))
             ) {
               nextMessages = settleAt(index)
             } else if (
-              (interimBoundaryPending && (responsePreviewed || responseTransformed)) ||
+              (interimBoundaryPending && (responsePreviewed || responseTransformed || finalContentReplaced)) ||
               finalContinuesInterim
             ) {
               // Settle the interim in place instead of creating a duplicate —

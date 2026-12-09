@@ -4,13 +4,18 @@ import {
   $threadJumpButtonVisibleBySession,
   $threadMessagesBelowBySession,
   $threadScrolledUpBySession,
+  isOwnThreadScroll,
   onScrollToBottomRequest,
   publishThreadAtBottom,
   publishThreadMessagesBelow,
   requestScrollToBottom,
   resetPublishedThreadScroll,
   resetThreadScroll,
-  setThreadAtBottom
+  setThreadAtBottom,
+  shouldApplyThreadScrollAnchor,
+  shouldDisarmThreadFollow,
+  THREAD_SCROLL_DISARM_EPSILON_PX,
+  threadScrollStateFromMetrics
 } from './thread-scroll'
 
 afterEach(() => {
@@ -135,5 +140,115 @@ describe('requestScrollToBottom', () => {
     expect(first).not.toHaveBeenCalled()
     expect(second).toHaveBeenCalledOnce()
     stopSecond()
+  })
+})
+
+describe('isOwnThreadScroll', () => {
+  const base = { heightChanged: true, loadSettled: false, ownScrollTop: 206, scrollTop: 192, targetTop: 192 }
+
+  it("treats the layout clamping under an in-flight restore as the app's own scroll", () => {
+    // The live trace shape: the app applied 206 against a 969px transcript, a same-frame resize
+    // clamped the browser to 192 (= the new bottom of 955), and the stale ownScrollTop made the
+    // exact-match test call it foreign — cancelling the restore and leaving the reader mid-flight.
+    expect(isOwnThreadScroll(base)).toBe(true)
+    expect(isOwnThreadScroll({ ...base, scrollTop: 192, ownScrollTop: 192, targetTop: 206 })).toBe(true)
+    expect(isOwnThreadScroll({ ...base, ownScrollTop: null, scrollTop: 200, targetTop: 210 })).toBe(true)
+  })
+
+  it('still hands over to a real scroll while the restore is landing', () => {
+    // Same landing, but nothing resized: this is the reader, not the layout.
+    expect(isOwnThreadScroll({ ...base, heightChanged: false, scrollTop: 200 })).toBe(false)
+    // Or resized, but the position is nowhere near the target.
+    expect(isOwnThreadScroll({ ...base, scrollTop: 100, targetTop: 192 })).toBe(false)
+  })
+
+  it('hands over to any deviation once the restore has settled', () => {
+    expect(isOwnThreadScroll({ ...base, loadSettled: true, scrollTop: 100, targetTop: 192 })).toBe(false)
+  })
+})
+
+describe('threadScrollStateFromMetrics', () => {
+  const metrics = (fromBottom: number) => ({
+    clientHeight: 762,
+    scrollHeight: 5000,
+    scrollTop: 5000 - 762 - fromBottom
+  })
+
+  it("records the follow loop's one-frame lag as the bottom, not a reading position", () => {
+    // The lag values seen on live traces while a tool card re-renders under a reader who is following
+    // the tail. Recorded as offsets, they came back as a deliberate position just outside the follow
+    // zone, so the follow disarmed and the transcript walked away under the reader.
+    for (const lag of [0, 1, 16.9, 24.18, 32, 41, 80.09, 96]) {
+      expect(threadScrollStateFromMetrics(metrics(lag))).toEqual({ kind: 'bottom' })
+    }
+  })
+
+  it('still records a position the reader actually stopped at', () => {
+    for (const parked of [97, 281, 800, 1500]) {
+      expect(threadScrollStateFromMetrics(metrics(parked))).toEqual({ fromBottom: parked, kind: 'offset' })
+    }
+  })
+})
+
+describe('shouldDisarmThreadFollow', () => {
+  it('disarms when an armed reader moves the viewport up out of the bottom band', () => {
+    const offset = { fromBottom: 800, kind: 'offset' } as const
+
+    expect(shouldDisarmThreadFollow({ armed: true, movedUpPx: -120, next: offset })).toBe(true)
+    // Already parked: no second disarm, so a scroll event cannot churn the latch.
+    expect(shouldDisarmThreadFollow({ armed: false, movedUpPx: -120, next: offset })).toBe(false)
+  })
+
+  it('keeps the follow armed when growth leaves the viewport off the bottom without moving it', () => {
+    // A streamed chunk landing while the follow is a frame behind, and the composer clearance
+    // growing under a keystroke, both classify `offset` with scrollTop unchanged. The reader did not
+    // move, so the follow must stay armed — disarming here is the "it doesn't stay pinned" report.
+    const offset = { fromBottom: 800, kind: 'offset' } as const
+
+    expect(shouldDisarmThreadFollow({ armed: true, movedUpPx: 0, next: offset })).toBe(false)
+    expect(shouldDisarmThreadFollow({ armed: true, movedUpPx: THREAD_SCROLL_DISARM_EPSILON_PX, next: offset })).toBe(
+      false
+    )
+    // The library's stale-target follow only ever raises scrollTop; it is not the reader either.
+    expect(shouldDisarmThreadFollow({ armed: true, movedUpPx: 64, next: offset })).toBe(false)
+    // And a move that lands back inside the band never disarms.
+    expect(shouldDisarmThreadFollow({ armed: true, movedUpPx: -120, next: { kind: 'bottom' } })).toBe(false)
+  })
+})
+
+describe('shouldApplyThreadScrollAnchor', () => {
+  // A transcript that grew by a prepend from 5000 to 7000, with the reader who was at 800 in it.
+  const metrics = (scrollTop: number, scrollHeight = 7000) => ({ clientHeight: 600, scrollHeight, scrollTop })
+
+  it('lands a prepend for the reader it was taken for, adjusted or not', () => {
+    const anchor = 5000 - 800
+
+    // The browser already adjusted scrollTop for the prepend: still the same distance from the end.
+    expect(shouldApplyThreadScrollAnchor({ anchor, anchorHeight: 5000, metrics: metrics(2800) })).toBe(true)
+    // It did not: the reader is still at the scrollTop they had when the anchor was taken.
+    expect(shouldApplyThreadScrollAnchor({ anchor, anchorHeight: 5000, metrics: metrics(800) })).toBe(true)
+  })
+
+  it('drops an anchor whose reader has moved on', () => {
+    expect(shouldApplyThreadScrollAnchor({ anchor: 5000 - 800, anchorHeight: 5000, metrics: metrics(400) })).toBe(false)
+    expect(shouldApplyThreadScrollAnchor({ anchor: 5000 - 800, anchorHeight: 5000, metrics: metrics(4000) })).toBe(
+      false
+    )
+  })
+
+  it('keeps a bottom intent for a reader still at the bottom, in either frame', () => {
+    // Bottom intent is recorded as the viewport height, so the write is the bottom either way: the
+    // reader is either still at the old bottom (4400) or already moved to the new one (6400).
+    expect(shouldApplyThreadScrollAnchor({ anchor: 600, anchorHeight: 5000, metrics: metrics(4400) })).toBe(true)
+    expect(shouldApplyThreadScrollAnchor({ anchor: 600, anchorHeight: 5000, metrics: metrics(6400) })).toBe(true)
+    // A reader 1500px up is neither.
+    expect(shouldApplyThreadScrollAnchor({ anchor: 600, anchorHeight: 5000, metrics: metrics(6400 - 1500) })).toBe(
+      false
+    )
+  })
+
+  it('falls back to the live position alone when the capture height is unknown', () => {
+    expect(shouldApplyThreadScrollAnchor({ anchor: 3200, anchorHeight: null, metrics: metrics(3800) })).toBe(true)
+    expect(shouldApplyThreadScrollAnchor({ anchor: 3200, anchorHeight: null, metrics: metrics(800) })).toBe(false)
   })
 })

@@ -228,6 +228,7 @@ describe('the id half: group room member sessions', () => {
 describe('the title half: each roster bot’s own profile listing', () => {
   const rowsByProfile: Record<string, SweepRow[]> = {
     alpha: [
+      // The agent's MAIN chat: never swept, whatever its age.
       { id: 'a-1', started_at: 1, title: 'Bot Chat' },
       { id: 'a-2', started_at: 1, title: 'Agent Inbox' },
       { id: 'a-3', started_at: 1, title: 'Group: Core' },
@@ -238,7 +239,7 @@ describe('the title half: each roster bot’s own profile listing', () => {
       { id: 'a-6', started_at: 701, title: 'Bot Chat' },
       // Missing age metadata — kept, fail closed.
       { id: 'a-7', title: 'Agent Inbox' },
-      // Grace boundary reached — hidden.
+      // Grace boundary reached — but it is the main chat, so still kept.
       { id: 'a-8', started_at: 700, title: 'Bot Chat' }
     ],
     remy: [{ id: 'r-1', started_at: 1, title: 'Agent Inbox' }]
@@ -262,12 +263,12 @@ describe('the title half: each roster bot’s own profile listing', () => {
     // Visible-rows-only listing keeps the sweep idempotent.
     expect(lists.every(([, options]) => !options.include_hidden)).toBe(true)
 
-    // Exact plumbing titles only — user-titled and brand-new rows stay visible.
+    // Exact plumbing titles only — user-titled, main-chat and brand-new rows stay visible.
     expect(
       hiddenCalls()
         .map(([, options]) => options.sessionId)
         .sort()
-    ).toEqual(['a-1', 'a-2', 'a-3', 'a-8', 'r-1'])
+    ).toEqual(['a-2', 'a-3', 'r-1'])
     expect(hiddenCalls().every(([, options]) => options.hidden)).toBe(true)
     // Remote-source rows keep their immutable source owner on the REST route.
     expect(hiddenCalls().find(([, options]) => options.sessionId === 'r-1')?.[0]?.connectionId).toBe('mini')
