@@ -638,6 +638,8 @@ def stop_harness_daemons(home_key: Optional[str] = None) -> None:
         daemons = sorted(key for key, home in _driven_daemons.items() if home_key in (None, home))
         for key in daemons:
             _driven_daemons.pop(key, None)
+            _daemon_last_used.pop(key, None)
+            _daemon_cdp.pop(key, None)
     _reload_daemons(daemons)
 
 
@@ -731,6 +733,221 @@ def _own_harness_daemon(env: dict) -> Optional[bool]:
     return True
 
 
+# --- harness daemon lifetime under a LIVE owner: idle stop ------------------------------------
+#
+# Lifetime contract. ``browser_harness.admin.ensure_daemon()`` (run by the CLI each browser_exec
+# spawns) starts the daemon DETACHED (``start_new_session=True``) and the CLI then exits, so every
+# daemon is ppid=1 from its first second: being reparented is normal, not the leak. The daemon has
+# NO idle exit — it only stops on ``meta:shutdown`` (``--reload``). So Hermes, which caused the
+# spawn, owns the stop:
+#   * shutdown / ``/browser connect``: ``stop_harness_daemons`` (in-memory ``_driven_daemons``);
+#   * owner ALIVE but done browsing: ``stop_idle_harness_daemons``, below, from the idle ticker.
+# A long-lived gateway closed each Chromium session after ``browser.inactivity_timeout`` but never
+# the harness daemon attached to it, so every BU_NAME the gateway ever used left one immortal
+# daemon (holding a dead CDP socket) for the life of the gateway — measured: four
+# ``browser_harness.daemon`` at ppid=1, hours idle, their spawning gateway still running.
+_daemon_last_used: dict[tuple[str, ...], float] = {}  # identity -> monotonic end of its last call
+_daemon_cdp: dict[tuple[str, ...], str] = {}  # identity -> BU_CDP_* endpoint its last call handed it
+_daemon_calls_in_flight: dict[tuple[str, ...], int] = {}
+_daemons_stopping: set = set()  # identities whose idle stop (--reload) is running right now
+_driven_daemons_cond = threading.Condition(_driven_daemons_lock)
+
+
+def _monotonic() -> float:  # the idle clock (a seam: tests advance it without touching time.monotonic)
+    return time.monotonic()
+
+
+@contextlib.contextmanager
+def _track_daemon_call(daemon: tuple[str, ...], home: str, cdp: Optional[str] = None):
+    """Mark ``daemon`` driven and busy for one CLI run; its idle clock restarts when the run ends.
+
+    Waits out an idle stop already in flight for the same daemon, so a call never races the
+    ``--reload`` that is tearing its daemon down (the call then spawns a fresh one). ``cdp`` is the
+    BU_CDP_* endpoint this run hands the daemon: the idle stop probes it (``_cdp_endpoint_alive``)."""
+    _ensure_idle_stop_thread()
+    with _driven_daemons_cond:
+        while daemon in _daemons_stopping:
+            _driven_daemons_cond.wait(timeout=1.0)
+        _driven_daemons[daemon] = home
+        if cdp:
+            _daemon_cdp[daemon] = cdp
+        else:
+            _daemon_cdp.pop(daemon, None)
+        _daemon_calls_in_flight[daemon] = _daemon_calls_in_flight.get(daemon, 0) + 1
+    try:
+        yield
+    finally:
+        with _driven_daemons_cond:
+            remaining = _daemon_calls_in_flight.get(daemon, 1) - 1
+            if remaining > 0:
+                _daemon_calls_in_flight[daemon] = remaining
+            else:
+                _daemon_calls_in_flight.pop(daemon, None)
+            _daemon_last_used[daemon] = _monotonic()
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
+_CDP_PROBE_TIMEOUT_S = 0.5
+
+
+def _loopback_cdp(cdp: Optional[str]) -> Optional[tuple[str, int]]:
+    """``(host, port)`` to probe for a LOOPBACK CDP endpoint, else None (none / remote / unparseable)."""
+    if not cdp:
+        return None
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(cdp)
+        host, port = parts.hostname, parts.port or {"http": 80, "ws": 80, "https": 443, "wss": 443}.get(parts.scheme)
+    except ValueError:
+        return None
+    if not host or not port or host.lower() not in _LOOPBACK_HOSTS:
+        return None
+    return ("127.0.0.1" if host == "0.0.0.0" else host), port
+
+
+def _cdp_endpoint_alive(cdp: Optional[str]) -> Optional[bool]:
+    """Whether something still listens on a LOOPBACK CDP endpoint (``http://``/``ws://`` host:port).
+
+    True only when the connect succeeds; False only when the connect is REFUSED or RESET (nothing
+    listens: the Chrome is gone); None when it cannot be told — no endpoint, a remote one (a cloud
+    ``wss://``, never probed from the sweep), or the probe timed out / failed any other way. A timeout
+    is NOT evidence of a dead Chrome: a loaded machine answers slowly, and treating that as dead would
+    stop the daemon mid-browse. Callers may stop a daemon on the endpoint check only for an explicit False."""
+    target = _loopback_cdp(cdp)
+    if target is None:
+        return None
+    host, port = target
+    import errno
+    import socket
+    try:
+        with socket.create_connection((host, port),
+                                      timeout=_CDP_PROBE_TIMEOUT_S):
+            return True
+    except (ConnectionRefusedError, ConnectionResetError):
+        return False
+    except OSError as e:  # socket.timeout is TimeoutError, an OSError: unknown, never "dead"
+        if e.errno in (errno.ECONNREFUSED, errno.ECONNRESET):
+            return False
+        return None
+
+
+# Second, much longer ceiling for a daemon whose Chrome is ALIVE: without it a daemon nobody calls for
+# days is immortal (the dead-endpoint gate never fires). Stops only the daemon (the automation bridge,
+# via its own --reload); Chrome and its tabs are never touched, and the next call respawns a daemon.
+DEFAULT_HARNESS_DAEMON_MAX_IDLE_S = 43200.0
+
+
+def _harness_daemon_max_idle_s() -> float:
+    """``browser.harness_daemon_max_idle_seconds`` (default 12 h; <= 0 disables the ceiling)."""
+    def read() -> float:
+        from hermes_cli.config import read_raw_config_readonly
+        cfg = read_raw_config_readonly().get("browser", {})
+        raw = cfg.get("harness_daemon_max_idle_seconds") if isinstance(cfg, dict) else None
+        return DEFAULT_HARNESS_DAEMON_MAX_IDLE_S if raw is None else float(raw)
+    return _quiet(read, DEFAULT_HARNESS_DAEMON_MAX_IDLE_S, "harness daemon max idle lookup failed")
+
+
+def stop_idle_harness_daemons(idle_s: float, now: Optional[float] = None,
+                              max_idle_s: Optional[float] = None) -> list:
+    """Stop daemons this process drove whose Chrome is gone; returns them.
+
+    The gate is the daemon's Chrome endpoint being DEAD (nothing listening on the loopback CDP port its
+    last call handed it — the measured leak: daemons holding sockets to ports 62914/52806/... that no
+    longer existed). ``idle_s`` (``browser.inactivity_timeout``) only avoids churn around a Chrome
+    restart; it is NOT the stop signal: a daemon whose Chrome is still live is left alone however long
+    the agent pauses. Only a daemon with no loopback endpoint to probe (a remote/cloud browser, or none
+    recorded) falls back to ``idle_s`` alone, since nothing local can say whether it is still in use.
+    A probe that cannot tell (timeout / other error: ``None`` for a loopback endpoint) never stops it.
+
+    ``max_idle_s`` (``browser.harness_daemon_max_idle_seconds``, default 12 h; <= 0 off) is the ceiling
+    for a daemon whose Chrome IS alive: past it the daemon (the automation bridge) is stopped too. Chrome
+    itself is never stopped here.
+
+    A daemon with a call in flight is never stopped (a browser_exec may run up to ``_MAX_TIMEOUT_S``).
+    The probe runs outside the lock; the in-flight/idle predicate is then re-checked and the daemon fenced
+    (``_daemons_stopping``) under the SAME lock ``_track_daemon_call`` takes, so a call can never slip
+    between the check and the stop. Each stop runs the harness's own ``--reload``."""
+    now = _monotonic() if now is None else now
+    max_idle_s = _harness_daemon_max_idle_s() if max_idle_s is None else max_idle_s
+
+    def idle_for(key: tuple[str, ...], floor: float) -> bool:  # caller holds _driven_daemons_cond
+        return (key in _driven_daemons and not _daemon_calls_in_flight.get(key)
+                and key not in _daemons_stopping and now - _daemon_last_used.get(key, now) >= floor)
+
+    def stoppable(cdp: Optional[str]) -> Optional[float]:
+        """The idle floor past which a daemon on ``cdp`` may be stopped, or None (never, this tick)."""
+        if not cdp or _loopback_cdp(cdp) is None:
+            return idle_s  # nothing local to probe (remote/cloud or none recorded): time rule only
+        alive = _cdp_endpoint_alive(cdp)
+        if alive is False:
+            return idle_s  # Chrome provably gone
+        if alive is True and max_idle_s and max_idle_s > 0:
+            return max(idle_s, max_idle_s)  # Chrome alive: only the long ceiling
+        return None  # probe inconclusive (timeout/other error), or alive with the ceiling off
+
+    with _driven_daemons_cond:
+        candidates = [(key, _daemon_cdp.get(key)) for key in sorted(_driven_daemons) if idle_for(key, idle_s)]
+    floors = {key: (cdp, floor) for key, cdp in candidates if (floor := stoppable(cdp)) is not None}
+    with _driven_daemons_cond:
+        idle = sorted((key, _driven_daemons[key]) for key, (cdp, floor) in floors.items()
+                      if idle_for(key, floor) and _daemon_cdp.get(key) == cdp)
+        for key, _home in idle:
+            _driven_daemons.pop(key, None)
+            _daemon_last_used.pop(key, None)
+            _daemon_cdp.pop(key, None)
+            _daemons_stopping.add(key)
+    try:
+        if idle:
+            _reload_daemons([key for key, _home in idle])
+    finally:  # an exception mid-loop must not leave later daemons fenced off forever
+        with _driven_daemons_cond:
+            for key, _home in idle:
+                _daemons_stopping.discard(key)
+            _driven_daemons_cond.notify_all()
+    if idle:
+        logger.info("Stopped %d idle browser-harness daemon(s)", len(idle))
+    return [key for key, _home in idle]
+
+
+# The fork ran this sweep from ``browser.session_lifecycle``'s janitor. This module owns the cadence
+# instead, so an idle daemon is stopped on every route (managed Chromium, CDP override, BU cloud) —
+# only the managed route ever starts that janitor — and the stop does not depend on another module's
+# janitor hook surviving a port.
+_IDLE_STOP_TICK_S = 30.0
+_idle_stop_thread: Optional[threading.Thread] = None
+_idle_stop_lock = threading.Lock()
+
+
+def _harness_inactivity_timeout_s() -> float:
+    """``browser.inactivity_timeout``: the churn floor the idle sweep uses (30 s floor upstream)."""
+    def read() -> float:
+        from browser.session_cloud import inactivity_timeout
+        from hermes_cli.config_defaults import DEFAULT_CONFIG
+        default = int(DEFAULT_CONFIG.get("browser", {}).get("inactivity_timeout", 120))
+        return float(inactivity_timeout(default))
+    return _quiet(read, 120.0, "browser inactivity timeout lookup failed")
+
+
+def _idle_stop_loop(stop: threading.Event) -> None:
+    """Every ``_IDLE_STOP_TICK_S``: stop the daemons this process drove whose Chrome went away."""
+    while not stop.wait(_IDLE_STOP_TICK_S):
+        try:
+            stop_idle_harness_daemons(_harness_inactivity_timeout_s())
+        except Exception:  # health: allow BLE001 -- a sweep tick must never kill its thread
+            logger.debug("browser-harness idle stop failed", exc_info=True)
+
+
+def _ensure_idle_stop_thread() -> None:
+    """Start the process-wide idle-stop ticker once (the first browser_exec that drives a daemon)."""
+    global _idle_stop_thread
+    with _idle_stop_lock:
+        if _idle_stop_thread is not None and _idle_stop_thread.is_alive():
+            return
+        _idle_stop_thread = threading.Thread(target=_idle_stop_loop, args=(threading.Event(),), daemon=True,
+                                             name="browser-harness-idle-stop")
+        _idle_stop_thread.start()
+
+
 def _route_exec(env: dict, session: str, task_id: Optional[str], local: bool, local_sidecar: bool,
                 route_key: str) -> tuple[Optional[str], bool]:
     """``_route_backend`` for one browser_exec call; returns ``(error, runs on the local sidecar)``.
@@ -764,6 +981,7 @@ def _reload_if_republished(env: dict, generation: int) -> None:
     daemon = daemon_identity(env)
     with _driven_daemons_lock:
         _driven_daemons.pop(daemon, None)
+        _daemon_cdp.pop(daemon, None)
     _reload_daemons([daemon])
 
 
@@ -848,6 +1066,10 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
 
     def dispatch() -> dict[str, Any]:
         _attach_vault_supervisor(env, task_id)
+        # The browser janitor closes idle Chromium sessions; only the managed-Chromium route used to
+        # start it (via browser_session.get_session_info), so a CDP-override / BU-cloud exec had none.
+        _lazy_call("browser.session_lifecycle", "start_cleanup_thread", None,
+                   "browser janitor start failed")
         with _driven_daemons_lock:
             daemon = daemon_identity(env)
             _driven_daemons[daemon] = hermes_home_key()
@@ -856,7 +1078,10 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
         from agent.periodic_scheduler import schedule
         owning = schedule(lambda: _own_harness_daemon_until_owned(env), _OWN_DURING_CALL_S)
         try:
-            return {"proc": _run_cli_killing_process_group(cmd, code, env, timeout)}
+            # Driven + busy for the run; its idle clock (stop_idle_harness_daemons) restarts at the end.
+            with _track_daemon_call(daemon, hermes_home_key(),
+                                    env.get("BU_CDP_WS") or env.get("BU_CDP_URL")):
+                return {"proc": _run_cli_killing_process_group(cmd, code, env, timeout)}
         except subprocess.TimeoutExpired:
             return {"error_result": tool_error(
                 f"browser-use exec timed out after {timeout}s. The daemon may still be working; retry "
