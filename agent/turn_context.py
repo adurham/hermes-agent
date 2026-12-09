@@ -691,6 +691,9 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
     ("_iteration_budget_warning_injected", False),
     ("_run_budget_wrapup_injected", False), ("_verification_stop_nudges", 0),
     ("_pre_verify_nudges", 0), ("_lsp_turn_end_notes", 0),
+    # Turn-close contract: a payload left by a turn that ended some other way must never be
+    # delivered as the next turn's answer, and the rejection/continuation budgets restart.
+    ("_end_turn_payload", None), ("_turn_contract_rejections", 0), ("_turn_continuations", 0),
 )
 
 
