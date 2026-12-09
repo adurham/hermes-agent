@@ -109,7 +109,9 @@ def test_the_gateway_loop_applies_a_cap_edit_and_stays_quiet_otherwise(tmp_path,
         def ready_nonempty(self):
             return False
 
-        def tick_once(self):
+        # FORK: the watcher passes the dispatch-hold flag (``tick_once(hold)``), so a double must accept it. Without
+        # the parameter every tick raises TypeError inside the loop's catch-all and this test spins until killed.
+        def tick_once(self, hold=False):
             seen["caps"].append(self.settings.max_in_progress)
             if len(seen["caps"]) == 1:
                 _write(cfg_path, "kanban:\n  max_in_progress: 9\n")

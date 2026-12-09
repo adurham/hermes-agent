@@ -911,6 +911,13 @@ _LATER_TASK_COLUMNS = (
     ("block_recurrences", "block_recurrences INTEGER NOT NULL DEFAULT 0"),
     # Spawn-time start fingerprint of worker_pid (PID-reuse guard; NULL = legacy row).
     ("worker_started_at", "worker_started_at INTEGER"),
+    # Settlement of the closing handoff (VALID_SETTLEMENTS): 'landed' = subject
+    # verified on disk, 'deferred' = recorded but not in the tree yet. NULL =
+    # pre-settlement row.
+    ("settlement", "settlement TEXT"),
+    ("subject_path", "subject_path TEXT"),
+    ("subject_sha256", "subject_sha256 TEXT"),
+    ("subject_state", "subject_state TEXT"),
     # Wake deadline (epoch) of a ``scheduled`` park; NULL = woken only by unblock.
     ("scheduled_until", "scheduled_until INTEGER"),
 )
@@ -931,6 +938,14 @@ _TASK_RUN_COLUMNS = (
     # Spawn-time start fingerprint of the run's worker_pid (PID-reuse guard for the
     # terminal-worker reaper; NULL = legacy row, never signalled).
     ("worker_started_at", "worker_started_at INTEGER"),
+    # Marker set by the terminal-worker reaper once it has ended (or found gone) the run's worker;
+    # the pid itself is retained so a bound interpreter can still see it die. NULL = not yet reaped.
+    ("worker_reaped_at", "worker_reaped_at INTEGER"),
+    # Settlement recorded on the closing handoff (VALID_SETTLEMENTS): 'landed' =
+    # the subject was verified on disk, 'deferred' = recorded but not in the tree
+    # yet. NULL = pre-settlement row. Mirrored onto tasks for cheap queries; the
+    # run row is the per-attempt evidence.
+    ("settlement", "settlement TEXT"),
 )
 
 
@@ -1114,7 +1129,7 @@ _REBUILD_SPECS = {
         " id INTEGER PRIMARY KEY AUTOINCREMENT,"
         " task_id TEXT NOT NULL, profile TEXT, step_key TEXT,"
         " status TEXT NOT NULL, claim_lock TEXT, claim_expires INTEGER,"
-        " worker_pid INTEGER, worker_started_at INTEGER, max_runtime_seconds INTEGER,"
+        " worker_pid INTEGER, worker_started_at INTEGER, worker_reaped_at INTEGER, max_runtime_seconds INTEGER,"
         " last_heartbeat_at INTEGER, started_at INTEGER NOT NULL,"
         " ended_at INTEGER, outcome TEXT, summary TEXT, metadata TEXT,"
         " error TEXT)",

@@ -116,6 +116,369 @@ VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
 BLOCK_RECURRENCE_LIMIT = 2
 VALID_WORKSPACE_KINDS = {"scratch", "worktree", "dir"}
 
+# --- Settlement of a completion handoff -------------------------------------
+# ``status='done'`` has always carried two incompatible meanings: the subject was
+# verified on disk, or the unit is merely armed/deferred and nothing was written.
+# The only distinguishing evidence was the free text of ``task_runs.summary``, so
+# no query could tell a settle from a deferral (82 of 1061 greens in 14 days
+# asserted non-landing in prose only — t_d898441d). ``settlement`` makes that
+# machine-readable on the completion handoff:
+#   landed   — the subject was verified on disk (``subject_path`` present);
+#   deferred — the handoff is recorded, the bytes are not in the tree yet.
+# NULL = a pre-settlement row (legacy).
+VALID_SETTLEMENTS = ("landed", "deferred")
+
+# Phrases that assert the subject did NOT land. Deliberately narrow and literal:
+# a false positive only records ``deferred`` for a card that did land (the safe
+# direction for a presence query), while a false negative is at worst today's
+# behaviour. Matches the measured population.
+DEFERRAL_PROSE = (
+    "not yet in the tree",
+    "nothing was written",
+    "still armed",
+    "not landed",
+    "not yet landed",
+    "not published by this run",
+    "no bytes on disk",
+)
+_DEFERRAL_RE = re.compile("|".join(re.escape(p) for p in DEFERRAL_PROSE))
+
+# Subject states recorded with a settlement.
+SUBJECT_PRESENT, SUBJECT_ABSENT, SUBJECT_NONE = "present", "absent", "no_subject"
+# A subject is named but no root was given to resolve a relative path against.
+SUBJECT_UNRESOLVED = "unresolved"
+# A relative subject resolves under MORE THAN ONE declared root with different
+# bytes and the handoff named no sha to pick one: fail closed, never guess.
+SUBJECT_AMBIGUOUS = "ambiguous"
+
+# Path-shaped tokens a handoff's prose names (legacy rows have no recorded
+# subject). Kept to tree-relative roots so a summary mentioning a URL or a
+# random dotted word does not become a "subject". ``results`` and ``notes`` are
+# in the set because the door PUBLISHES those trees (5 and 9 rels in the live
+# 400-row ledger): a handoff naming `results/kanban_t_<card>/VERDICT.md` used to
+# read ``no_subject`` — "named no tree path at all" — which was false
+# (t_c24871c4: 2 live rows).
+_PROSE_PATH_RE = re.compile(
+    r"(?<![\w/.-])((?:work|tools|harness|state|deploy|tests|apps|docs|stubs|results|notes)"
+    r"/[A-Za-z0-9_.@+-]+(?:/[A-Za-z0-9_.@+-]+)*)"
+)
+
+
+def prose_path_tokens(text: Optional[str]) -> list[str]:
+    """Every tree-relative path-shaped token a handoff names, in order, deduped."""
+    if not text:
+        return []
+    out: list[str] = []
+    for match in _PROSE_PATH_RE.finditer(text):
+        path = match.group(1).rstrip(".,;:)'\"`")
+        if path not in out:
+            out.append(path)
+    return out
+
+
+def subject_from_prose(text: Optional[str], root: Optional[str] = None,
+                       roots: Optional[Iterable[str]] = None) -> Optional[str]:
+    """Best-effort subject path named in a handoff summary (legacy rows only).
+
+    Read-only: the first path-shaped token wins when none resolves, so a row
+    whose bytes are gone still names what it was about."""
+    seen = prose_path_tokens(text)
+    for path in seen:
+        if _resolve_subject(path, root=root, roots=roots):
+            return path
+    return seen[0] if seen else None
+
+
+class SettlementError(ValueError):
+    """``complete_task``/``request_review`` refused: the handoff declares
+    ``settlement='landed'`` but contradicts the disk — the named ``subject`` is
+    absent, or its sha256 does not start with ``subject_sha256``. A
+    ``ValueError`` so tool error handlers treat it as recoverable: nothing was
+    written, and the caller can publish and retry, or declare ``deferred``."""
+
+    def __init__(self, task_id: str, detail: str):
+        self.task_id = task_id
+        super().__init__(
+            f"{task_id}: the handoff claims settlement='landed' but the subject "
+            f"does not verify — {detail}. Publish the bytes and retry, or declare "
+            f"settlement='deferred' (or kanban_block) so the deferral is recorded "
+            f"as a deferral instead of a settle"
+        )
+
+
+def settlement_from_prose(*texts: Optional[str]) -> Optional[str]:
+    """``"deferred"`` when the handoff's own words assert the subject did not
+    land, else ``None`` (the prose makes no such claim)."""
+    blob = " ".join(t for t in texts if t).lower()
+    return "deferred" if blob and _DEFERRAL_RE.search(blob) else None
+
+
+def _split_root_spec(value: Any) -> list[str]:
+    """Root paths from a config/env value: a list, or a pathsep/comma string."""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = [str(v) for v in value]
+    else:
+        items = re.split(rf"[,{re.escape(os.pathsep)}]", str(value))
+    return [i.strip() for i in items if i and i.strip()]
+
+
+def _profile_settlement_roots() -> Any:
+    """``kanban.settlement_roots`` from the ACTIVE profile's config (the lane's tree)."""
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config() or {}
+        section = cfg.get("kanban") if isinstance(cfg, dict) else None
+        return section.get("settlement_roots") if isinstance(section, dict) else None
+    except Exception:  # pragma: no cover - config must never break a completion
+        return None
+
+
+def _board_settlement_roots() -> dict:
+    """The board's own ``board.json`` (``settlement_roots`` / ``default_workdir``)."""
+    try:
+        meta = read_board_metadata()
+    except Exception:  # pragma: no cover - a missing/malformed board.json
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def settlement_roots(
+    workspace_path: Optional[str] = None, extra: Optional[Iterable[str]] = None,
+) -> list[str]:
+    """Ordered directories a RELATIVE handoff ``subject`` may resolve against.
+
+    A relative subject (``harness/link_guard.py``) is the spelling almost every
+    card uses, and the tree it names is the LANE's — not the card's scratch
+    workspace. On 2026-11-25 every green in the 14-day window read ``absent``
+    because completion resolved against the empty scratch dir, so ``landed``
+    claims were silently downgraded to ``deferred`` (t_dc72161c). The roots, in
+    precedence order:
+
+    1. ``extra`` — an explicit caller root (CLI ``--root`` / ``--settlement-root``);
+    2. ``$KANBAN_LANE_ROOT`` / ``$HERMES_KANBAN_LANE_ROOT`` (pathsep/comma separated);
+    3. the active profile's ``kanban.settlement_roots`` — the lane owns its tree;
+    4. the board's ``settlement_roots``, then its ``default_workdir``;
+    5. the card's own ``workspace_path`` (its artifacts legitimately live there).
+
+    Only directories that exist HERE are returned (a board can name another
+    host's workdir), deduped by realpath with the order preserved.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(value: Any) -> None:
+        if not value or not isinstance(value, (str, os.PathLike)):
+            return
+        try:
+            path = os.path.abspath(os.path.expanduser(str(value).strip()))
+        except (TypeError, ValueError):
+            return
+        if not os.path.isdir(path):
+            return
+        real = os.path.realpath(path)
+        if real in seen:
+            return
+        seen.add(real)
+        out.append(path)
+
+    for value in _split_root_spec(extra):
+        _add(value)
+    for var in ("KANBAN_LANE_ROOT", "HERMES_KANBAN_LANE_ROOT"):
+        for value in _split_root_spec(os.environ.get(var)):
+            _add(value)
+    for value in _split_root_spec(_profile_settlement_roots()):
+        _add(value)
+    board_meta = _board_settlement_roots()
+    for value in _split_root_spec(board_meta.get("settlement_roots")):
+        _add(value)
+    _add(board_meta.get("default_workdir"))
+    _add(workspace_path)
+    return out
+
+
+def _subject_candidates(
+    path: str, workspace_path: Optional[str] = None,
+    roots: Optional[Iterable[str]] = None,
+) -> list[str]:
+    """Every existing FILE a handoff ``subject`` could name, in precedence order.
+
+    An absolute subject names exactly one file (never reinterpreted). A relative
+    one is tried against the process cwd (a worker that cd'd into the tree), then
+    every declared root from :func:`settlement_roots`.
+    """
+    raw = os.path.expanduser(str(path).strip())
+    if not raw:
+        return []
+    if os.path.isabs(raw):
+        return [os.path.abspath(raw)] if os.path.isfile(raw) else []
+    out: list[str] = []
+
+    def _add(base: str) -> None:
+        try:
+            cand = os.path.abspath(os.path.join(os.path.expanduser(str(base)), raw))
+        except (TypeError, ValueError):
+            return
+        if os.path.isfile(cand) and cand not in out:
+            out.append(cand)
+
+    _add(os.getcwd())
+    search = settlement_roots(workspace_path) if roots is None else list(roots)
+    for root in search:
+        _add(root)
+    return out
+
+
+def _resolve_subject(path: str, workspace_path: Optional[str] = None,
+                     root: Optional[str] = None,
+                     roots: Optional[Iterable[str]] = None) -> Optional[str]:
+    """Absolute on-disk path for a handoff ``subject``, or None when it names no
+    file we can see. ``root``/``roots`` override the declared lane roots;
+    ``subject_path`` is the spelling, not the answer, so a relative one is only
+    "absent" after every declared root has been tried."""
+    if roots is None and root:
+        roots = [root]
+    candidates = _subject_candidates(path, workspace_path, roots)
+    return candidates[0] if candidates else None
+
+
+def _file_sha256(path: str) -> Optional[str]:
+    try:
+        import hashlib
+
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def _classify_settlement(
+    task_id: str, *, settlement: Optional[str], summary: Optional[str],
+    subject: Optional[str], subject_sha256: Optional[str],
+    workspace_path: Optional[str], metadata: Optional[dict] = None,
+    roots: Optional[Iterable[str]] = None,
+) -> dict:
+    """Resolve the machine-readable settlement of a completion handoff.
+
+    Explicit ``settlement`` wins. When omitted it is derived from the handoff's
+    own prose (``settlement_from_prose``): a handoff that says the subject is not
+    in the tree is recorded ``deferred``, never as a green settle. A declared
+    ``landed`` is verified against ``subject``/``subject_sha256`` when given; a
+    contradiction raises :class:`SettlementError`, and a subject that resolves
+    nowhere downgrades the claim to ``deferred`` (never the other way round).
+
+    A RELATIVE subject is resolved against the declared lane roots
+    (:func:`settlement_roots`) — the tree the work landed in — and recorded as
+    the ABSOLUTE path it resolved to, so a later reader does not need the root
+    again and a tree-relative spelling is never read as "absent" (t_dc72161c).
+    When the spelling resolves under several roots with different bytes and the
+    handoff named no sha to choose, the claim is recorded ``deferred`` with
+    ``subject_ambiguous``: fail closed rather than verify against the wrong tree.
+
+    Returns ``{settlement, source, subject_path, subject_sha256, subject_state,
+    subject_root}`` where ``source`` is ``declared`` | ``prose`` | ``default`` |
+    ``subject_absent`` | ``subject_ambiguous`` | ``review_inherited``.
+    """
+    if settlement is not None:
+        settlement = str(settlement).strip().lower()
+        if settlement not in VALID_SETTLEMENTS:
+            raise ValueError(
+                f"settlement must be one of {list(VALID_SETTLEMENTS)} (got {settlement!r})"
+            )
+    subject = (str(subject).strip() or None) if subject is not None else None
+    if subject is None and isinstance(metadata, dict):
+        # A single declared artifact IS the subject: it was already required to
+        # exist at completion, so it is the natural thing to verify.
+        arts = metadata.get("artifacts")
+        if isinstance(arts, (list, tuple)) and len(arts) == 1 and isinstance(arts[0], str):
+            subject = arts[0].strip() or None
+    sha_claim = (str(subject_sha256).strip().lower() or None) if subject_sha256 else None
+    if sha_claim is not None and not re.fullmatch(r"[0-9a-f]{8,64}", sha_claim):
+        raise ValueError(
+            f"subject_sha256 must be 8-64 lowercase hex chars (got {subject_sha256!r})"
+        )
+
+    declared_roots = settlement_roots(workspace_path, extra=roots)
+    candidates = _subject_candidates(subject, workspace_path, declared_roots) if subject else []
+    resolved = None
+    ambiguous = False
+    if len(candidates) == 1:
+        resolved = candidates[0]
+    elif candidates:
+        # Identical bytes under several roots are not an ambiguity; different
+        # bytes are, unless the handoff's own sha picks one of them.
+        if sha_claim:
+            matches = [c for c in candidates if (_file_sha256(c) or "").startswith(sha_claim)]
+            if matches:
+                resolved = matches[0]
+            else:
+                ambiguous = True
+        else:
+            if len({_file_sha256(c) for c in candidates}) == 1:
+                resolved = candidates[0]
+            else:
+                ambiguous = True
+    state = (
+        SUBJECT_PRESENT if resolved
+        else SUBJECT_AMBIGUOUS if ambiguous
+        else SUBJECT_ABSENT if subject
+        else SUBJECT_NONE
+    )
+    subject_root = None
+    if resolved:
+        for root in declared_roots:
+            if os.path.realpath(resolved).startswith(os.path.realpath(root) + os.sep):
+                subject_root = root
+                break
+    if resolved and sha_claim:
+        actual = _file_sha256(resolved)
+        if actual is None or not actual.startswith(sha_claim):
+            raise SettlementError(
+                task_id,
+                f"{subject} resolves to {resolved} with sha256 "
+                f"{(actual or 'unreadable')[:16]}…, not {sha_claim}",
+            )
+
+    source = "declared"
+    if settlement is None:
+        settlement = settlement_from_prose(summary) or "landed"
+        source = "prose" if settlement == "deferred" else "default"
+    if settlement == "landed" and state == SUBJECT_ABSENT:
+        # The one contradiction a handoff cannot talk its way out of: it says
+        # landed and names bytes that are not there. Record the deferral the
+        # evidence supports instead of refusing (the bytes may land later).
+        settlement, source = "deferred", "subject_absent"
+    elif settlement == "landed" and state == SUBJECT_AMBIGUOUS:
+        # Several trees hold that rel with different bytes and no sha was named.
+        # Landing against whichever one sorted first would be a guess.
+        settlement, source = "deferred", "subject_ambiguous"
+    if settlement == "deferred" and subject is None:
+        # A deferral names what it is deferring: keep the subject the prose
+        # names so a later query can re-measure it, even when the caller passed
+        # none. Landed claims are never re-pointed this way (a passing mention
+        # of an already-cleaned scratch path must not downgrade a real landing).
+        inferred = subject_from_prose(summary, roots=declared_roots)
+        if inferred:
+            subject = inferred
+            inferred_cands = _subject_candidates(inferred, workspace_path, declared_roots)
+            state = SUBJECT_PRESENT if inferred_cands else SUBJECT_ABSENT
+            if inferred_cands:
+                resolved = inferred_cands[0]
+    if resolved and subject and not os.path.isabs(os.path.expanduser(subject)):
+        # Record the answer, not the spelling: every later reader (and the
+        # reconcile) then measures the file without needing the root again.
+        subject = resolved
+    return {
+        "settlement": settlement,
+        "source": source,
+        "subject_path": subject,
+        "subject_sha256": sha_claim,
+        "subject_state": state,
+        "subject_root": subject_root,
+    }
+
 
 def normalize_reasoning_effort(effort: Optional[str]) -> Optional[str]:
     """``VALID_REASONING_EFFORTS`` or ``"none"`` (thinking off), case-insensitive;
@@ -235,7 +598,7 @@ def notify_task_updated(
 # DispatchResult counters whose non-zero value means the tick did something.
 _TICK_ACTIVITY_FIELDS = (
     "spawned", "reclaimed", "promoted", "reconciled_orphans", "reaped_terminal_workers", "crashed", "stale",
-    "timed_out", "auto_blocked", "rate_limited", "auto_assigned_default",
+    "timed_out", "auto_blocked", "rate_limited", "owner_interrupted", "auto_assigned_default",
     "respawn_guarded", "skipped_per_profile_capped", "skipped_unassigned",
     "skipped_nonspawnable",
 )
@@ -640,6 +1003,14 @@ class Task:
     block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
     completion_contract: Optional[str] = None
     scheduled_until: Optional[int] = None    # epoch wake deadline of a ``scheduled`` park
+    # Settlement of the closing handoff (see VALID_SETTLEMENTS): 'landed' = the
+    # subject was verified on disk, 'deferred' = recorded but not in the tree yet,
+    # NULL = a pre-settlement row. ``subject_state`` is 'present'|'absent'|
+    # 'no_subject' as measured at completion time.
+    settlement: Optional[str] = None
+    subject_path: Optional[str] = None
+    subject_sha256: Optional[str] = None
+    subject_state: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Task:
@@ -672,6 +1043,7 @@ _TASK_OPTIONAL_COLUMNS = (
     "branch_name", "project_id", "tenant", "result", "idempotency_key", "worker_pid",
     "max_runtime_seconds", "current_run_id", "workflow_template_id",
     "current_step_key", "max_retries", "session_id", "completion_contract",
+    "settlement", "subject_path", "subject_sha256", "subject_state",
 )
 # Text columns where "" is stored/read as "not set".
 _TASK_EMPTY_IS_NULL_COLUMNS = (
@@ -880,7 +1252,15 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- Wake deadline (epoch) set by ``schedule_task`` from ``--until`` / a
     -- SCHEDULED_UNTIL marker; the dispatcher tick wakes due parks. NULL =
     -- event-park, woken only by unblock.
-    scheduled_until      INTEGER
+    scheduled_until      INTEGER,
+    -- Settlement of the closing handoff (see VALID_SETTLEMENTS): 'landed' = the
+    -- subject was verified on disk, 'deferred' = recorded but not in the tree yet,
+    -- NULL = a pre-settlement row. ``subject_state`` is 'present'|'absent'|
+    -- 'no_subject' as measured at completion time.
+    settlement           TEXT,
+    subject_path         TEXT,
+    subject_sha256       TEXT,
+    subject_state        TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -927,6 +1307,12 @@ CREATE TABLE IF NOT EXISTS task_runs (
     -- worker_pid after the run ends so a worker that outlives its terminal transition can
     -- still be found and reaped; NULL = legacy row, never signalled.
     worker_started_at   INTEGER,
+    -- When ``reap_terminal_workers`` finished with this run's worker (ended it, or found the pid
+    -- gone). The pid + fingerprint above are RETAINED, never cleared: ``gateway.session_kanban``
+    -- ``_watch_submitter`` reads ``worker_pid`` and exits its bound interpreter when that worker is
+    -- dead, while NULL reads as "the dispatcher has not recorded a pid yet" (blind, not dead). This
+    -- column is the reaper's idempotency key, not a liveness signal. NULL = not yet reaped.
+    worker_reaped_at    INTEGER,
     max_runtime_seconds INTEGER,
     last_heartbeat_at   INTEGER,
     started_at          INTEGER NOT NULL,
@@ -936,6 +1322,8 @@ CREATE TABLE IF NOT EXISTS task_runs (
     --          gave_up | reclaimed | (null while still running)
     summary             TEXT,
     metadata            TEXT,
+    -- Settlement recorded on the closing run (see VALID_SETTLEMENTS).
+    settlement          TEXT,
     error               TEXT
 );
 
@@ -1366,6 +1754,14 @@ def _inherit_notify_subs(
 def get_task(conn: sqlite3.Connection, task_id: str) -> Optional[Task]:
     row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
     return Task.from_row(row) if row else None
+
+
+def _task_workspace_path(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """The card's workspace directory, expanded, or None. Used to resolve a
+    relative handoff ``subject`` against the tree the worker actually wrote in."""
+    row = conn.execute("SELECT workspace_path FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    path = row["workspace_path"] if row else None
+    return str(os.path.expanduser(path)) if path else None
 
 
 # Canonical sort-order mappings for ``hermes kanban list --sort``.
@@ -1821,9 +2217,13 @@ def _append_event(
 def _end_run(
     conn: sqlite3.Connection, task_id: str, *, outcome: str, summary: Optional[str] = None,
     error: Optional[str] = None, metadata: Optional[dict] = None, status: Optional[str] = None,
+    settlement: Optional[str] = None,
 ) -> Optional[int]:
     """Close the active run (``status`` defaults to ``outcome``) and clear
     ``current_run_id``; None when no run was active (never-claimed task).
+
+    ``settlement`` records the handoff's machine-readable settlement on the run
+    (``landed`` | ``deferred``, see ``VALID_SETTLEMENTS``).
 
     ``worker_pid`` / ``worker_started_at`` / ``claim_lock`` stay on the closed
     row: they are the only evidence left of the OS process once the task row
@@ -1841,12 +2241,14 @@ def _end_run(
                summary       = ?,
                error         = ?,
                metadata      = ?,
+               settlement    = ?,
                ended_at      = ?,
                claim_expires = NULL
          WHERE id = ?
            AND ended_at IS NULL
         """,
-        (status or outcome, outcome, summary, error, _json_or_null(metadata), now, run_id),
+        (status or outcome, outcome, summary, error, _json_or_null(metadata),
+         settlement, now, run_id),
     )
     conn.execute("UPDATE tasks SET current_run_id = NULL WHERE id = ?", (task_id,))
     return run_id
@@ -1887,23 +2289,25 @@ _UNSET: Any = object()
 def _end_or_synthesize_run(
     conn: sqlite3.Connection, task_id: str, *, outcome: str, status: str,
     summary: Optional[str] = None, metadata: Optional[dict] = None, synthesize: bool,
-    profile: Any = _UNSET,
+    profile: Any = _UNSET, settlement: Optional[str] = None,
 ) -> Optional[int]:
     """:func:`_end_run`; when no run was active and ``synthesize`` holds, record a
     zero-duration run instead so the handoff fields survive in attempt history.
     ``profile`` overrides the profile read off the task row for the synthesized
     run — transitions that reassign the task (e.g. review handoff) pass the
     acting profile captured before the rewrite."""
-    run_id = _end_run(conn, task_id, outcome=outcome, status=status, summary=summary, metadata=metadata)
+    run_id = _end_run(conn, task_id, outcome=outcome, status=status, summary=summary,
+                      metadata=metadata, settlement=settlement)
     if run_id is None and synthesize:
-        run_id = _synthesize_ended_run(conn, task_id, outcome=outcome, summary=summary, metadata=metadata, profile=profile)
+        run_id = _synthesize_ended_run(conn, task_id, outcome=outcome, summary=summary,
+                                       metadata=metadata, profile=profile, settlement=settlement)
     return run_id
 
 
 def _synthesize_ended_run(
     conn: sqlite3.Connection, task_id: str, *, outcome: str, summary: Optional[str] = None,
     error: Optional[str] = None, metadata: Optional[dict] = None,
-    profile: Any = _UNSET,
+    profile: Any = _UNSET, settlement: Optional[str] = None,
 ) -> int:
     """Zero-duration closed run for a terminal transition on a never-claimed
     task, so the handoff fields aren't silently dropped (``_end_run`` is a
@@ -1925,12 +2329,13 @@ def _synthesize_ended_run(
         INSERT INTO task_runs (
             task_id, profile, step_key,
             status, outcome,
-            summary, error, metadata,
+            summary, error, metadata, settlement,
             started_at, ended_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
-            task_id, profile, step_key, outcome, outcome, summary, error, _json_or_null(metadata),
+            task_id, profile, step_key, outcome, outcome, summary, error,
+            _json_or_null(metadata), settlement,
             now, now,
         ),
     )
@@ -2380,11 +2785,15 @@ def release_stale_claims(
         # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``):
         # the run ended without a verdict, so it counts toward the breaker and a
         # trip flips the task to ``blocked`` + ``gave_up`` on top of ``reclaimed``.
+        # Exception: a reclaim whose text names a HOST failure (owner handshake silence, gateway
+        # drain, lost managed worker) is booked as infrastructure — it spends no strike (2026-11-11:
+        # one hello-timeout reclaim plus one owner-silent crash gave up a healthy card).
         _record_task_failure(
             conn, row["id"], error,
             outcome="reclaimed", failure_limit=failure_limit,
             release_claim=False, end_run=False,
             event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
+            infrastructure=_infrastructure_verdict(conn, row["id"], error),
         )
         # Post-commit observer; every non-reclaim branch ``continue``d above.
         if _kanban_observer_consumed("on_kanban_worker_stale_claim"):
@@ -2609,6 +3018,8 @@ def complete_task(
     summary: Optional[str] = None, metadata: Optional[dict] = None,
     created_cards: Optional[Iterable[str]] = None, expected_run_id: Optional[int] = None,
     fire_lifecycle_hook: bool = True, force: bool = False,
+    settlement: Optional[str] = None, subject: Optional[str] = None,
+    subject_sha256: Optional[str] = None,
 ) -> bool:
     """``running|ready|blocked|review -> done``; records ``result``.
 
@@ -2626,6 +3037,15 @@ def complete_task(
     or ``summary``, or a stripped result already stored on the card. Empty or
     whitespace-only evidence raises :class:`EmptyCompletionError` after an
     auditable event. Approving a card out of ``review`` stays exempt.
+
+    ``settlement`` makes the handoff's meaning machine-readable (see
+    ``VALID_SETTLEMENTS``): ``landed`` (the subject is on disk) or ``deferred``
+    (recorded, nothing written yet). Omitted, it is derived from the handoff's
+    own prose, and a ``landed`` claim naming an absent ``subject`` is recorded
+    ``deferred`` instead. A ``subject`` whose sha256 contradicts
+    ``subject_sha256`` raises :class:`SettlementError` before anything is
+    written. Approving a review handoff inherits the implementer's deferred
+    settlement when the approval adds no settlement of its own.
     """
     now = int(time.time())
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
@@ -2638,6 +3058,11 @@ def complete_task(
         conn, task_id, metadata, summary=summary, result=result,
     )
     handoff_summary = summary if summary is not None else result
+    settle = _classify_settlement(
+        task_id, settlement=settlement, summary=handoff_summary, subject=subject,
+        subject_sha256=subject_sha256,
+        workspace_path=(_task_workspace_path(conn, task_id)), metadata=metadata,
+    )
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata)
     if acceptance is False:
         return False
@@ -2649,10 +3074,27 @@ def complete_task(
         if acceptance is not None and not record_acceptance(conn, task_id, acceptance):
             return False
         trow = conn.execute(
-            "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
+            "SELECT status, claim_lock, worker_pid, worker_started_at, "
+            "settlement, subject_path, subject_sha256, subject_state "
+            "FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         prior_status = trow["status"] if trow else None
+        # Approving out of review: the implementer's deferral must not be
+        # overwritten by the reviewer's bare approval (which carries no claim at
+        # all). An explicit/derived settlement on THIS handoff still wins.
+        if (
+            prior_status == "review"
+            and settlement is None
+            and settle["source"] == "default"
+            and trow and trow["settlement"] == "deferred"
+        ):
+            settle = {
+                "settlement": "deferred", "source": "review_inherited",
+                "subject_path": trow["subject_path"],
+                "subject_sha256": trow["subject_sha256"],
+                "subject_state": trow["subject_state"],
+            }
         # Refuse to close a LIVE worker's run without proof of ownership
         # (expected_run_id) or an explicit human override (force=True); see
         # _claim_is_live for what "live" means.
@@ -2667,11 +3109,18 @@ def complete_task(
                        claim_expires= NULL,
                        worker_pid   = NULL,
                        block_kind   = NULL,
-                       block_recurrences = 0
+                       block_recurrences = 0,
+                       settlement   = ?,
+                       subject_path = ?,
+                       subject_sha256 = ?,
+                       subject_state = ?
                  WHERE id = ?
                    AND status IN ('running', 'ready', 'blocked', 'review')
                 """
-        params: tuple = (result, now, task_id)
+        params: tuple = (
+            result, now, settle["settlement"], settle["subject_path"],
+            settle["subject_sha256"], settle["subject_state"], task_id,
+        )
         if expected_run_id is not None:
             sql += " AND current_run_id = ?"
             params = (*params, int(expected_run_id))
@@ -2681,7 +3130,7 @@ def complete_task(
             _stage_completion_artifacts(conn, task_id, metadata, now)
         run_id = _end_run(
             conn, task_id, outcome="completed", status="done", summary=handoff_summary,
-            metadata=metadata,
+            metadata=metadata, settlement=settle["settlement"],
         )
         # Never-claimed task: synthesize a run so the handoff fields survive.
         if run_id is None and (summary or metadata or result or prior_status == "review"):
@@ -2690,14 +3139,16 @@ def complete_task(
                 synth_summary = _REVIEW_APPROVED_NOTE
                 synth_metadata = {"source_status": "review", "approval": "manual"}
             run_id = _synthesize_ended_run(
-                conn, task_id, outcome="completed", summary=synth_summary, metadata=synth_metadata,
+                conn, task_id, outcome="completed", summary=synth_summary,
+                metadata=synth_metadata, settlement=settle["settlement"],
             )
         event_summary = handoff_summary
         if prior_status == "review" and not event_summary:
             event_summary = _REVIEW_APPROVED_NOTE
         _append_event(
             conn, task_id, "completed",
-            _completed_event_payload(result, event_summary, verified_cards, metadata),
+            _completed_event_payload(result, event_summary, verified_cards, metadata,
+                                     settlement=settle),
             run_id=run_id,
         )
     _flag_phantom_prose_refs(conn, task_id, run_id, summary, result, verified_cards)
@@ -2804,6 +3255,7 @@ def _cleaned_artifact_paths(metadata: Any) -> list[str]:
 
 def _completed_event_payload(
     result: Optional[str], event_summary: Optional[str], verified_cards: list[str], metadata: Any,
+    *, settlement: Optional[dict] = None,
 ) -> dict:
     """``completed`` event payload: first summary line (400 chars) so gateway
     notifiers / dashboard WS render without a second round-trip; verified
@@ -2820,6 +3272,14 @@ def _completed_event_payload(
     }
     if verified_cards:
         payload["verified_cards"] = verified_cards
+    if settlement:
+        # Machine-readable meaning of this green: a deferral recorded as a
+        # completion must never be indistinguishable from a verified landing.
+        payload["settlement"] = settlement.get("settlement")
+        payload["settlement_source"] = settlement.get("source")
+        if settlement.get("subject_path"):
+            payload["subject_path"] = settlement["subject_path"]
+            payload["subject_state"] = settlement.get("subject_state")
     if isinstance(metadata, dict):
         cleaned = _cleaned_artifact_paths(metadata)
         if cleaned:
@@ -3227,6 +3687,8 @@ def request_review(
     conn: sqlite3.Connection, task_id: str, *, summary: Optional[str] = None,
     metadata: Optional[dict] = None, reviewer: Optional[str] = None,
     expected_run_id: Optional[int] = None, force: bool = False, with_reason: bool = False,
+    settlement: Optional[str] = None, subject: Optional[str] = None,
+    subject_sha256: Optional[str] = None,
 ):
     """``running``/``ready`` -> ``review``; never touches block recurrence accounting.
 
@@ -3235,6 +3697,11 @@ def request_review(
     re-review defaults to the latest ``changes_requested`` provenance. A live
     claim is only cleared with proof of ownership (``expected_run_id``) or
     ``force=True``. Returns ``bool``, or ``(ok, reason)`` with ``with_reason``.
+
+    ``settlement`` / ``subject`` / ``subject_sha256`` are recorded the same way
+    as on a completion (see :func:`complete_task`): a review handoff that says
+    the bytes are not in the tree is recorded ``deferred``, and a declared
+    ``landed`` claim is checked against the named subject.
 
     ``metadata["artifacts"]`` names the handoff's deliverable
     files; a review handoff is the last implementer transition, and the
@@ -3255,6 +3722,11 @@ def request_review(
     # must be durable BEFORE anything can clean the scratch workspace up: for a
     # review-bound card the reviewer's completion is the cleanup trigger.
     metadata = _merge_completion_prose_artifacts(conn, task_id, metadata, summary=summary, result=None)
+    settle = _classify_settlement(
+        task_id, settlement=settlement, summary=summary, subject=subject,
+        subject_sha256=subject_sha256,
+        workspace_path=_task_workspace_path(conn, task_id), metadata=metadata,
+    )
     now = int(time.time())
     # Staged copies live outside the txn: a rollback after staging must not
     # leave orphans that make the retry stage ``name_1.ext`` beside them.
@@ -3316,12 +3788,19 @@ def request_review(
                    SET status        = 'review',
                        claim_lock    = NULL,
                        claim_expires = NULL,
-                       worker_pid    = NULL
+                       worker_pid    = NULL,
+                       settlement    = ?,
+                       subject_path  = ?,
+                       subject_sha256 = ?,
+                       subject_state = ?
                 """ + assignee_sql + """
                  WHERE id = ?
                    AND status IN ('running', 'ready')
                 """ + run_guard,
-                params,
+                (*(
+                    settle["settlement"], settle["subject_path"],
+                    settle["subject_sha256"], settle["subject_state"],
+                ), *params),
             )
             if cur.rowcount != 1:
                 return _ret(
@@ -3334,12 +3813,14 @@ def request_review(
             run_id = _end_or_synthesize_run(
                 conn, task_id, outcome="review_requested", status="review",
                 summary=summary, metadata=metadata, synthesize=bool(summary or metadata),
-                profile=implementer,
+                profile=implementer, settlement=settle["settlement"],
             )
             payload: dict = {
                 "summary": _first_line(summary, 400) or None,
                 "implementer": implementer,
                 "reviewer": reviewer,
+                "settlement": settle["settlement"],
+                "settlement_source": settle["source"],
             }
             staged = _cleaned_artifact_paths(metadata)
             if staged:
@@ -4161,6 +4642,7 @@ from hermes_cli.kanban_db_dispatch import (
     DispatchResult,
     _clear_failure_counter,
     _defer_reclaim_for_live_worker,
+    _infrastructure_verdict,
     _pid_alive,
     _record_task_failure,
     _terminate_reclaimed_worker,

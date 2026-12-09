@@ -54,6 +54,150 @@ TERMINAL_WORKER_REAP_GRACE_SECONDS = 120
 # ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS``.
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 
+# ---------------------------------------------------------------------------
+# Host/infrastructure failures (not the card's fault)
+# ---------------------------------------------------------------------------
+
+# A card's attempt can die because the HOST could not run it, not because the card is bad. Measured
+# 2026-11-11 on the ps5 board: `spawn_failed` on a missing user D-Bus / systemd scope, then three
+# cards crashed with "Kanban owner refused: Kanban owner silent for 180s: TimeoutError" and
+# "Gateway draining: update_paused" while the gateway thrashed its Discord/HA adapters. Two crash
+# strikes (`effective_limit: 2`) turned each card into `gave_up` and the lane sat dead for ~6 h with
+# nothing wrong on the console. These strings name the host conditions, so an attempt that failed on
+# one of them must not spend the card's retry budget (same rule as #114720's spawn refusal).
+_INFRA_FAILURE_RE = re.compile(
+    r"kanban owner silent for"
+    r"|kanban owner refused"
+    r"|gateway draining"
+    r"|planned gateway restart"
+    r"|owner interrupted this attempt"
+    r"|owner admission settled interrupted"
+    r"|systemd-run --user --scope is unavailable"
+    r"|cannot create restart-safe systemd scope"
+    r"|no reachable user d-bus session"
+    # Hermes's own session-save loss (the English ``session_persistence_failed`` text in
+    # locales/en.yaml). Measured 2026-11-25: 12 workers exited 1 in the same second on DB
+    # contention with 12-24 workers sharing one profile ``state.db``; the loss text reached
+    # ``last_failure_error`` for 26 blocked cards, but the closed set above did not know it, so
+    # the shared fingerprint took the systemic branch and blocked every card stickily at one
+    # strike. These three phrases can never be a card's bug, so they belong here.
+    r"|couldn't save this conversation"
+    r"|drive is out of room"
+    r"|another Hermes process is holding the database",
+    re.IGNORECASE,
+)
+#: Ambiguous on purpose: a managed-worker hello timeout ALSO fires when one card's worker wedges at
+#: startup (bad per-card config, deadlock). It counts as the host's fault only while the host
+#: precondition is actually broken, or a wedged card would retry strike-free forever.
+_INFRA_AMBIGUOUS_RE = re.compile(r"managed[_ ]worker[_ ]hello[_ ]timeout", re.IGNORECASE)
+#: Strike-free retries a card may take back to back before its failures count like its own.
+INFRA_STRIKE_FREE_LIMIT = 3
+
+
+def _scope_precondition_available() -> bool:
+    """Whether a restart-safe ``systemd-run --user --scope`` is usable right now (cached probe).
+
+    v1.0.0 exposes the probe as ``gateway.systemd_scope._systemd_run_user_scope_available``
+    (cached with a TTL, so a host that recovers is re-probed); the fork's public
+    ``restart_safe_scope_available`` is preferred when a later port adds it.
+    """
+    try:
+        from gateway.systemd_scope import restart_safe_scope_available  # type: ignore[attr-defined]
+        return bool(restart_safe_scope_available())
+    except Exception:
+        pass
+    try:
+        from gateway.systemd_scope import _systemd_run_user_scope_available
+        return bool(_systemd_run_user_scope_available())
+    except Exception:
+        return False
+
+
+def _host_precondition_broken() -> bool:
+    """Whether the restart-safe spawn precondition is unavailable right now (cached probe)."""
+    try:
+        from gateway.systemd_scope import _IS_LINUX
+    except Exception:
+        return False
+    if not _IS_LINUX:
+        return False
+    return not _scope_precondition_available()
+
+
+def _infrastructure_failure(text: Optional[str], *, host_broken: Optional[bool] = None) -> bool:
+    """True when ``text`` describes a host failure that says nothing about the card.
+
+    Deliberately a closed set of measured strings: a broad "timeout"/"unavailable" match would
+    absorb genuine worker bugs and make the breaker unreachable. The one ambiguous string (see
+    ``_INFRA_AMBIGUOUS_RE``) needs the host precondition to be down as well.
+    """
+    body = _kb._lossy_text(text or "")
+    if not body:
+        return False
+    if _INFRA_FAILURE_RE.search(body):
+        return True
+    if _INFRA_AMBIGUOUS_RE.search(body):
+        return _host_precondition_broken() if host_broken is None else bool(host_broken)
+    return False
+
+
+def _strike_free_exhausted(conn: sqlite3.Connection, task_id: str, limit: int = INFRA_STRIKE_FREE_LIMIT,
+                           *, pending_infrastructure: bool = False) -> bool:
+    """True when *task_id* already took *limit* strike-free retries back to back.
+
+    The current attempt's ``crashed`` event is already written when its failure is accounted, so
+    the window is ``limit + 1``: *limit* free retries, then the next one is charged like the
+    card's own. Without this a card whose worker wedges at startup (a host-flavoured failure
+    text, but its own bug) reclaims on every tick and never trips the breaker — a spawn-budget sink.
+
+    ``pending_infrastructure``: the current event is *shaped* like a strike-free one but its
+    verdict is only being decided now (the silent-burst branch, which stamps the event AFTER the
+    count). Read the window as if it carried the flag, without writing it: the previous ``limit``
+    events must all be strike-free. The text-matched paths already stamp their event in the
+    reclaim sweep, so they pass the default and the window keeps its ``limit + 1`` shape.
+
+    A PLANNED restart never exhausts it: the host will restart again on its own timer, no number
+    of retries changes that, and charging the card would convert `hermes update` into a slow
+    `gave_up` for whichever cards were unlucky enough to be in flight (``planned_restart_loss``).
+    """
+    from hermes_cli.kanban_owner_recovery import planned_restart_loss
+    rows = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind IN ('crashed', 'reclaimed') "
+        "ORDER BY id DESC LIMIT ?",
+        (task_id, int(limit) + 1),
+    ).fetchall()
+    if pending_infrastructure:
+        rows = rows[1:]          # the newest is the current attempt; count it as strike-free
+        need = int(limit)
+    else:
+        need = int(limit) + 1
+    if len(rows) < need:
+        return False
+    for row in rows:
+        data = _kb._json_or(row["payload"], {})
+        if not (isinstance(data, dict) and data.get("infrastructure")):
+            return False
+        if planned_restart_loss(data.get("worker_lost")):
+            return False
+    return True
+
+
+def _infrastructure_verdict(conn: sqlite3.Connection, task_id: str, text: Optional[str], *,
+                            host_broken: Optional[bool] = None) -> bool:
+    """Host-failure verdict for *task_id*, capped so one card cannot retry strike-free forever."""
+    from hermes_cli.kanban_owner_recovery import (_latest_run_event, owner_attempt_interrupted,
+                                                 planned_restart_loss)
+    if planned_restart_loss(_latest_run_event(conn, task_id, "worker_lost")):
+        return True
+    # The owner settled this run's admission ``interrupted``: it stopped the attempt itself and no
+    # verdict about the card was reached. Never charged, and never capped — a retry budget cannot
+    # help a host that keeps interrupting, and charging the card is the fault this rule exists for.
+    if owner_attempt_interrupted(conn, task_id):
+        return True
+    if not _infrastructure_failure(text, host_broken=host_broken):
+        return False
+    return not _strike_free_exhausted(conn, task_id)
+
 
 @dataclass
 class DispatchResult:
@@ -104,6 +248,12 @@ class DispatchResult:
     """Task ids whose workers exceeded ``max_runtime_seconds``."""
     stale: list[str] = field(default_factory=list)
     """Task ids reclaimed for no heartbeat within ``dispatch_stale_timeout_seconds``."""
+    infrastructure_reopened: list[str] = field(default_factory=list)
+    """Task ids re-opened this tick because their give-up was a HOST failure and the
+    host probes healthy again (``reopen_infrastructure_gave_ups``)."""
+    silent_burst_reclassified: list[str] = field(default_factory=list)
+    """Task ids whose OLD sticky give-up was recomputed as a silent cross-lane host burst and
+    re-opened (``reclassify_silent_burst_gave_ups``, <= ``INFRA_REOPEN_PER_TICK`` per tick)."""
     respawn_guarded: list[tuple[str, str]] = field(default_factory=list)
     """``(task_id, reason)`` skipped by the respawn guard: ``"blocker_auth"``
     (quota/auth error — also auto-blocked), ``"recent_success"`` (completed run
@@ -112,6 +262,10 @@ class DispatchResult:
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
     a failure — a long quota window must never trip the circuit breaker."""
+    owner_interrupted: list[str] = field(default_factory=list)
+    """Task ids whose attempt the profile OWNER settled ``interrupted`` before the card was read
+    (a drain, a restart's boot recovery, a Stop). Requeued with the reason on ``last_failure_error``
+    and NO attempt charged: the lane must never read these as crashes of the card."""
     skipped_locked: bool = False
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
@@ -472,15 +626,23 @@ def reap_terminal_workers(conn: sqlite3.Connection, *, signal_fn=None) -> list[s
     fds open and no ``running``-only sweep can see it once ``tasks.worker_pid`` is
     cleared. Keys on the closed ``task_runs`` row's retained pid + spawn
     fingerprint: a legacy row (NULL fingerprint) or a recycled PID is never
-    signalled; a pid that is simply gone just has its evidence cleared. A run
+    signalled; a pid that is simply gone is marked reaped without a signal. A run
     that ended less than ``TERMINAL_WORKER_REAP_GRACE_SECONDS`` ago is left
     alone so a worker still finalising after its own transition is not killed.
     One row's failure (signal, /proc probe) is logged and skips only that row.
-    Returns the task ids whose worker was terminated."""
+    Returns the task ids whose worker was terminated.
+
+    The retained pid is NEVER cleared: it is the one handle a bound interpreter
+    can still observe dying (``gateway.session_kanban._watch_submitter`` exits on
+    a dead ``worker_pid`` and reads NULL as "not recorded yet"), so a reap that
+    wiped it disarmed the lifecycle tie instead of ending the attempt. The
+    ``worker_reaped_at`` marker, not a NULL pid, is what makes this sweep
+    idempotent — a reaped row keeps its evidence and is not scanned again."""
     rows = conn.execute(
         "SELECT id, task_id, worker_pid, worker_started_at, claim_lock FROM task_runs "
         "WHERE ended_at IS NOT NULL AND ended_at <= ? "
-        "AND worker_pid IS NOT NULL AND worker_started_at IS NOT NULL",
+        "AND worker_pid IS NOT NULL AND worker_started_at IS NOT NULL "
+        "AND worker_reaped_at IS NULL",
         (int(time.time()) - TERMINAL_WORKER_REAP_GRACE_SECONDS,),
     ).fetchall()
     host_prefix = _kb._host_prefix()
@@ -497,11 +659,19 @@ def reap_terminal_workers(conn: sqlite3.Connection, *, signal_fn=None) -> list[s
 
 
 def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: list[str]) -> None:
+    """Close out one terminal run's retained worker handle.
+
+    Marks the row reaped; it does NOT clear ``worker_pid`` / ``worker_started_at``.
+    Those columns are the bound interpreter's life tie (see
+    :func:`reap_terminal_workers`), so clearing them here would leave a survivor
+    with nothing to notice — the defect that let an interpreter publish 772 s
+    after its run was recorded done (#111791 follow-up).
+    """
     pid, fingerprint = int(row["worker_pid"]), row["worker_started_at"]
     if pid == os.getpid() or not str(row["claim_lock"] or "").startswith(host_prefix):
         return
     if fingerprint == UNVERIFIED_WORKER_FINGERPRINT and _kb._pid_alive(pid):
-        return  # unproven identity: never signalled; its evidence is cleared once the pid is gone
+        return  # unproven identity: never signalled; the row is marked reaped once the pid is gone
     alive = _worker_alive(pid, fingerprint)
     termination = None
     if alive:
@@ -511,9 +681,9 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
             return  # still alive: try again next tick
     with _kb.write_txn(conn):
         conn.execute(
-            "UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL "
-            "WHERE id = ? AND worker_pid = ? AND worker_started_at = ?",
-            (row["id"], pid, fingerprint),
+            "UPDATE task_runs SET worker_reaped_at = ? "
+            "WHERE id = ? AND worker_pid = ? AND worker_started_at = ? AND worker_reaped_at IS NULL",
+            (int(time.time()), row["id"], pid, fingerprint),
         )
         if alive:
             _kb._append_event(
@@ -1005,6 +1175,38 @@ def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
     return " ".join(lines)[-400:]
 
 
+#: The CLI's session banner is all a worker killed in the handshake ever prints: it names the
+#: session, not the work, so it is not evidence about the card. A worker that re-ran inside the
+#: same log can leave SEVERAL banners behind (measured 2026-11-25: three, one per attempt), and
+#: `_worker_final_output` joins them into one line with spaces — so the test is "nothing but
+#: banners", not "exactly one banner".
+_WORKER_SESSION_BANNER_RE = re.compile(r"(?i)session:\s*\S+")
+
+
+def _silent_crash(error_text: str) -> bool:
+    """True when a dead worker left no output of its own — silence is the HOST's shape.
+
+    A worker the host killed (memory pressure, a dying interpreter, the slice's OOM sweep) never
+    prints: its log holds the ``Session: <id>`` banner and the exit trailer, and
+    ``worker_result.last_output`` is "". Measured 2026-11-25 on the 12:37:45 wave: two cards on
+    two lanes, each a 107-byte log with ``last_output == ""``, both completed on their first
+    allowed run after being booked as card bugs. A crash that quotes real output is a card-level
+    symptom and must stay chargeable.
+
+    ``error_text`` is the dead worker's error: our own head, then ``WORKER_OUTPUT_SEP`` and the
+    worker's last output when ``_worker_final_output`` found any.
+    """
+    _head, sep, output = (error_text or "").partition(WORKER_OUTPUT_SEP)
+    if not sep:
+        return True
+    text = output.strip()
+    if len(text) >= 2 and text[0] in "'\"" and text[-1] == text[0]:
+        text = text[1:-1].strip()
+    if not text:
+        return True
+    return not _WORKER_SESSION_BANNER_RE.sub("", text).strip()
+
+
 @dataclass
 class _DeadWorker:
     """How ``detect_crashed_workers`` should book one dead worker."""
@@ -1019,12 +1221,24 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    infrastructure: bool = False
+    """The host could not run the attempt (owner handshake silence, gateway drain, no
+    systemd scope). Set by ``_reclaim_dead_workers`` and stamped into the ``crashed``
+    event payload so the board and the keeper can see a host outage as such."""
+    owner_interrupted: bool = False
+    """The OWNER settled this run's admission ``interrupted``: it stopped the attempt itself
+    (drain/restart/Stop) before the card was read. No verdict about the card was reached, so the
+    booking is ``interrupted`` (a run outcome of ``reclaimed``), never ``crashed``, and
+    ``_account_crashes`` must not charge an attempt for it."""
 
     @property
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
-        # doesn't show a phantom crash for a quota wall.
-        return "rate_limited" if self.rate_limited else "crashed"
+        # doesn't show a phantom crash for a quota wall; an attempt the owner interrupted
+        # itself is ``reclaimed`` (no verdict), so the lane never reads it as a card crash.
+        if self.rate_limited:
+            return "rate_limited"
+        return "reclaimed" if self.owner_interrupted else "crashed"
 
 
 def _classify_dead_worker(
@@ -1123,12 +1337,78 @@ class _CrashSweep:
 
     crashed: list[str] = field(default_factory=list)
     rate_limited: list[str] = field(default_factory=list)
+    # Runs whose own owner settled the admission ``interrupted``: requeued with no verdict and
+    # no attempt charged. Never mixed into ``crashed``/``crash_details``.
+    owner_interrupted: list[str] = field(default_factory=list)
     # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
     # ``_record_task_failure`` (needs its own write_txn).
     crash_details: list[tuple[str, int, str, _DeadWorker]] = field(default_factory=list)
     # Worker-exit observer payloads, fired only after every reclaim/accounting
     # txn has committed.
     exited_hook_payloads: list[dict] = field(default_factory=list)
+
+
+def _stamp_infrastructure(dead: _DeadWorker) -> bool:
+    """Mark ``dead`` as a host failure when its text SAYS so, for the event that reaches the board.
+
+    The owner's structured loss record outranks the text: ``apply_attempt_note`` stashes it on the
+    booking, and a record naming a planned restart (marker, ``restart_requested``, ``draining``)
+    is a host failure even when the words no longer match ``_INFRA_FAILURE_RE`` — a restart whose
+    drain ends the attempt prints none of the old phrases (2026-11-17).
+    """
+    from hermes_cli.kanban_owner_recovery import planned_restart_loss
+    if not (_infrastructure_failure(dead.error_text)
+            or planned_restart_loss(dead.event_payload.get("worker_lost"))):
+        return False
+    dead.infrastructure = True
+    dead.event_payload["infrastructure"] = True
+    return True
+
+
+def _mark_crash_event_infrastructure(conn: sqlite3.Connection, task_id: str, **extra) -> None:
+    """Record the host verdict on the ``crashed`` event that already reached the board.
+
+    ``_stamp_infrastructure`` decides this in the reclaim sweep for a crash whose TEXT names a host
+    fault. A silent cross-lane burst is only knowable in ``_account_crashes``, once the whole
+    tick's dead set is counted — after the sweep wrote the event. The flag still has to land on
+    that event, not only on the payload ``_record_task_failure`` may emit: ``_strike_free_exhausted``
+    reads the events, and without the flag the strike-free window never advances, so a card in a
+    repeating burst would retry forever.
+    """
+    with _kb.write_txn(conn):
+        row = conn.execute(
+            "SELECT id, payload FROM task_events WHERE task_id = ? AND kind IN ('crashed', 'reclaimed') "
+            "ORDER BY id DESC LIMIT 1", (task_id,),
+        ).fetchone()
+        if row is None:
+            return
+        data = _kb._json_or(row["payload"], {})
+        if not isinstance(data, dict):
+            data = {}
+        data["infrastructure"] = True
+        data.update(extra)
+        conn.execute("UPDATE task_events SET payload = ? WHERE id = ?",
+                     (_kb._json_or_null(data), row["id"]))
+
+
+def _mark_owner_interrupt(dead: _DeadWorker, pid: int) -> None:
+    """Book ``dead`` as the owner's own interrupt: no card verdict, no attempt charged.
+
+    The exit code (130 on a manager's Stop, 1 on a killed interpreter) is a symptom, so the error
+    head says what actually happened and the event kind is ``interrupted`` — the board, the lane's
+    supervisor and the notifier must be able to tell "the lane never started it" from "it crashed".
+    The worker's own last words are kept after the head, as for any other dead worker.
+    """
+    from hermes_cli.kanban_owner_recovery import owner_interrupt_error
+    dead.owner_interrupted = True
+    dead.event_kind = "interrupted"
+    _head, sep, output = dead.error_text.partition(WORKER_OUTPUT_SEP)
+    dead.error_text = owner_interrupt_error(pid, dead.code) + (sep + output if sep else "")
+    dead.event_payload.update({
+        "owner_interrupted": True,
+        "attempt_charged": False,
+        "reason": "owner admission settled interrupted",
+    })
 
 
 def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> _CrashSweep:
@@ -1141,7 +1421,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = _kb._host_prefix()
-        from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked
+        from hermes_cli.kanban_owner_recovery import (apply_attempt_note, managed_run_exit_code,
+                                                      owner_attempt_interrupted, owner_reclaim_blocked)
         for row in rows:
             lock = row["claim_lock"] or ""
             if not lock.startswith(host_prefix):
@@ -1163,6 +1444,18 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
             apply_attempt_note(conn, row["id"], pid, dead)
+            # The OWNER's own ledger outranks the exit code: when it settled this run's admission
+            # ``interrupted`` it stopped the attempt itself (a drain, a restart's boot recovery
+            # settling an unattended kanban admission, a Stop) and the card was never read. That
+            # is not a crash and must charge nothing — 13 of 241 runs in one 4 h window were booked
+            # ``crashed`` on exactly this settlement, each burning an attempt and reading to the
+            # lane as a card defect (2026-11-24).
+            if owner_attempt_interrupted(conn, row["id"]):
+                _mark_owner_interrupt(dead, pid)
+            # Stamp the host-failure verdict on the record that actually reaches the board: the
+            # `crashed` event and the run metadata are written below from `event_payload`, and a
+            # host fault must be visible there (the keeper files its HOST card off this marker).
+            _stamp_infrastructure(dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
@@ -1203,10 +1496,36 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 )
             if dead.rate_limited:
                 sweep.rate_limited.append(row["id"])
+            elif dead.owner_interrupted:
+                # No verdict was reached about the card, so the counter must not move and the
+                # breaker must not see it: _account_crashes never receives this booking.
+                conn.execute(
+                    "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
+                    (dead.error_text[:500], row["id"]),
+                )
+                sweep.owner_interrupted.append(row["id"])
             else:
                 sweep.crashed.append(row["id"])
                 sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
     return sweep
+
+
+def _crash_assignees(conn: sqlite3.Connection, task_ids: list[str]) -> dict[str, Optional[str]]:
+    """``task_id -> assignee`` for one tick's dead cards, in one query (chunked for SQLite's
+    variable limit). The burst rule needs to know whether a fingerprint spans more than one LANE,
+    and ``assignee`` is the only column that answers that: ``claim_lock`` is ``<host>:<pid>``, so
+    every claim on one dispatcher host shares a prefix and "same claim owner" says nothing about
+    the profile that failed.
+    """
+    out: dict[str, Optional[str]] = {}
+    for start in range(0, len(task_ids), 400):
+        chunk = task_ids[start:start + 400]
+        rows = conn.execute(
+            f"SELECT id, assignee FROM tasks WHERE id IN ({','.join('?' * len(chunk))})", chunk
+        ).fetchall()
+        for row in rows:
+            out[row["id"]] = _kb._row_get(row, "assignee")
+    return out
 
 
 def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]:
@@ -1217,12 +1536,24 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     systemic same-error crashes (>= 3 identical fingerprints this tick) and
     terminal provider errors (credential revoked, model gone — a retry cannot
     heal them) trip immediately.
+
+    A systemic burst that is SILENT (no worker output) and CROSS-LANE (>= 2 distinct assignees in
+    this tick) is the HOST's, not a shared card bug: it books infrastructure — strike-free, bounded
+    by ``INFRA_STRIKE_FREE_LIMIT`` per card — instead of tripping at one strike (kanban
+    t_369c5661, measured on the 2026-11-25 12:37:45 wave: two lanes, both cards completed on their
+    first allowed run). One lane's bad model/config stays chargeable: the same silence on a single
+    assignee is equally consistent with that profile's own fault.
     """
     auto_blocked: list[str] = []
     fp_counts: dict[str, int] = {}
     for _, _, _, dead in crash_details:
         fp = _error_fingerprint(dead.error_text)
         fp_counts[fp] = fp_counts.get(fp, 0) + 1
+    fp_assignees: dict[str, set] = {}
+    if len(crash_details) >= 3:
+        assignees = _crash_assignees(conn, [tid for tid, _pid, _claimer, _dead in crash_details])
+        for tid, _pid, _claimer, dead in crash_details:
+            fp_assignees.setdefault(_error_fingerprint(dead.error_text), set()).add(assignees.get(tid))
     for tid, pid, claimer, dead in crash_details:
         error_text = dead.error_text
         if dead.protocol_violation:
@@ -1270,9 +1601,37 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
             )
         else:
-            is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
+            fp = _error_fingerprint(error_text)
+            is_systemic = fp_counts.get(fp, 0) >= 3
             extra = {"pid": pid, "claimer": claimer}
-            if is_systemic:
+            # A host failure (owner handshake silence, gateway drain, no systemd scope) is not the
+            # card's attempt failing: book it as infrastructure so it spends no crash strike and a
+            # lane-wide outage cannot `gave_up` every card in flight (measured 2026-11-11).
+            infrastructure = (
+                bool(getattr(dead, "infrastructure", False)) or _infrastructure_failure(error_text)
+            ) and not _strike_free_exhausted(conn, tid)
+            if not infrastructure and is_systemic and _silent_crash(error_text):
+                lanes = sorted(x for x in fp_assignees.get(fp, set()) if x)
+                if len(lanes) >= 2:
+                    # Silent + cross-lane: the host could not run these attempts. NOT sticky —
+                    # sticky would hold every card at one strike for a fault none of them caused.
+                    is_systemic = False
+                    # `pending_infrastructure`: this branch stamps the event only after the count,
+                    # so the window is read as if the current crash already carried the flag.
+                    infrastructure = not _strike_free_exhausted(
+                        conn, tid, pending_infrastructure=True)
+                    if infrastructure:
+                        extra["silent_burst"] = True
+                        extra["burst_assignees"] = lanes
+                        # The crash path writes no second event (`end_run=False`), so the verdict
+                        # must land on the `crashed` event the sweep already emitted — with the
+                        # lanes, so `kanban show` says which burst this card belonged to.
+                        _mark_crash_event_infrastructure(
+                            conn, tid, silent_burst=True, burst_assignees=lanes)
+            if infrastructure:
+                extra["infrastructure"] = True
+                is_systemic = False        # 3 cards failing on ONE host fault is not 3 card bugs
+            elif is_systemic:
                 # Trips at 1, below any ``failure_limit``: hold it for an operator.
                 extra["sticky"] = True
             tripped = _record_task_failure(
@@ -1283,6 +1642,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 release_claim=False,
                 end_run=False,
                 event_payload_extra=extra,
+                infrastructure=infrastructure,
             )
         if tripped:
             auto_blocked.append(tid)
@@ -1307,6 +1667,7 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     # requeues did NOT count a failure and are NOT crashes.
     detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
     detect_crashed_workers._last_rate_limited = sweep.rate_limited  # type: ignore[attr-defined]
+    detect_crashed_workers._last_owner_interrupted = sweep.owner_interrupted  # type: ignore[attr-defined]
     # Fired only now, after the reclaim txn AND breaker accounting have
     # committed, so subscribers always observe fully durable board state.
     if sweep.exited_hook_payloads and _kb._kanban_observer_consumed("on_kanban_worker_exited"):
@@ -1520,6 +1881,319 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
             "last_failure_error = NULL WHERE id = ?",
             (task_id,),
         )
+
+
+# ---------------------------------------------------------------------------
+# Recovery from an infrastructure give-up
+# ---------------------------------------------------------------------------
+
+#: Let an outage settle before retrying: a card re-opened in the same breath as the fault that
+#: gave it up just re-runs into it.
+INFRA_REOPEN_MIN_AGE_S = 45
+#: Only a FRESH give-up may be undone automatically. An older one has had a human's chance to look
+#: at it and its context has moved on; resurrecting week-old cards after an unrelated host blip is
+#: not recovery (measured 2026-11-12: the ps5 board holds ten blocked cards whose give-up text names
+#: an old owner-silence outage).
+INFRA_REOPEN_MAX_AGE_S = 24 * 3600
+#: Bound one tick's recovery fan-out (a lane-wide outage can leave many cards `gave_up`).
+INFRA_REOPEN_PER_TICK = 3
+
+
+def _board_owner_serving() -> bool:
+    """Whether the profile's board owner is answering (the other half of the recovery probe).
+
+    Inside the gateway this tick IS the owner's event loop, so reaching here proves it is serving.
+    A separate ``hermes kanban dispatch`` process has to ask the gateway's own identity files.
+    A DRAINING owner answers False either way: it is on its way out by itself, and a drain was one
+    of the host faults this recovery exists for — re-opening cards into it just churns them.
+    """
+    try:
+        from hermes_cli.gateway_runtime import discover_gateway_endpoint
+        from hermes_constants import get_default_hermes_root
+        if getattr(discover_gateway_endpoint(get_default_hermes_root(), timeout=1.0), "state", "") == "draining":
+            return False
+    except Exception:
+        pass
+    if os.environ.get("HERMES_SUPERVISED_CHILD") == "1" or os.environ.get("_HERMES_GATEWAY") == "1":
+        return True
+    try:
+        from gateway.status import get_running_pid
+        from hermes_constants import get_default_hermes_root
+        return get_running_pid(Path(get_default_hermes_root()) / "gateway.pid",
+                               cleanup_stale=False) is not None
+    except Exception:
+        return False
+
+
+def _infrastructure_recovered() -> bool:
+    """Both preconditions for retrying a host-failed card: a usable scope, and a live owner."""
+    try:
+        from gateway.systemd_scope import _IS_LINUX
+    except Exception:
+        return False
+    if _IS_LINUX and not _scope_precondition_available():
+        return False
+    return _board_owner_serving()
+
+
+def _gave_up_was_infrastructure(payload, last_failure_error: Optional[str]) -> bool:
+    """Whether a ``gave_up`` payload names a HOST failure rather than the card's own crash."""
+    data = _kb._json_or(payload, {})
+    if not isinstance(data, dict):
+        return False
+    if data.get("infrastructure"):
+        return True
+    return _infrastructure_failure(data.get("error") or last_failure_error)
+
+
+def reopen_infrastructure_gave_ups(
+    conn: sqlite3.Connection, *, probe_fn=None, limit: int = INFRA_REOPEN_PER_TICK,
+    now: Optional[int] = None,
+) -> list[str]:
+    """Re-open cards whose breaker trip was a host fault, once the host is healthy again.
+
+    A ``gave_up`` is normally an operator decision (two real strikes, or a sticky systemic trip) and
+    must stay put. It is NOT a decision when the strikes were the host's: measured 2026-11-11, three
+    ps5 cards gave up on a D-Bus scope refusal plus owner-handshake silence, and because a given-up
+    card also *gates its todo successors* the whole ladder sat dead for ~6 h until a human noticed.
+
+    Only cards whose latest ``gave_up`` names an infrastructure failure are considered; they are
+    re-opened through :func:`hermes_cli.kanban_db.unblock_task`, i.e. exactly an operator unblock
+    (source phase restored, parent re-gating, dangling run closed, retry budget reset), and only
+    after BOTH host preconditions probe green. ``probe_fn`` is a test hook.
+    """
+    now = int(time.time()) if now is None else int(now)
+    rows = conn.execute(
+        "SELECT t.id, t.last_failure_error, e.payload, e.created_at AS gave_up_at "
+        "FROM tasks t JOIN task_events e ON e.task_id = t.id AND e.kind = 'gave_up' "
+        "WHERE t.status = 'blocked' "
+        "  AND e.created_at = (SELECT MAX(e2.created_at) FROM task_events e2 "
+        "                      WHERE e2.task_id = t.id AND e2.kind = 'gave_up') "
+        "  AND NOT EXISTS (SELECT 1 FROM task_links l JOIN tasks p ON p.id = l.parent_id "
+        "                  WHERE l.child_id = t.id AND p.status != 'done') "
+        # The give-up must still be the card's LAST word: a `blocked`/`completed` event after it
+        # is a later decision (the card blocked itself again for its own reason), and undoing that
+        # would overrule a worker or an operator.
+        "  AND NOT EXISTS (SELECT 1 FROM task_events e3 WHERE e3.task_id = t.id "
+        "                  AND e3.kind IN ('blocked', 'completed', 'review_requested') "
+        "                  AND (e3.created_at > e.created_at "
+        "                       OR (e3.created_at = e.created_at AND e3.id > e.id))) "
+        "ORDER BY e.created_at ASC"
+    ).fetchall()
+
+    candidates: list[tuple[str, int]] = []
+    seen: set[str] = set()
+    for row in rows:
+        tid = row["id"]
+        if tid in seen:
+            continue
+        seen.add(tid)
+        gave_up_at = _kb._to_epoch(row["gave_up_at"])
+        if gave_up_at is None or (now - gave_up_at) < INFRA_REOPEN_MIN_AGE_S:
+            continue
+        if (now - gave_up_at) > INFRA_REOPEN_MAX_AGE_S:
+            continue
+        if not _gave_up_was_infrastructure(row["payload"], row["last_failure_error"]):
+            continue
+        candidates.append((tid, gave_up_at))
+    if not candidates:
+        return []
+
+    probe = probe_fn or _infrastructure_recovered
+    if not probe():
+        return []
+
+    reopened: list[str] = []
+    for tid, gave_up_at in candidates[:max(1, int(limit))]:
+        if not _kb.unblock_task(conn, tid):
+            continue
+        with _kb.write_txn(conn):
+            _kb._append_event(
+                conn, tid, "infrastructure_recovered",
+                {"reason": "host recovered", "gave_up_at": gave_up_at,
+                 "probe": "systemd-run --user --scope + board owner"},
+            )
+        _kb._log.warning("kanban dispatcher: re-opened %s — its give-up was a host failure and "
+                         "the host probes healthy again", tid)
+        reopened.append(tid)
+    return reopened
+
+
+#: A silent burst is a burst in TIME: the 2026-11-25 12:37:45 wave lost 11 workers inside 40 s,
+#: the 12:26:13 one 12. Two crashes further apart than this are separate events whatever their text.
+SILENT_BURST_WINDOW_S = 10
+#: Same bar the tick classifier uses: fewer than three identical fingerprints is not a burst.
+SILENT_BURST_MIN_CARDS = 3
+#: How far around a candidate's own crash the recompute reads events (a superset of the chain).
+SILENT_BURST_SPAN_S = 120
+
+
+def _crashed_events_with_errors(conn: sqlite3.Connection, lo: int, hi: int) -> list:
+    """``crashed`` events in ``[lo, hi]`` with the dead worker's error and the card's lane.
+
+    The error lives on the run, not on the event payload: ``_end_run`` stores the crash text and
+    the event only carries the exit bookkeeping. A card whose task row is gone cannot be counted
+    as a lane (nothing to reopen, no assignee), so the join is INNER.
+    """
+    return conn.execute(
+        "SELECT e.id, e.task_id, e.created_at, COALESCE(r.error, '') AS error, t.assignee AS assignee "
+        "FROM task_events e "
+        "JOIN tasks t ON t.id = e.task_id "
+        "LEFT JOIN task_runs r ON r.id = e.run_id "
+        "WHERE e.kind = 'crashed' AND e.created_at BETWEEN ? AND ? "
+        "ORDER BY e.created_at, e.id",
+        (int(lo), int(hi)),
+    ).fetchall()
+
+
+def _silent_burst_index(conn: sqlite3.Connection, epochs: list[int]) -> dict[str, dict]:
+    """``task_id -> burst facts`` for every card in a silent, cross-lane burst near ``epochs``.
+
+    Recomputes the tick rule from history: ``crashed`` events carrying the same error fingerprint,
+    chained <= ``SILENT_BURST_WINDOW_S`` apart, spanning >= ``SILENT_BURST_MIN_CARDS`` cards and
+    >= 2 distinct assignees. Only silent cards are indexed (a card that quoted its own output is
+    its own symptom); the chain's lanes and size count every card in it, exactly as
+    ``_account_crashes`` counts the tick. ``epochs`` are the candidate crash times; only the
+    windows around them are read, grouped so one wave costs one query.
+    """
+    if not epochs:
+        return {}
+    index: dict[str, dict] = {}
+    spans: list[tuple[int, int]] = []
+    for at in sorted(set(int(e) for e in epochs)):
+        lo, hi = at - SILENT_BURST_SPAN_S, at + SILENT_BURST_SPAN_S
+        if spans and lo <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], hi))
+        else:
+            spans.append((lo, hi))
+    for lo, hi in spans:
+        by_fp: dict[str, list] = {}
+        for event in _crashed_events_with_errors(conn, lo, hi):
+            error = event["error"] or ""
+            if not error:
+                continue
+            by_fp.setdefault(_error_fingerprint(error), []).append(event)
+        for fp, group in by_fp.items():
+            chain = [group[0]]
+            for event in group[1:]:
+                if int(event["created_at"]) - int(chain[-1]["created_at"]) <= SILENT_BURST_WINDOW_S:
+                    chain.append(event)
+                else:
+                    _index_burst(index, fp, chain)
+                    chain = [event]
+            _index_burst(index, fp, chain)
+    return index
+
+
+def _index_burst(index: dict[str, dict], fp: str, chain: list) -> None:
+    """Record one same-fingerprint chain as a burst if it is big and cross-lane enough.
+
+    Lanes and card count come from EVERY card in the chain, exactly as ``_account_crashes`` reads
+    the tick: a wave's loud partners (e.g. the workers that printed the save-loss line before
+    dying) still name the lanes it reached. Only the SILENT cards are indexed, because a card that
+    quoted real output is a symptom of itself, not of the host.
+    """
+    cards = {e["task_id"] for e in chain}
+    lanes = sorted({e["assignee"] for e in chain if e["assignee"]})
+    if len(cards) < SILENT_BURST_MIN_CARDS or len(lanes) < 2:
+        return
+    facts = {"fingerprint": fp, "burst_at": int(chain[-1]["created_at"]),
+             "burst_cards": len(cards), "burst_assignees": lanes}
+    for event in chain:
+        if not _silent_crash(event["error"] or ""):
+            continue
+        index.setdefault(event["task_id"], facts)
+
+
+def reclassify_silent_burst_gave_ups(
+    conn: sqlite3.Connection, *, limit: int = INFRA_REOPEN_PER_TICK, dry_run: bool = False,
+    now: Optional[int] = None, probe_fn=None,
+) -> list[str]:
+    """Re-open the cards an OLD sticky trip blocked for a silent, cross-lane burst.
+
+    Before the burst rule existed, a host-wide silent crash wave took the systemic branch and
+    blocked every card in it ``sticky`` at ``effective_limit: 1`` — 22 cards on the live board.
+    Those payloads carry no ``infrastructure`` flag, so ``reopen_infrastructure_gave_ups`` cannot
+    see them, and their work was never at fault: two cards from one such wave completed on their
+    first allowed run after sitting blocked for 3 h.
+
+    Reclassification is deliberately narrow and auditable: the card's own latest ``crashed`` event
+    must be silent, and it must sit in a burst recomputed from ``task_events`` that spans >= 3 cards
+    and >= 2 assignees within ``SILENT_BURST_WINDOW_S``. Re-opening goes through
+    :func:`hermes_cli.kanban_db.unblock_task` (an operator unblock: retry budget reset, parent
+    re-gating) at ``limit`` per tick, and the ``infrastructure_recovered`` event carries the burst's
+    timestamp, size and lanes so the history says why. A card whose LAST word is ``blocked`` /
+    ``completed`` is never touched — that is a later decision and not ours to overrule.
+
+    ``dry_run`` lists every match without writing; the caller then decides. ``probe_fn`` is an
+    optional extra gate (a live host probe); none is required by default, because the evidence is
+    historical and the per-tick bound plus the lane caps bound the churn.
+    """
+    now = int(time.time()) if now is None else int(now)
+    rows = conn.execute(
+        "SELECT t.id, t.last_failure_error, e.payload, e.created_at AS gave_up_at "
+        "FROM tasks t JOIN task_events e ON e.task_id = t.id AND e.kind = 'gave_up' "
+        "WHERE t.status = 'blocked' "
+        "  AND e.created_at = (SELECT MAX(e2.created_at) FROM task_events e2 "
+        "                      WHERE e2.task_id = t.id AND e2.kind = 'gave_up') "
+        "  AND NOT EXISTS (SELECT 1 FROM task_events e3 WHERE e3.task_id = t.id "
+        "                  AND e3.kind IN ('blocked', 'completed', 'review_requested') "
+        "                  AND (e3.created_at > e.created_at "
+        "                       OR (e3.created_at = e.created_at AND e3.id > e.id))) "
+        "ORDER BY e.created_at ASC"
+    ).fetchall()
+
+    candidates: list[tuple[str, int]] = []
+    for row in rows:
+        data = _kb._json_or(row["payload"], {})
+        if not isinstance(data, dict) or not data.get("sticky") or data.get("infrastructure"):
+            continue  # already infrastructure, or not a breaker trip at all
+        gave_up_at = _kb._to_epoch(row["gave_up_at"])
+        if gave_up_at is None or (now - gave_up_at) < INFRA_REOPEN_MIN_AGE_S:
+            continue
+        crash = conn.execute(
+            "SELECT e.created_at, COALESCE(r.error, '') AS error FROM task_events e "
+            "LEFT JOIN task_runs r ON r.id = e.run_id "
+            "WHERE e.task_id = ? AND e.kind = 'crashed' ORDER BY e.id DESC LIMIT 1", (row["id"],),
+        ).fetchone()
+        if crash is None:
+            continue
+        crashed_at = _kb._to_epoch(crash["created_at"])
+        if crashed_at is None or not _silent_crash(crash["error"] or ""):
+            continue
+        candidates.append((row["id"], crashed_at))
+    if not candidates:
+        return []
+
+    index = _silent_burst_index(conn, [at for _tid, at in candidates])
+    hits = sorted(((tid, index[tid]) for tid, _at in candidates if tid in index),
+                  key=lambda pair: pair[1]["burst_at"])
+    if not hits:
+        return []
+    if dry_run:
+        # The operator sees the whole residue; the live path takes `limit` per tick.
+        return [tid for tid, _facts in hits]
+    if probe_fn is not None and not probe_fn():
+        return []
+
+    reopened: list[str] = []
+    for tid, facts in hits[:max(1, int(limit))]:
+        if not _kb.unblock_task(conn, tid):
+            continue
+        with _kb.write_txn(conn):
+            _kb._append_event(
+                conn, tid, "infrastructure_recovered",
+                {"reason": "silent cross-lane burst was the host's",
+                 "reclassified": True, **facts,
+                 "probe": "task_events burst recompute"},
+            )
+        _kb._log.warning(
+            "kanban dispatcher: reclassified %s — its sticky give-up was a silent %d-card burst "
+            "across %s at %s, i.e. a host failure, not a shared bug",
+            tid, facts["burst_cards"], "/".join(facts["burst_assignees"]), facts["burst_at"],
+        )
+        reopened.append(tid)
+    return reopened
 
 
 def _profile_exists_fn() -> Optional[Callable[[str], bool]]:
@@ -2028,6 +2702,7 @@ def _run_reclaim_phase(
     # went back to ``ready`` and the respawn guard defers them until quota clears.
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
+    result.owner_interrupted.extend(getattr(detect_crashed_workers, "_last_owner_interrupted", []))
     result.timed_out = enforce_max_runtime(conn)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
@@ -2177,6 +2852,21 @@ def _dispatch_once_locked(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    # Recovery before spawning: a card that gave up on a HOST fault (no D-Bus scope, silent board
+    # owner) goes back to its runnable phase as soon as the host probes healthy, so the ladder
+    # resumes without a human noticing it stopped (measured 2026-11-11: ~6 h dead lane).
+    if not dry_run:
+        try:
+            result.infrastructure_reopened = reopen_infrastructure_gave_ups(conn)
+        except Exception as exc:      # a recovery probe must never cost the tick
+            _kb._log.warning("kanban dispatcher: infrastructure reopen failed: %s", exc)
+    # The residue an older classifier left behind: a sticky give-up whose card is now provably part
+    # of a SILENT cross-lane burst is re-opened at <=3/tick, with the burst facts on the event.
+    # `dry_run` only LISTS here (it is the operator's preview), never mutates.
+    try:
+        result.silent_burst_reclassified = reclassify_silent_burst_gave_ups(conn, dry_run=dry_run)
+    except Exception as exc:      # a reclassification must never cost the tick
+        _kb._log.warning("kanban dispatcher: silent-burst reclassification failed: %s", exc)
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
