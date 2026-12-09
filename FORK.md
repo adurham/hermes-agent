@@ -14,6 +14,57 @@ commit, with its tests; nothing was carried over merely because it existed.
   The full manifest (every fork hunk, KEEP/RETIRE/PLUGIN/ADOPT verdict and why) lives in
   `~/sandbox/v1.0.0/audit/` on the workstation.
 
+## Log (newest first)
+
+Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
+what is still not true.
+
+### 2026-12-09 — delegation routes were all unroutable after the cutover
+
+- **Symptom**: every `role` on the delegation tool rejected; the gateway log carried 36 model_map
+  warnings and `default 'mid-coder' is not an option` on each turn that tried to delegate.
+- **Cause**: the cutover migrator emitted `delegation.backends.model_map` options with `id` and
+  `model` but no `description`, and v1.0.0 reads options only when both a name and a description
+  exist (`advanced-delegation/model_map.py:79`). It skips silently; nothing crashed.
+- **Fix**: the 96 authored descriptions from `NOTES-S3.config-migration.yaml` were applied to all
+  seven profiles, and `migrate_config.py` now reads `role_descriptions.json` so a re-run cannot
+  regress. Re-running it against the pre-cutover backup was checked to reproduce them.
+- **Evidence**: `check_plugin_routes.py` → 18 routes, none skipped; the tool's `option` parameter
+  carries 18 enum values; `route_task('local-tester')` → `studio-mlx-2` (MLX, effort none) and
+  `route_task('mid-coder')` → `ollama-cloud`/`deepseek-v4.1-flash:1017` (effort max); a live child
+  (`deleg_0bdcb6ca`) completed in 1.81 s.
+- **Still not true**: nothing known — but the same class of failure (an option or key dropped
+  without an error) is guarded only by these scripts, not by a test in the tree.
+
+### 2026-12-09 — the foreman commit gate degraded to an approval prompt
+
+- **Symptom**: `foreman: pre_tool_call failed` on commits; the gate silently stopped deciding and
+  every commit fell through to a human approval card.
+- **Cause**: `foreman/detector.py:1654 compact_notes()` formatted every SARIF note as a finding
+  object, but the note list also carries plain error strings — the first string raised
+  `AttributeError: 'str' object has no attribute 'location'` inside `gate_command`.
+- **Fix**: shape-checked formatter; the fix ships as the repo overlay
+  `scripts/fork/foreman_overlay/` (real `diff -u` against the 0.2.1 pin `163097dbc00`, an
+  idempotent `apply.sh`, and a README) and is applied to `~/.hermes/plugins/foreman`.
+- **Evidence**: mixed input now renders
+  `SARIF: 2 note(s), not blocking: could not read the SARIF report x.sarif; rules/a.yml: stale report`
+  and the gate decides instead of erroring.
+- **Still not true**: a catalog reinstall replaces the plugin directory, so `apply.sh` must be
+  re-run afterwards; and a running gateway keeps the old module until it restarts.
+
+### 2026-12-09 — the three desktop plugins were not installed by the cutover
+
+- **Symptom**: `battery-animation-gate`, `statusbar-plan-gauge` and `unfocused-soft-pause` were in
+  the audit's PLUGIN set but absent from the machine after cutover.
+- **Cause**: the install list covered `~/.hermes/plugins/` only. Desktop plugins load from
+  `~/.hermes/desktop-plugins/` and are discovered by the desktop renderer, not by the CLI.
+- **Fix**: all three installed with their provenance marker, no `defaultEnabled: false`.
+- **Evidence**: each `plugin.js` passes `node --check`, and every SDK symbol they import exists in
+  this tree (`apps/desktop/src/sdk/`).
+- **Still not true**: installed is not loaded — the renderer rescans only on *Reload desktop
+  plugins* or an app restart, and it keeps no on-disk registry, so a shell cannot assert that they
+  are live.
+
 ## What is local (surface, not a fork of behaviour)
 
 - **Turn contract**: `end_turn` is the only way a turn closes; `turn_final_response_contract`
@@ -27,7 +78,8 @@ commit, with its tests; nothing was carried over merely because it existed.
   the host-failure accounting and silent-burst reclassification, the dispatcher hold across a
   restart, the worker-cgroup adoption, the oversized-data-file exemption, and the idle-reaper fixes.
 - **Gateway**: queued-head ordering, the restart-when-idle bound and the dispatch hold it drives, the
-  plan gauge, the boot seat that lifts a restart's ESTOP sentinel (`agent/estop.py` carries the
+  plan gauge (`gateway/session_usage.py:plan_gauge` — the producer; the status bar itself is
+  upstream's), the boot seat that lifts a restart's ESTOP sentinel (`agent/estop.py` carries the
   restart-token family), and mid-turn machine notices (`push_notice` → the running turn).
 - **Desktop**: the tab-strip replay order and reorder-only drags, thread reading position,
   terminal-follows-project, About naming the backend's own commit, the stale-build/stale-backend
@@ -35,15 +87,32 @@ commit, with its tests; nothing was carried over merely because it existed.
 
 ## What lives outside the tree (plugins)
 
-`~/.hermes/plugins/` — `consult`, `skill-pitfalls`, `delegate-context` (persona briefs + cwd-collision
-warning), `content-filter-scrub`, `api-call-telemetry`, `gc-tuning`, `workspace-path-warning`,
-`s4-kanban-retire`, `s4-kanban-board-pin`, plus `memory-extraction` and `claude-code` installed but
-not enabled. Built copies and their tests are in `~/sandbox/v1.0.0/plugins-out/`. `cc-proxy-mcp` is a
-standalone stdio MCP bridge for an MCP client config, not a Hermes plugin.
+Agent plugins, `~/.hermes/plugins/` (enabled): `consult`, `skill-pitfalls`, `delegate-context`
+(persona briefs + cwd-collision warning), `content-filter-scrub`, `api-call-telemetry`, `gc-tuning`,
+`workspace-path-warning`, `s4-kanban-retire`, `s4-kanban-board-pin`; installed but not enabled:
+`memory-extraction`, `claude-code`. Built copies and their tests are in
+`~/sandbox/v1.0.0/plugins-out/`.
+
+Desktop plugins, `~/.hermes/desktop-plugins/`: `battery-animation-gate`, `statusbar-plan-gauge`
+(per-provider windows at the right of the status bar), `unfocused-soft-pause` — all ported in this
+transition.
+
+Not a plugin: `cc-proxy-mcp` is a standalone stdio MCP bridge for an MCP client config.
+
+Patched in place, with the patch kept here: `foreman` — see `scripts/fork/foreman_overlay/`.
+
+## Known residuals
+
+- The audit left **16 units (~1,591 lines)** without an owner verdict. Several were ported anyway
+  (mid-turn notices, the stall reporter, the recall indicator); these were not: pet visuals, the
+  plural sash model, solid status dots, subagent-row model fields, decode-only latency history,
+  `memory.auto_apply`, and the Nous usage-window fallback keys.
+- The settlement audit CLI (~1,600 lines) is not ported.
 
 ## Working on it
 
-- Land changes here, never as a live edit in `~/.hermes` or a plugin directory.
+- Land changes here, never as a live edit in `~/.hermes` or a plugin directory. A change that must
+  live in a plugin gets an overlay under `scripts/fork/`.
 - `hermes update` is the only update path: it drains, runs the fork contract gate
   (`hermes_cli/update_contract_gate.py` + `lefthook.yml` + `.github/workflows/fork-contract-gate.yml`,
   whose test list is the one thing that must exist in every future merge), and restarts gateway and
