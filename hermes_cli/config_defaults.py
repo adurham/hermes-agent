@@ -1428,6 +1428,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # code via terminal() ungated, so it mostly blocks prose with risky keywords. On: a
         # dangerous verdict is a tool error the agent can retry. Hub installs are always scanned.
         "guard_agent_created": False,
+        # Fork-only: lazy-load the skills index. When True, the system prompt
+        # skips the bulky ``<available_skills>`` block (one entry per skill —
+        # names + descriptions for every skill in every external_dirs source).
+        # The model uses the existing ``skills_list`` tool to discover skills
+        # on demand, then ``skill_view(name)`` to load the full content.
+        # Mirrors the tool_search pattern: same just-in-time-retrieval idea
+        # applied to skills. Big context win on stacks where the index alone
+        # is thousands of tokens (the owner's 176 skills: ~15k chars).
+        "lazy_listing": False,
         # Advisory NVIDIA SkillEvaluator Tier 1 scan on `hermes skills install` (alongside the
         # enforcing built-in guard), only if `skillevaluator` is on PATH (uv tool install
         # "skillevaluator @ git+https://github.com/NVIDIA/SkillEvaluator.git"). Informational, never
