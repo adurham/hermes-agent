@@ -18,7 +18,7 @@ from agent.session_activity import format_iteration_progress
 from dataclasses import dataclass, field
 from tools import file_state
 from agent.subagents.config import _get_child_timeout, _get_subagent_approval_callback, _get_worktree_isolation
-from agent.subagents.progress import _quiet, _resolve_workspace_hint, _safe_progress
+from agent.subagents.progress import _quiet, _resolve_workspace_hint, _safe_progress, child_profile_label
 from agent.subagents.registry import (
     _capture_gateway_steer_authority, _close_subagent_steering, _mark_subagent_resumable, _register_subagent,
     _unregister_subagent,
@@ -506,6 +506,12 @@ def _register_child(
         "goal_preview": goal_preview,
         "delegation_id": _str_or_none(getattr(child, "_delegation_id", None)),
         "model": _str_or_none(getattr(child, "model", None)),
+        # WHO this child is running as, next to what it runs on: the persona (the route label the child was
+        # dispatched with) whose brief shapes it, and the profile (config/keys/skills identity) it was routed
+        # under. Both are fixed at dispatch, so unlike the model they are stamped once here and every subagent
+        # surface (Desktop composer roster, CLI dock) reads them.
+        "agent_type": _str_or_none(getattr(child, "_delegate_agent_type", None)) or None,
+        "profile": child_profile_label(getattr(child, "_delegate_profile_home", None)),
         "started_at": time.time(), "status": "running", "tool_count": 0, "agent": child,
         # Owning conversation's durable session id (same lineage completion delivery routes by), sourced from the
         # child's stamp so it survives a parent_agent rebuild between dispatch and run; used for list/steer/stop
@@ -754,6 +760,10 @@ def _build_result_entry(
         "api_calls": result.get("api_calls", 0),
         "duration_seconds": duration,
         "model": _str_or_none(getattr(child, "model", None)),
+        # Model-visible delegation identity: "what did this child actually run as". model= alone is ambiguous when
+        # several routes share one default model. Empty string (a persona-less dispatch) normalises to None, not "".
+        "role": _str_or_none(getattr(child, "_delegate_role", None)) or None,
+        "agent_type": _str_or_none(getattr(child, "_delegate_agent_type", None)) or None,
         "exit_reason": exit_reason,
         # A budget-exhausted child still returns a summary (status stays
         # "completed"), so the parent needs this explicit flag.

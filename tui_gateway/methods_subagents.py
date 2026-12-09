@@ -11,6 +11,8 @@ method = _registry.method
 
 _SUBAGENT_SNAPSHOT_FIELDS = (
     "subagent_id", "parent_id", "depth", "goal", "delegation_id", "model",
+    # WHO the child runs as (persona + profile), fixed at dispatch: the Desktop composer roster's identity chip.
+    "agent_type", "profile",
     "started_at", "status", "tool_count", "last_tool", "accepting_steer",
 )
 _SUBAGENT_TAIL_BYTES = 16384

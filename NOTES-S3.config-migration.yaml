@@ -1,0 +1,806 @@
+# S3 config migration: delegation.model_by_role -> delegation.backends.model_map
+# Generated read-only from the live configs on 2026-12-09. Apply at cutover; the
+# fork keys (model_by_role, reasoning_effort_by_role, auto_route, max_iterations_by_role,
+# ruflo_path, personas_path) are then deleted.
+
+# default profile: ~/.hermes/config.yaml
+delegation:
+  backend: model_map
+  backends:
+    model_map:
+      default: mid-coder
+      options:
+      - name: reviewer
+        description: Review a change, diff or design for correctness and regressions; report findings, do not edit.
+        provider: ollama-cloud
+        model: glm-5.3-flash
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k2.7-code
+      - name: jr-coder
+        description: "Small, well-scoped code edits on the local MLX model: fastest and cheapest, little reasoning."
+        provider: studio-mlx
+        model: "/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp"
+        reasoning_effort: none
+        fallback_providers:
+        - provider: ollama-cloud
+          model: glm-5.3-flash
+      - name: mid-coder
+        description: "Everyday implementation: multi-file edits, refactors and their tests on the default coder route."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: pm
+        description: "Plan and coordinate: split the work, sequence steps, write the brief other subagents execute."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: sr-coder
+        description: Hard implementation and debugging that needs the strongest coder model.
+        provider: claude-subscription-directsdk-experimental
+        model: "claude-opus-5-5[1m]"
+        reasoning_effort: max
+        fallback_providers:
+        - provider: claude-subscription-directsdk-experimental
+          model: claude-opus-5-5
+      - name: coder
+        description: Write or change code on the shared coder route (same model as mid-coder; use when a skill names coder).
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: consultant
+        description: Independent second opinion on a hard design, plan or diff, on the consultant model.
+        provider: claude-subscription-directsdk-experimental
+        model: claude-fable-5-1
+        reasoning_effort: max
+        fallback_providers:
+        - provider: claude-subscription-directsdk-experimental
+          model: claude-fable-5-2
+      - name: researcher
+        description: Read, search and summarise material that already exists; deliver a report, not edits.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: code-analyzer
+        description: Analyse code structure, trace call paths and explain how a module or change actually works.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: tester
+        description: Write and run tests, reproduce failures, and report the exact commands and output.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: performance-benchmarker
+        description: Measure performance, compare runs and report the numbers with the method that produced them.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: arch-system-design
+        description: "Design the shape of a system or module: interfaces, data flow, failure modes, trade-offs."
+        provider: claude-subscription-directsdk-experimental
+        model: claude-opus-5-5
+        reasoning_effort: max
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k3.1-pro
+      - name: reverse-engineering
+        description: Work out how an unknown binary, protocol or format behaves from evidence, not guesses.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k3.1-pro
+      - name: sonnet-5-5
+        description: The Sonnet 5.5 route at medium effort, for work that wants a balanced cloud model.
+        provider: claude-subscription-directsdk-experimental
+        model: claude-sonnet-5-5
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: claude-subscription-directsdk-experimental
+          model: claude-opus-5-5
+      - name: local-researcher
+        description: "Read and report on local material on the local MLX model: cheap and slow, use few turns."
+        provider: studio-mlx
+        model: "/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp"
+        reasoning_effort: xhigh
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: local-tester
+        description: Run and report tests on the local MLX model with no cloud spend.
+        provider: studio-mlx-2
+        model: "/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp"
+        reasoning_effort: none
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: local-code-analyzer
+        description: Read code and explain it on the local MLX model with no cloud spend.
+        provider: studio-mlx-2
+        model: "/Users/adam.durham/.exo/models/mlx-community--Qwen4-35B-A3B-oQ8e-mtp"
+        reasoning_effort: none
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: route-reviewer
+        description: "Review a comma 3X drive route: smoothness grading, scorecard runs, stop/launch review."
+        provider: claude-subscription-directsdk-experimental
+        model: "claude-opus-5-5[1m]"
+        reasoning_effort: max
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k3.1-pro
+  reasoning_effort: max
+
+# profile comma-pm: /home/adam.durham/.hermes/profiles/comma-pm/config.yaml
+delegation:
+  backend: model_map
+  backends:
+    model_map:
+      default: mid-coder
+      options:
+      - name: reviewer
+        description: Review a change, diff or design for correctness and regressions; report findings, do not edit.
+        provider: ollama-cloud
+        model: glm-5.3-flash
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k2.7-code
+      - name: jr-coder
+        description: "Small, well-scoped code edits on the local MLX model: fastest and cheapest, little reasoning."
+        provider: ollama-cloud
+        model: glm-5.3-flash
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: mid-coder
+        description: "Everyday implementation: multi-file edits, refactors and their tests on the default coder route."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: pm
+        description: "Plan and coordinate: split the work, sequence steps, write the brief other subagents execute."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: sr-coder
+        description: Hard implementation and debugging that needs the strongest coder model.
+        provider: claude-subscription-directsdk-experimental
+        model: claude-opus-5-5
+        reasoning_effort: max
+        fallback_providers:
+        - provider: nous
+          model: anthropic/claude-opus-5.5
+      - name: coder
+        description: Write or change code on the shared coder route (same model as mid-coder; use when a skill names coder).
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: consultant
+        description: Independent second opinion on a hard design, plan or diff, on the consultant model.
+        provider: claude-subscription-directsdk-experimental
+        model: claude-fable-5-1
+        reasoning_effort: max
+        fallback_providers:
+        - provider: nous
+          model: anthropic/claude-fable-5.1
+      - name: researcher
+        description: Read, search and summarise material that already exists; deliver a report, not edits.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: code-analyzer
+        description: Analyse code structure, trace call paths and explain how a module or change actually works.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: tester
+        description: Write and run tests, reproduce failures, and report the exact commands and output.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: performance-benchmarker
+        description: Measure performance, compare runs and report the numbers with the method that produced them.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: arch-system-design
+        description: "Design the shape of a system or module: interfaces, data flow, failure modes, trade-offs."
+        provider: claude-subscription-directsdk-experimental
+        model: claude-opus-5-5
+        reasoning_effort: max
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k3.1-pro
+      - name: reverse-engineering
+        description: Work out how an unknown binary, protocol or format behaves from evidence, not guesses.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k3.1-pro
+  reasoning_effort: high
+
+# profile hub-pm: /home/adam.durham/.hermes/profiles/hub-pm/config.yaml
+delegation:
+  backend: model_map
+  backends:
+    model_map:
+      default: mid-coder
+      options:
+      - name: reviewer
+        description: Review a change, diff or design for correctness and regressions; report findings, do not edit.
+        provider: ollama-cloud
+        model: glm-5.3-flash
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k2.7-code
+      - name: jr-coder
+        description: "Small, well-scoped code edits on the local MLX model: fastest and cheapest, little reasoning."
+        provider: ollama-cloud
+        model: glm-5.3-flash
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: mid-coder
+        description: "Everyday implementation: multi-file edits, refactors and their tests on the default coder route."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: pm
+        description: "Plan and coordinate: split the work, sequence steps, write the brief other subagents execute."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: sr-coder
+        description: Hard implementation and debugging that needs the strongest coder model.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+      - name: coder
+        description: Write or change code on the shared coder route (same model as mid-coder; use when a skill names coder).
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: consultant
+        description: Independent second opinion on a hard design, plan or diff, on the consultant model.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+      - name: researcher
+        description: Read, search and summarise material that already exists; deliver a report, not edits.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: code-analyzer
+        description: Analyse code structure, trace call paths and explain how a module or change actually works.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: tester
+        description: Write and run tests, reproduce failures, and report the exact commands and output.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: performance-benchmarker
+        description: Measure performance, compare runs and report the numbers with the method that produced them.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: arch-system-design
+        description: "Design the shape of a system or module: interfaces, data flow, failure modes, trade-offs."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k3.1-pro
+      - name: reverse-engineering
+        description: Work out how an unknown binary, protocol or format behaves from evidence, not guesses.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k3.1-pro
+  reasoning_effort: high
+
+# profile nest-pm: /home/adam.durham/.hermes/profiles/nest-pm/config.yaml
+delegation:
+  backend: model_map
+  backends:
+    model_map:
+      default: mid-coder
+      options:
+      - name: reviewer
+        description: Review a change, diff or design for correctness and regressions; report findings, do not edit.
+        provider: ollama-cloud
+        model: glm-5.3-flash
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k2.7-code
+      - name: jr-coder
+        description: "Small, well-scoped code edits on the local MLX model: fastest and cheapest, little reasoning."
+        provider: ollama-cloud
+        model: glm-5.3-flash
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: mid-coder
+        description: "Everyday implementation: multi-file edits, refactors and their tests on the default coder route."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: pm
+        description: "Plan and coordinate: split the work, sequence steps, write the brief other subagents execute."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: sr-coder
+        description: Hard implementation and debugging that needs the strongest coder model.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+      - name: coder
+        description: Write or change code on the shared coder route (same model as mid-coder; use when a skill names coder).
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: consultant
+        description: Independent second opinion on a hard design, plan or diff, on the consultant model.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+      - name: researcher
+        description: Read, search and summarise material that already exists; deliver a report, not edits.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: code-analyzer
+        description: Analyse code structure, trace call paths and explain how a module or change actually works.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: tester
+        description: Write and run tests, reproduce failures, and report the exact commands and output.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: performance-benchmarker
+        description: Measure performance, compare runs and report the numbers with the method that produced them.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: arch-system-design
+        description: "Design the shape of a system or module: interfaces, data flow, failure modes, trade-offs."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k3.1-pro
+      - name: reverse-engineering
+        description: Work out how an unknown binary, protocol or format behaves from evidence, not guesses.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k3.1-pro
+  reasoning_effort: high
+
+# profile ps5-pm: /home/adam.durham/.hermes/profiles/ps5-pm/config.yaml
+delegation:
+  backend: model_map
+  backends:
+    model_map:
+      default: mid-coder
+      options:
+      - name: reviewer
+        description: Review a change, diff or design for correctness and regressions; report findings, do not edit.
+        provider: ollama-cloud
+        model: glm-5.3-flash
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k2.7-code
+      - name: jr-coder
+        description: "Small, well-scoped code edits on the local MLX model: fastest and cheapest, little reasoning."
+        provider: ollama-cloud
+        model: glm-5.3-flash
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: mid-coder
+        description: "Everyday implementation: multi-file edits, refactors and their tests on the default coder route."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: pm
+        description: "Plan and coordinate: split the work, sequence steps, write the brief other subagents execute."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: sr-coder
+        description: Hard implementation and debugging that needs the strongest coder model.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+      - name: coder
+        description: Write or change code on the shared coder route (same model as mid-coder; use when a skill names coder).
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: consultant
+        description: Independent second opinion on a hard design, plan or diff, on the consultant model.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+      - name: researcher
+        description: Read, search and summarise material that already exists; deliver a report, not edits.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: code-analyzer
+        description: Analyse code structure, trace call paths and explain how a module or change actually works.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: tester
+        description: Write and run tests, reproduce failures, and report the exact commands and output.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: performance-benchmarker
+        description: Measure performance, compare runs and report the numbers with the method that produced them.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: arch-system-design
+        description: "Design the shape of a system or module: interfaces, data flow, failure modes, trade-offs."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k3.1-pro
+      - name: reverse-engineering
+        description: Work out how an unknown binary, protocol or format behaves from evidence, not guesses.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k3.1-pro
+  reasoning_effort: high
+
+# profile shark-pm: /home/adam.durham/.hermes/profiles/shark-pm/config.yaml
+delegation:
+  backend: model_map
+  backends:
+    model_map:
+      default: mid-coder
+      options:
+      - name: reviewer
+        description: Review a change, diff or design for correctness and regressions; report findings, do not edit.
+        provider: ollama-cloud
+        model: glm-5.3-flash
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k2.7-code
+      - name: jr-coder
+        description: "Small, well-scoped code edits on the local MLX model: fastest and cheapest, little reasoning."
+        provider: ollama-cloud
+        model: glm-5.3-flash
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: mid-coder
+        description: "Everyday implementation: multi-file edits, refactors and their tests on the default coder route."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: pm
+        description: "Plan and coordinate: split the work, sequence steps, write the brief other subagents execute."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: sr-coder
+        description: Hard implementation and debugging that needs the strongest coder model.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+      - name: coder
+        description: Write or change code on the shared coder route (same model as mid-coder; use when a skill names coder).
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: consultant
+        description: Independent second opinion on a hard design, plan or diff, on the consultant model.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+      - name: researcher
+        description: Read, search and summarise material that already exists; deliver a report, not edits.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: code-analyzer
+        description: Analyse code structure, trace call paths and explain how a module or change actually works.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: tester
+        description: Write and run tests, reproduce failures, and report the exact commands and output.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: performance-benchmarker
+        description: Measure performance, compare runs and report the numbers with the method that produced them.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: arch-system-design
+        description: "Design the shape of a system or module: interfaces, data flow, failure modes, trade-offs."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k3.1-pro
+      - name: reverse-engineering
+        description: Work out how an unknown binary, protocol or format behaves from evidence, not guesses.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k3.1-pro
+  reasoning_effort: high
+
+# profile switch-pm: /home/adam.durham/.hermes/profiles/switch-pm/config.yaml
+delegation:
+  backend: model_map
+  backends:
+    model_map:
+      default: mid-coder
+      options:
+      - name: reviewer
+        description: Review a change, diff or design for correctness and regressions; report findings, do not edit.
+        provider: ollama-cloud
+        model: glm-5.3-flash
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k2.7-code
+      - name: jr-coder
+        description: "Small, well-scoped code edits on the local MLX model: fastest and cheapest, little reasoning."
+        provider: ollama-cloud
+        model: glm-5.3-flash
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: mid-coder
+        description: "Everyday implementation: multi-file edits, refactors and their tests on the default coder route."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: pm
+        description: "Plan and coordinate: split the work, sequence steps, write the brief other subagents execute."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: sr-coder
+        description: Hard implementation and debugging that needs the strongest coder model.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+      - name: coder
+        description: Write or change code on the shared coder route (same model as mid-coder; use when a skill names coder).
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: consultant
+        description: Independent second opinion on a hard design, plan or diff, on the consultant model.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+      - name: researcher
+        description: Read, search and summarise material that already exists; deliver a report, not edits.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: code-analyzer
+        description: Analyse code structure, trace call paths and explain how a module or change actually works.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: tester
+        description: Write and run tests, reproduce failures, and report the exact commands and output.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: performance-benchmarker
+        description: Measure performance, compare runs and report the numbers with the method that produced them.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: medium
+        fallback_providers:
+        - provider: ollama-cloud
+          model: "deepseek-v4.1-flash:1017"
+      - name: arch-system-design
+        description: "Design the shape of a system or module: interfaces, data flow, failure modes, trade-offs."
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: max
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k3.1-pro
+      - name: reverse-engineering
+        description: Work out how an unknown binary, protocol or format behaves from evidence, not guesses.
+        provider: ollama-cloud
+        model: "deepseek-v4.1-flash:1017"
+        reasoning_effort: high
+        fallback_providers:
+        - provider: ollama-cloud
+          model: kimi-k3.1-pro
+  reasoning_effort: high
+

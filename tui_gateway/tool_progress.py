@@ -472,6 +472,9 @@ _SUBAGENT_FIELDS = (
     ("files_read", bool, _str_list), ("files_written", bool, _str_list), ("output_tail", bool, list),
     ("tool_name", bool, str), ("text", bool, str), ("status", bool, str), ("summary", bool, str),
     ("duration_seconds", _not_none, float),
+    # WHO the child runs as (persona + profile), fixed at dispatch — never re-resolved. The Desktop composer
+    # roster reads both to render "model · persona · profile"; an older emitter simply omits them.
+    ("agent_type", bool, str), ("profile", bool, str),
 )
 
 

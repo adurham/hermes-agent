@@ -40,7 +40,7 @@ from agent.subagents.batch import _Batch, _announce_batch, _capture_origin, _run
 from agent.subagents.progress import (
     SUBAGENT_FAILURE_STATUSES, _build_child_progress_callback,
     _build_child_system_prompt, _clean_error_text, _emit_parent_console, _quiet, _resolve_workspace_hint,
-    _safe_progress, format_batch_tag, format_subagent_failure_line,
+    _safe_progress, child_profile_label, format_batch_tag, format_subagent_failure_line,
 )
 from agent.subagents.registry import (
     _CONTROL_ACTIONS, _active_subagents, _active_subagents_lock, _capture_gateway_steer_authority,
@@ -229,6 +229,9 @@ def _build_child_agent(
     # effort that beats delegation.reasoning_effort, and the profile home the child runs as.
     override_reasoning_effort: Any = None,
     profile_home: Optional[Path] = None,
+    # The route's label (model_map option name): WHO the child is dispatched as. Display-only --
+    # stamped for the Desktop/CLI subagent roster, never used to resolve a credential or scope.
+    route_label: Optional[str] = None,
     override_service_tier: Optional[str] = None,  # a route's checked speed tier (agent/subagents/tuning.py)
     # action='continue' rebuilds a finished child under its own id and session (agent/subagents/continuation.py).
     subagent_id: Optional[str] = None,
@@ -274,6 +277,9 @@ def _build_child_agent(
         task_index, goal, parent_agent, task_count, subagent_id=subagent_id, parent_id=parent_subagent_id,
         depth=max(0, child_depth - 1),  # 0 = first-level child for the UI
         model=model or getattr(parent_agent, "model", None), toolsets=child_toolsets, session_ref=child_session_ref,
+        # WHO the child runs as (persona + profile), fixed at dispatch: relayed with every event so a
+        # roster can name them before the child agent even exists.
+        agent_type=route_label, profile=child_profile_label(profile_home),
     )
     with delegated_profile_scope(profile_home):
         rt = _resolve_child_runtime(
@@ -356,6 +362,10 @@ def _build_child_agent(
     child_session_ref["session_id"] = getattr(child, "session_id", "") or ""
     child._progress_identity_ref = child_session_ref
     child._delegate_depth, child._delegate_role = child_depth, effective_role  # post-degrade role
+    # The persona/route label this child was dispatched with (the model-map option's name). Empty string means
+    # the caller named none. Read back by subagent surfaces (Desktop composer roster, CLI dock) and by the result
+    # entry: model= alone is ambiguous when several routes share one model.
+    child._delegate_agent_type = (route_label or "").strip()
     # Plugins see one conversation per delegation tree.
     from agent.prompt_cache_scope import conversation_id, sibling_cache_scope
     child._inherited_conversation_id = conversation_id(parent_agent)
@@ -496,6 +506,9 @@ def _route_overrides(route: Any) -> dict[str, Any]:
     return {
         **_credential_overrides(route.creds, route.routing_cfg),
         "override_reasoning_effort": route.reasoning_effort, "profile_home": route.profile_home,
+        # The route's label is the persona/option name the roster shows; unlabelled (default backend) routes
+        # dispatch with no persona identity, exactly like a bare fork dispatch.
+        "route_label": route.label,
     }
 
 
