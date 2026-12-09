@@ -22,6 +22,12 @@ export interface SubagentProgress {
    *  so concurrent/nested batches never merge into one group. */
   delegationId?: string
   model?: string
+  /** Effective persona (agent_type) the child runs as. */
+  agentType?: string
+  /** Profile the child's runtime belongs to. */
+  profile?: string
+  /** Provider serving the child's model. */
+  provider?: string
   status: SubagentStatus
   taskCount: number
   taskIndex: number
@@ -223,6 +229,9 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
     sessionId: str(payload.child_session_id) || prev?.sessionId,
     delegationId: str(payload.delegation_id) || prev?.delegationId,
     model: str(payload.model) || prev?.model,
+    agentType: str(payload.agent_type) || prev?.agentType,
+    profile: str(payload.profile) || prev?.profile,
+    provider: str(payload.provider) || prev?.provider,
     status,
     taskCount: num(payload.task_count) ?? prev?.taskCount ?? 1,
     taskIndex: num(payload.task_index) ?? prev?.taskIndex ?? 0,

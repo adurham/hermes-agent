@@ -18,6 +18,14 @@ import { SubagentControls } from './subagent-controls'
 import { SubagentTranscript } from './subagent-transcript'
 import { useSessionWorktrees } from './use-session-worktrees'
 
+/** What the child is running ON and AS: effective model, persona and
+ *  profile. All three answer "which subagent is this really", so they share one
+ *  line ahead of the latest activity — the goal is the only thing that may be
+ *  truncated away, never the identity. */
+function identityParts(item: SubagentProgress): string[] {
+  return [item.model?.trim() || '', item.agentType?.trim() || '', item.profile?.trim() || ''].filter(Boolean)
+}
+
 interface SubagentSectionProps {
   defaultCollapsed?: boolean
   sessionId: null | string
@@ -120,6 +128,7 @@ export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [
     expanded?: boolean
     goal: string
     id: string
+    identity?: string
     line: string
     onActivate?: () => void
     seconds?: number
@@ -159,7 +168,22 @@ export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [
         <OverflowTip label={model.goal}>
           <span className="block truncate text-xs text-(--ui-text-primary)">{model.goal}</span>
         </OverflowTip>
-        <span className="block truncate text-[0.68rem] text-(--ui-text-tertiary)">{model.line}</span>
+        <span className="flex min-w-0 items-baseline gap-1.5 text-[0.68rem] leading-4">
+          {model.identity && (
+            <span
+              className="max-w-[60%] shrink-0 truncate text-(--ui-text-secondary)"
+              data-slot="composer-subagent-identity"
+            >
+              {model.identity}
+            </span>
+          )}
+          {model.identity && (
+            <span aria-hidden className="shrink-0 text-(--ui-text-tertiary)">
+              ·
+            </span>
+          )}
+          <span className="min-w-0 truncate text-(--ui-text-tertiary)">{model.line}</span>
+        </span>
       </span>
     </StatusRow>
   )
@@ -170,6 +194,7 @@ export function SubagentSection({ defaultCollapsed, seedCount = 0, seedTasks = [
       expanded: selected === item.id,
       goal: item.goal,
       id: item.id,
+      identity: identityParts(item).join(' · '),
       line: item.stream.at(-1)?.text || (item.status === 'queued' ? t.agents.queued : t.agents.waitingActivity),
       onActivate: () => setSelected(selected === item.id ? null : item.id),
       seconds: Math.max(0, Math.floor((nowMs - item.startedAt) / 1000)),

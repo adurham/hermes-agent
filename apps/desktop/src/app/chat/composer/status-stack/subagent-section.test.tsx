@@ -132,3 +132,37 @@ it('reveals a truncated subagent goal on hover without disturbing the row', () =
     vi.useRealTimers()
   }
 })
+
+it('names what each live child runs on and as: model, persona and profile', () => {
+  upsertSubagent('owner', {
+    subagent_id: 'child',
+    goal: 'Audit the migration',
+    model: 'deepseek-v4.1-flash',
+    agent_type: 'researcher',
+    profile: 'default'
+  })
+
+  const view = render(
+    <MemoryRouter initialEntries={['/settings']}>
+      <ComposerStatusStack queue={null} sessionId="owner" />
+    </MemoryRouter>
+  )
+
+  fireEvent.click(screen.getByRole('button', { name: /1 Subagent/ }))
+  const identity = view.container.querySelector('[data-slot="composer-subagent-identity"]')
+  expect(identity?.textContent).toBe('deepseek-v4.1-flash · researcher · default')
+})
+
+it('shows a persona-less child without a blank slot in the identity chip', () => {
+  upsertSubagent('owner', { subagent_id: 'child', goal: 'Fix the build', model: 'glm-5.3', profile: 'work' })
+
+  const view = render(
+    <MemoryRouter initialEntries={['/settings']}>
+      <ComposerStatusStack queue={null} sessionId="owner" />
+    </MemoryRouter>
+  )
+
+  fireEvent.click(screen.getByRole('button', { name: /1 Subagent/ }))
+  const identity = view.container.querySelector('[data-slot="composer-subagent-identity"]')
+  expect(identity?.textContent).toBe('glm-5.3 · work')
+})
