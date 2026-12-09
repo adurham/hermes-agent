@@ -32,6 +32,7 @@ import { usePortalShell } from '@/store/shell-variant'
 import {
   COMPOSER_CLEARANCE_SLOT,
   getThreadScrollPosition,
+  isOwnThreadScroll,
   onScrollToBottomRequest,
   onThreadEditClose,
   onThreadEditOpen,
@@ -40,6 +41,8 @@ import {
   readThreadScrollResizeMetrics,
   resetPublishedThreadScroll,
   saveThreadScrollPosition,
+  shouldApplyThreadScrollAnchor,
+  shouldDisarmThreadFollow,
   shouldReapplyFrozenThreadScrollOffset,
   THREAD_SCROLL_BOTTOM,
   type ThreadScrollState,
@@ -862,17 +865,21 @@ function useThreadScrollStorageKey(sessionKey: string | null | undefined, scroll
   return scrollOwner.storageKey
 }
 
-// New run → snap to the latest turn only when already near the bottom.
+// New run → snap to the latest turn. A reader who never left the bottom (the
+// follow is still armed — a transient layout gap is not reading intent) is
+// brought back to the tail even if a frame of growth left them a screen above
+// it; a reader who scrolled away deliberately stays where they are.
 function useThreadRunStartSnap(
   cancelRestoreRef: RefObject<(() => void) | null>,
   scrollRef: RefObject<HTMLElement | null>,
-  scrollToBottomUnlessSelecting: (...args: Parameters<ScrollToBottom>) => unknown
+  scrollToBottomUnlessSelecting: (...args: Parameters<ScrollToBottom>) => unknown,
+  followArmedRef: RefObject<boolean>
 ): void {
   useAuiEvent('thread.runStart', () => {
     cancelRestoreRef.current?.()
     const el = scrollRef.current
 
-    if (el && shouldSnapOnRunStart(el.scrollHeight - el.scrollTop - el.clientHeight)) {
+    if (el && (followArmedRef.current || shouldSnapOnRunStart(el.scrollHeight - el.scrollTop - el.clientHeight))) {
       scrollToBottomUnlessSelecting('instant')
     }
   })
@@ -985,6 +992,12 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   // Where to land after a prepend, in distance-from-bottom (survives the
   // height change). Shared by "Show earlier" and the budget backfill below.
   const restoreFromBottomRef = useRef<number | null>(null)
+  // True while the anchor above is a parked OFFSET TARGET (an unreachable remembered offset, parked
+  // on the settle loop's clamped exit) rather than a CAPTURED reading position (a prepend/expand, or
+  // a restore the reader's own input cancelled). A parked target is the position the reader asked
+  // for and must be applied when the content covers it, even though their clamped viewport no longer
+  // matches the anchor; a captured one may only be applied to a reader still at it.
+  const parkedOffsetRef = useRef(false)
   // scrollHeight when the anchor was recorded. The restore effect below also
   // runs on commits that do not grow the content (the transcript arriving
   // under the first-paint budget; a "Show earlier" whose page comes from the
@@ -1011,10 +1024,12 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   const { smoothJumpRef, startJump } = useThreadJumpStarter({ jumpRestoreRef, scrollToBottomUnlessSelecting })
   const requestToLatest = useThreadJumpToLatest({ isHistorical, returnToLatest, startJump, stopScroll })
   const isRunning = useAuiState(s => s.thread.isRunning)
-  // Read by the resize-pin callback so a turn boundary doesn't rebuild its
-  // scroll listener and ResizeObserver.
   const isRunningRef = useRef(isRunning)
   isRunningRef.current = isRunning
+  // Read by the resize-pin callback so an open historical window doesn't rebuild its
+  // scroll listener and ResizeObserver.
+  const isHistoricalRef = useRef(isHistorical)
+  isHistoricalRef.current = isHistorical
   const clearanceRef = useRef<HTMLDivElement>(null)
   // Session the settle loop last armed for, so a re-arm within the same load
   // is distinguishable from a switch to a different transcript.
@@ -1040,6 +1055,8 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     restoreFromBottomRef.current =
       liveScrollStateRef.current.kind === 'bottom' ? el.clientHeight : el.scrollHeight - el.scrollTop
     anchorHeightRef.current = el.scrollHeight
+    // A captured reading position, not a parked target: it is only good while its reader is at it.
+    parkedOffsetRef.current = false
 
     if (liveScrollStateRef.current.kind !== 'bottom') {
       capturePrependBaseline()
@@ -1160,6 +1177,19 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
   const scrollSessionId = useThreadSessionScrollId(sessionId)
 
+  // The sticky follow's armed state, owned by this pane.
+  //
+  // A live POSITION SAMPLE (liveScrollStateRef) can sit outside the bottom band
+  // for a frame or two while the follow is a step behind: a streamed chunk that
+  // lands before the re-pin, the composer clearance growing under a keystroke, a
+  // row re-measuring under content-visibility. Deriving the follow from that
+  // sample parked live turns a message above their tail, pill showing, for the
+  // rest of the session — the "it doesn't stay pinned to the bottom" report —
+  // and the library's own latch then suppresses its resize follow, so nothing
+  // ever re-armed it. Only reader input disarms the follow here; anything that
+  // lands back inside the band arms it again.
+  const followArmedRef = useRef(true)
+
   useThreadBottomFollow({
     isAtBottom,
     isHistorical,
@@ -1170,7 +1200,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     scrollToBottomUnlessSelecting
   })
   useThreadEditHold(scrollRef, stopScroll)
-  useThreadRunStartSnap(cancelRestoreRef, scrollRef, scrollToBottomUnlessSelecting)
+  useThreadRunStartSnap(cancelRestoreRef, scrollRef, scrollToBottomUnlessSelecting, followArmedRef)
 
   // Live scroll state of the CURRENT session, updated on every scroll event
   // AND on content height changes (ResizeObserver). The RO leg is what keeps
@@ -1182,6 +1212,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   const restoredStorageKeyRef = useRef(scrollStorageKey)
 
   const liveScrollStateRef = useRef<ThreadScrollState>(THREAD_SCROLL_BOTTOM)
+
   // Key the restore loop has already applied to the current transcript — the
   // record gate: an instance records only the state it actually showed under
   // its own key (an empty-transcript instance still holds the PREVIOUS
@@ -1190,6 +1221,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
   useThreadResizePin({
     clearanceRef,
+    followArmedRef,
     isHistorical,
     isRunningRef,
     isSelecting: hasTranscriptTextSelection,
@@ -1198,6 +1230,54 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     paneVisible,
     stick
   })
+
+  // The reader's own scroll decides the sticky follow: use-stick-to-bottom's
+  // escape heuristic misses a scrollbar drag / keyboard page / find-in-page jump
+  // that lands in the same frame as a content resize, which a live turn makes
+  // every few frames. Only an actual upward move out of the bottom band disarms;
+  // landing back inside it arms again.
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- DOM-event cache (scroll/wheel listener), not an atom mirror
+  useEffect(() => {
+    const el = scrollRef.current
+
+    if (!el || !paneVisible) {
+      return
+    }
+
+    let lastScrollTop = el.scrollTop
+
+    const onWheel = (event: WheelEvent) => {
+      // A wheel/trackpad scroll-up is explicit reading intent even when the
+      // transcript grew under the gesture, which can make the net scrollTop
+      // movement look downward.
+      if (event.deltaY < 0) {
+        followArmedRef.current = false
+        stopScroll()
+      }
+    }
+
+    const onScroll = () => {
+      const nextState = threadScrollStateFromMetrics(el)
+      const movedUpPx = el.scrollTop - lastScrollTop
+
+      lastScrollTop = el.scrollTop
+
+      if (shouldDisarmThreadFollow({ armed: followArmedRef.current, movedUpPx, next: nextState })) {
+        followArmedRef.current = false
+        stopScroll()
+      } else if (nextState.kind === 'bottom') {
+        followArmedRef.current = true
+      }
+    }
+
+    el.addEventListener('scroll', onScroll, { passive: true })
+    el.addEventListener('wheel', onWheel, { passive: true })
+
+    return () => {
+      el.removeEventListener('scroll', onScroll)
+      el.removeEventListener('wheel', onWheel)
+    }
+  }, [paneVisible, scrollRef, stopScroll])
 
   // Persist the live position on app close, so a reading position survives a
   // quit without a session switch (the switch cleanup below only runs on
@@ -1317,6 +1397,9 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     // here every scroll/RO event describes the restored session.
     liveScrollStateRef.current = target
     loadTargetRef.current = target
+    // A remembered offset is the reader's own position, so the follow stays
+    // disarmed until they come back to the bottom; a bottom target follows.
+    followArmedRef.current = target.kind === 'bottom'
 
     stopScroll()
 
@@ -1324,9 +1407,15 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     // event it fires is recognised as ours below and cannot cancel the restore.
     let ownScrollTop: number | null = null
 
+    // The transcript height that apply was measured against: a browser clamp (a shrinking card, the
+    // composer clearance growing) changes the height under the apply, and only that kind of deviation
+    // is forgiven during the landing.
+    let ownHeight: number | null = null
+
     const applyTarget = (node: HTMLElement) => {
       node.scrollTop = threadScrollTargetTop(target, node)
       ownScrollTop = node.scrollTop
+      ownHeight = node.scrollHeight
     }
 
     applyRestoreRef.current = () => {
@@ -1390,6 +1479,8 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
           // effect flips settled once it consumes the parked value.
           restoreFromBottomRef.current = target.fromBottom + node.clientHeight
           anchorHeightRef.current = height
+          // The reader asked for this offset; it is a target, not a captured position.
+          parkedOffsetRef.current = true
           // Wake paging even when the current render budget has stopped growing.
           autoGrowPagesRef.current = 0
           setRestoreGrowTick(tick => tick + 1)
@@ -1457,8 +1548,13 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       // Input wins even at a clamped top, where no scroll event fires.
       stopScroll()
       loadSettledRef.current = true
-      liveScrollStateRef.current = threadScrollStateFromMetrics(el)
+      const cancelled = threadScrollStateFromMetrics(el)
+
+      liveScrollStateRef.current = cancelled
+      followArmedRef.current = cancelled.kind === 'bottom'
       restoreFromBottomRef.current = el.scrollHeight - el.scrollTop
+      // The reader's own position, captured: only good while they are still at it.
+      parkedOffsetRef.current = false
     }
 
     cancelRestoreRef.current =
@@ -1492,6 +1588,17 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     // cancels — the library's own scroll handler stops the animation too.
     let lastObservedScrollTop = el.scrollTop
 
+    // A position neither this effect nor use-stick-to-bottom produced is the
+    // user's (scrollbar drag, rail jump, find-in-page reveal) and ends the
+    // restore like wheel input does — otherwise the next ResizeObserver tick
+    // would rewrite scrollTop over a genuine scroll. Once cancelled, skip the
+    // scrollHeight read on every future scroll frame.
+    //
+    // An in-flight restore forgives a small deviation from its own target ONLY when the transcript
+    // height changed under it (see THREAD_SCROLL_GLUE_TOLERANCE_PX): that is the browser clamping
+    // after a same-frame resize, and the app's recorded scrollTop is stale by exactly that jitter.
+    // A reader's scrollbar drag changes no height and still cancels. The restoreActive guard stays
+    // first: the height read below must not run on every scroll frame once the restore is over.
     const onScroll = () => {
       const nextScrollTop = el.scrollTop
       const previousScrollTop = lastObservedScrollTop
@@ -1501,10 +1608,29 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
         return
       }
 
-      if (nextScrollTop === ownScrollTop || nextScrollTop === threadScrollTargetTop(target, el)) {
+      const targetTop = threadScrollTargetTop(target, el)
+
+      if (
+        isOwnThreadScroll({
+          heightChanged: ownHeight !== null && el.scrollHeight !== ownHeight,
+          loadSettled: loadSettledRef.current,
+          ownScrollTop,
+          scrollTop: el.scrollTop,
+          targetTop
+        })
+      ) {
+        if (el.scrollTop !== ownScrollTop) {
+          ownScrollTop = el.scrollTop
+        }
+
         return
       }
 
+      // While the spring writes scrollTop, the browser reports each downward step
+      // as a scroll event. That is our animation, not the user; cancelling restore
+      // on frame 1 would drop resize protection for the rest of the jump. An
+      // upward move is a genuine takeover (wheel/touch/key/scrollbar) and still
+      // cancels — the library's own scroll handler stops the animation too.
       if (smoothJumpRef.current > 0 && nextScrollTop >= previousScrollTop) {
         return
       }
@@ -1544,6 +1670,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       target = THREAD_SCROLL_BOTTOM
       restoreFromBottomRef.current = null
       liveScrollStateRef.current = target
+      followArmedRef.current = true
       restoreActive = true
 
       const instant = animation === 'instant'
@@ -1639,8 +1766,19 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     if (!loadSettledRef.current && restoreFromBottomRef.current != null) {
       cancelRestoreRef.current?.()
       restoreFromBottomRef.current = null
+
+      // The parked offset never became reachable: the mounted window cannot cover it — its older
+      // pages failed to arrive (a remote page resolving false), or the session has no more history
+      // to pull. Leaving the viewport where the clamped restore dropped it strands the reader at
+      // the TOP of the loaded rows: not the position they left, not the tail, and with nothing left
+      // that will move them. Default to the bottom — the same landing a session with no remembered
+      // position gets — so the reader always ends where they can scroll from.
+      void scrollToBottomUnlessSelecting('instant')
+      liveScrollStateRef.current = THREAD_SCROLL_BOTTOM
+      followArmedRef.current = true
+      loadSettledRef.current = true
     }
-  }, [])
+  }, [scrollToBottomUnlessSelecting])
 
   const growWindow = useCallback(async () => {
     if (!paneVisible || windowRequestRef.current || windowCommitRef.current != null) {
@@ -1772,8 +1910,19 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       el.scrollHeight > (anchorHeightRef.current ?? 0) &&
       el.scrollHeight >= restoreFromBottom
     ) {
-      el.scrollTop = el.scrollHeight - restoreFromBottom
+      // A captured anchor with a reader who has since moved is stale: applying it would drag them
+      // back to where they were when it was taken — an unconditional app write, with no library
+      // escape able to stop it. Drop it instead; a parked-offset TARGET is applied regardless,
+      // because its reader was clamped away from the position they asked for.
+      if (
+        parkedOffsetRef.current ||
+        shouldApplyThreadScrollAnchor({ anchor: restoreFromBottom, anchorHeight: anchorHeightRef.current, metrics: el })
+      ) {
+        el.scrollTop = el.scrollHeight - restoreFromBottom
+      }
+
       restoreFromBottomRef.current = null
+      parkedOffsetRef.current = false
       // Consuming a parked offset (clamped-exit) means the view just landed at
       // its real reading position — the load is settled from here on.
       loadSettledRef.current = true

@@ -100,6 +100,12 @@ export function shouldAbsorbViewportGrowClamp(
 
 export interface UseThreadResizePinOptions {
   clearanceRef: RefObject<HTMLDivElement | null>
+  /** The sticky follow's armed state, owned by the pane: the reader never left
+   *  the bottom. It decides the pin, not the previous frame's position sample —
+   *  a frame that could not be pinned (inline edit, composer-only resize) left
+   *  that sample outside the band and used to disable every later re-pin of the
+   *  same turn. */
+  followArmedRef?: RefObject<boolean>
   isHistorical: boolean
   isRunningRef: RefObject<boolean>
   isSelecting: (el: HTMLElement) => boolean
@@ -123,6 +129,7 @@ export interface UseThreadResizePinOptions {
  */
 export function useThreadResizePin({
   clearanceRef,
+  followArmedRef,
   isHistorical,
   isRunningRef,
   isSelecting,
@@ -245,14 +252,28 @@ export function useThreadResizePin({
       }
 
       // Same transcript-only metric as the restore loop (resizeShouldPinBottom);
-      // use-stick-to-bottom stays the single scroll owner otherwise.
-      if (
-        resizeShouldPinBottom(el, previousResizeMetrics, nextResizeMetrics, {
-          isSelecting,
-          running: isRunningRef.current,
-          settledLive
-        })
-      ) {
+      // use-stick-to-bottom stays the single scroll owner otherwise. The follow's
+      // armed flag — not the last position sample — decides whether this reader
+      // is still following the tail, so a reader who scrolled up is never yanked
+      // back (#108941) while a live turn one unpinnable frame behind is still
+      // re-pinned.
+      const pinnedByPosition = resizeShouldPinBottom(el, previousResizeMetrics, nextResizeMetrics, {
+        isSelecting,
+        running: isRunningRef.current,
+        settledLive
+      })
+
+      const pinnedByFollow =
+        Boolean(followArmedRef?.current) &&
+        settledLive &&
+        previousResizeMetrics.clientHeight > 0 &&
+        !el.hasAttribute('data-editing') &&
+        !isSelecting(el) &&
+        (nextResizeMetrics.clientHeight < previousResizeMetrics.clientHeight ||
+          (isRunningRef.current &&
+            shouldReapplyFrozenThreadScrollOffset(THREAD_SCROLL_BOTTOM, true, previousResizeMetrics, nextResizeMetrics)))
+
+      if (pinnedByPosition || pinnedByFollow) {
         const beforeWrite = el.scrollTop
         el.scrollTop = threadScrollTargetTop(THREAD_SCROLL_BOTTOM, nextResizeMetrics)
 
@@ -278,6 +299,7 @@ export function useThreadResizePin({
   }, [
     clearanceRef,
     contentRef,
+    followArmedRef,
     isHistorical,
     isRunningRef,
     isSelecting,

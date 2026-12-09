@@ -175,11 +175,21 @@ export type ThreadScrollState = { kind: 'bottom' } | { fromBottom: number; kind:
 
 export const THREAD_SCROLL_BOTTOM: ThreadScrollState = { kind: 'bottom' }
 
-// Within this many pixels of the bottom edge counts as "parked at the bottom".
-// Deliberately tight: use-stick-to-bottom's own near-bottom band re-locks lazy
-// scrollers anyway, and recording a small real offset as `bottom` would yank a
-// reader who stopped just shy of the edge.
-export const THREAD_SCROLL_STICKY_THRESHOLD_PX = 8
+// How far off the bottom a reader can be and still be recorded as "at the bottom".
+//
+// Not a subpixel epsilon. While the transcript re-renders under a reader who is following the tail —
+// a tool card emitting progress, a streaming block, a pruned pane re-laying out — the follow loop is
+// a frame behind the growth, and the live traces show it landing 17-80px off the bottom (e.g.
+// `state: {fromBottom: 24.18, kind: 'offset'}` immediately followed by the same session measuring
+// itself at the bottom). Storing that lag as a deliberate reading position is what made a remembered
+// position drift: restoring it put the reader just outside the follow zone, so the follow disarmed
+// and every later re-render of the same content walked them further up — the reported "it's a few
+// messages up again, and the agent isn't even making new messages" (the growth is the same card
+// re-rendering). The harness measures a message row at 396px; in the app the band is at most about
+// one short one-line message, and it sits at the very bottom of the scroll area where the reader is
+// looking at the tail anyway — so the reader who stopped just shy of the edge is yanked by an amount
+// they cannot see, and no position inside the band is meaningfully different from the bottom.
+export const THREAD_SCROLL_STICKY_THRESHOLD_PX = 96
 
 export type ThreadScrollMetrics = {
   clientHeight: number
@@ -201,6 +211,45 @@ export function threadScrollStateFromMetrics(
   return fromBottom <= threshold ? THREAD_SCROLL_BOTTOM : { fromBottom, kind: 'offset' }
 }
 
+/**
+ * How far a scrollTop may sit from an in-flight restore's target and still count as the app's own
+ * scroll rather than the reader's.
+ *
+ * The app records `ownScrollTop` when it applies a target, but a content resize in the same frame (a
+ * shrinking card, the composer clearance growing) makes the browser clamp scrollTop before the app
+ * measures the new height — so `ownScrollTop` is stale by exactly that jitter, and the scroll
+ * handler's exact-match test called the app's own clamp a FOREIGN scroll. That cancelled the restore
+ * and left the reader wherever the transient frame was, which is the reported "I scrolled to the
+ * bottom, bounced, and came back a few messages up": live trace has it as top=192 own=206,
+ * top=1198 own=1212, top=509 own=523, top=1914 own=1927 — every one 13-14px, every one with the
+ * target already at the new bottom. Well inside a message row, so a real scrollbar drag, rail jump or
+ * find-in-page reveal still ends the restore.
+ */
+export const THREAD_SCROLL_GLUE_TOLERANCE_PX = 32
+
+/**
+ * True when a scroll position is the app's own rather than reader input: either the position it
+ * applied itself, or — while the restore is still landing — a small deviation from its target, which
+ * is the browser clamping after a same-frame content resize.
+ */
+export function isOwnThreadScroll(args: {
+  heightChanged: boolean
+  loadSettled: boolean
+  ownScrollTop: number | null
+  scrollTop: number
+  targetTop: number
+}): boolean {
+  if (args.scrollTop === args.ownScrollTop || args.scrollTop === args.targetTop) {
+    return true
+  }
+
+  return (
+    !args.loadSettled &&
+    args.heightChanged &&
+    Math.abs(args.scrollTop - args.targetTop) <= THREAD_SCROLL_GLUE_TOLERANCE_PX
+  )
+}
+
 /** The scrollTop that re-applies `state` at the current content height. */
 export function threadScrollTargetTop(
   state: ThreadScrollState,
@@ -209,6 +258,88 @@ export function threadScrollTargetTop(
   const max = Math.max(0, metrics.scrollHeight - metrics.clientHeight)
 
   return state.kind === 'bottom' ? max : Math.max(0, max - state.fromBottom)
+}
+
+/** How far a reader may drift from a captured anchor and still count as still at it. */
+export const THREAD_SCROLL_ANCHOR_DRIFT_PX = 32
+
+/**
+ * May a parked anchor be applied to the viewport as it stands now?
+ *
+ * `restoreFromBottomRef` carries two different things through the same slot:
+ *
+ * - a CAPTURED anchor (a prepend/expand, or a restore the reader's own input cancelled) recording
+ *   where the reader WAS — a bottom intent as `clientHeight`, otherwise their distance from the
+ *   transcript bottom. Applying that to a reader who has since scrolled drags them back to a stale
+ *   position, and it is an unconditional app write: no library escape can protect them from it. The
+ *   probe build of 2026-10-30 has the shape — a settled reader left the bottom, the next streamed
+ *   growth re-pinned them to the bottom, and the session was then recorded as `{kind:'bottom'}`, so
+ *   the tab could never come back to where it was left.
+ * - a PARKED OFFSET target (an unreachable remembered offset, parked on the settle loop's clamped
+ *   exit) which is the position the reader ASKED for and is applied when the content finally covers
+ *   it; its reader is still at the bottom of the short transcript, because that is where the clamp
+ *   put them.
+ *
+ * So a captured anchor is applied when it still describes the reader — where the anchor puts them, or
+ * the scrollTop they had when it was taken, so a prepend the browser has not yet adjusted for still
+ * lands. Anything else means they have moved on, and the anchor is dropped rather than applied
+ * behind them.
+ */
+export function shouldApplyThreadScrollAnchor(args: {
+  anchor: number
+  anchorHeight: number | null
+  metrics: ThreadScrollMetrics
+}): boolean {
+  const { anchor, anchorHeight, metrics } = args
+  const fromContentBottom = metrics.scrollHeight - metrics.scrollTop
+
+  // Still where the anchor puts them (the browser adjusted scrollTop for the prepend itself), or
+  // still at the scrollTop they had when it was taken (it has not adjusted yet). A reader who has
+  // scrolled is at neither, and gets nothing.
+  if (Math.abs(fromContentBottom - anchor) <= THREAD_SCROLL_ANCHOR_DRIFT_PX) {
+    return true
+  }
+
+  return anchorHeight !== null && Math.abs(metrics.scrollTop - (anchorHeight - anchor)) <= THREAD_SCROLL_ANCHOR_DRIFT_PX
+}
+
+/**
+ * The reader has left the bottom band and the sticky follow must be disarmed.
+ *
+ * The follow is only correct while the reader is AT the bottom, and the app knows that from its own
+ * classification — the same one that records the reading position. It must act on it here rather
+ * than leave the escape to use-stick-to-bottom's heuristic: that heuristic drops the reader's own
+ * scroll whenever a content resize landed in the same frame (`if (state.resizeDifference ||
+ * scrollTop === ignoreScrollToTop) return`, before it can set `escapedFromLock`), and its only other
+ * escape is `handleWheel`, which needs a wheel event. A live turn resizes the transcript every few
+ * frames, so scrollbar drags, keyboard pages and find-in-page reveals — the moves that cover
+ * hundreds of pixels in a single scroll event, which no wheel can produce — routinely failed to
+ * escape: the follow stayed locked and the next growth re-pinned the bottom over the reader.
+ * Measured live (the `[scroll-trace]` probe, the build of 2026-10-30 11:37-14:07): every one of
+ * those positions was destroyed 4-28ms after it was taken, every yank landing on the library's own
+ * target (`scrollHeight - 1 - clientHeight`, one pixel short of `threadScrollTargetTop`), and the
+ * position was then recorded as `{kind:'bottom'}` — which is why the per-session store held nothing
+ * but bottoms and a tab never came back where it was left.
+ *
+ * A transition only: an app write at an offset (an offset restore, a prepend anchor, "Show earlier")
+ * already stops the follow before it moves the viewport, and re-running this on every scroll event
+ * would be a no-op anyway — but keeping it a transition means the disarm costs one call per escape.
+ */
+export const THREAD_SCROLL_DISARM_EPSILON_PX = 0.5
+
+export function shouldDisarmThreadFollow(args: {
+  armed: boolean
+  movedUpPx: number
+  next: ThreadScrollState
+}): boolean {
+  // The reader must actually have moved the viewport UP, out of the bottom band. Growth, the
+  // composer clearance changing under a keystroke, and the library's one-frame-stale follow all
+  // classify `offset` without moving scrollTop; disarming on those left a live turn parked a
+  // message above its tail with the follow switched off for the rest of the session — the "it
+  // doesn't stay pinned to the bottom" report — because the library's escape latch (which
+  // `stopScroll` sets) suppresses its resize follow entirely. Direction, not a position sample: a
+  // sample can already be out of the band from a frame that landed before the reader arrived.
+  return args.armed && args.next.kind === 'offset' && args.movedUpPx < -THREAD_SCROLL_DISARM_EPSILON_PX
 }
 
 // Composer metrics write --composer-measured-height onto the chat surface,
