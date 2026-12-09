@@ -417,8 +417,8 @@ def test_interrupted_turn_boundary_says_stopped_not_not_processed(tmp_path, monk
     assert FAILED_TURN_NOTICE not in boundary["content"]
     assert boundary["display_kind"] == FAILED_TURN_DISPLAY_KIND  # still a boundary, never a reply
 
-    # A supersede names no issuer in the trimmed copy: it must not blame the owner's Stop, and
-    # stays the neutral stopped wording (the fork's per-issuer wording fired 0 times in 6 days).
+    # A supersede is NOT a neutral stop: the reader's next message is already the live request, so
+    # the copy says who stopped it and must not advise resending the message that is already running.
     seed_messages(db, sid, {"role": "user", "content": "and why the other thread"})
     _close_durable_failed_turn(agent, {
         "completed": False, "interrupted": True, "failed": False,
@@ -428,10 +428,11 @@ def test_interrupted_turn_boundary_says_stopped_not_not_processed(tmp_path, monk
         "messages": [{"role": "user", "content": "and why the other thread"}],
     })
     assert written[-1]["content"] == (
-        "This turn was stopped before the model finished its reply, so there is no answer to it. "
-        "Send the message again to get one."
+        "This turn was stopped by your next message before the model finished its reply, "
+        "so this request has no answer."
     )
     assert "You stopped" not in written[-1]["content"]
+    assert "Send the message again" not in written[-1]["content"]
 
     # A stop that lands after a tool already ran keeps the hedge and stays neutral (the issuer is
     # not part of the trimmed copy), so a watchdog stop cannot be read as the owner's own Stop.
@@ -452,10 +453,13 @@ def test_interrupted_turn_boundary_says_stopped_not_not_processed(tmp_path, monk
         "turn_exit_reason": "interrupted_by_system(turn_timeout)", "messages": trailing,
         "current_turn_user_idx": 0,
     })
+    # A system stop names the producer from the exit reason, so a watchdog stop reads as what it
+    # was — never as the owner's own Stop — and still hedges about actions that already ran.
     assert written[-1]["content"] == (
-        "This turn was stopped before the model finished its reply. Some actions may already "
-        "have run; verify their effects before resending."
+        "This turn was stopped by turn timeout before the model finished its reply. Some actions "
+        "may already have run; verify their effects before resending."
     )
+    assert "You stopped" not in written[-1]["content"]
 
     # A result that minted no exit reason gets the neutral wording, never a guess about who stopped.
     seed_messages(db, sid, {"role": "user", "content": "neutral case"})

@@ -1988,6 +1988,7 @@ def _close_durable_failed_turn(agent, result: Any) -> None:
             "content": failed_turn_notice(
                 turn_messages,
                 interrupted=bool(result.get("interrupted")),
+                turn_exit_reason=result.get("turn_exit_reason"),
                 interrupt_reason=result.get("interrupt_reason"),
             ),
             "display_kind": FAILED_TURN_DISPLAY_KIND,
