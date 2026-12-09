@@ -691,6 +691,9 @@ class SubagentEventPayload(Payload):
     delegation_id: str | None = None
     depth: int | None = None
     model: str | None = None
+    #: WHO the child runs as (persona/route label + profile), fixed at dispatch; optional like the rest.
+    agent_type: str | None = None
+    profile: str | None = None
     tool_count: int | None = None
     toolsets: list[str] | None = None
     input_tokens: int | None = None

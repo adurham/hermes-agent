@@ -318,6 +318,25 @@ def _short(text: str, n: int) -> str:
     return (text[:n] + "...") if len(text) > n else text
 
 
+def child_profile_label(profile_home: Any = None) -> Optional[str]:
+    """Name of the profile a child runs as.
+
+    ``profile_home`` is a route's profile directory (``TaskRoute.profile_home``); ``None`` means the child was not
+    profile-routed and runs as the profile this process is serving. Display-only: never used to resolve a scope,
+    only to NAME the identity a subagent surface shows (Desktop composer roster, CLI dock).
+    """
+    if profile_home is not None:
+        name = getattr(profile_home, "name", None)
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    with _quiet(None):
+        from hermes_cli.profiles import current_profile_name
+        name = current_profile_name()
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    return None
+
+
 class _ChildProgressRelay:
     """Callable relaying one child's events to the parent display. CLI: prints tree-view lines above the parent's
     delegation spinner. Gateway: batches tool names (``_BATCH_SIZE``) and relays to the parent's progress callback,
@@ -328,7 +347,7 @@ class _ChildProgressRelay:
 
     def __init__(
         self, task_index: int, goal: str, spinner: Any, parent_cb: Any, task_count: int,
-        subagent_id, parent_id, depth, model, toolsets, session_ref,
+        subagent_id, parent_id, depth, model, toolsets, session_ref, agent_type=None, profile=None,
     ) -> None:
         self.task_index, self.task_count, self.goal_label = task_index, task_count, (goal or "").strip()
         # session_ref is a SHARED dict filled in later by the caller — keep the identity.
@@ -336,6 +355,10 @@ class _ChildProgressRelay:
         self.subagent_id, self.parent_id, self.depth, self.model, self.toolsets = (
             subagent_id, parent_id, depth, model, toolsets
         )
+        # WHO this child runs as (persona + profile), fixed at dispatch: relayed on every event so a surface can
+        # name them before the first snapshot poll (and for a child that never gets one).
+        self.agent_type = (agent_type or "").strip() or None
+        self.profile = (profile or "").strip() or None
         self.batch: list[str] = []
         self.parent_scope: Any = None  # owning parent agent; set by _build_child_progress_callback
         self.tool_count = 0  # per-subagent running counter
@@ -352,6 +375,12 @@ class _ChildProgressRelay:
     def _identity_kwargs(self) -> dict[str, Any]:
         kw: dict[str, Any] = {"task_index": self.task_index, "task_count": self.task_count, "goal": self.goal_label}
         kw.update({k: getattr(self, k) for k in ("subagent_id", "parent_id", "depth", "model") if getattr(self, k) is not None})
+        # Dispatch-fixed identity of WHO this child is, not just what it runs on: the persona (the model-map route
+        # label the child was dispatched with) and the profile (config/keys/skills identity) it runs as. Surfaces
+        # show "model · persona · profile"; without these the row shows only the model.
+        for key in ("agent_type", "profile"):
+            if getattr(self, key):
+                kw[key] = getattr(self, key)
         if self.toolsets is not None:
             kw["toolsets"] = list(self.toolsets)
         # child_session_id / delegation_id are filled into the shared ref once
@@ -458,9 +487,14 @@ def _build_child_progress_callback(
     task_index: int, goal: str, parent_agent, task_count: int = 1, *, subagent_id: Optional[str] = None,
     parent_id: Optional[str] = None, depth: Optional[int] = None, model: Optional[str] = None,
     toolsets: Optional[list[str]] = None, session_ref: Optional[dict[str, Any]] = None,
+    agent_type: Optional[str] = None, profile: Optional[str] = None,
 ) -> Optional[callable]:
     """Relay for one child's events (see ``_ChildProgressRelay``), or None when the parent has neither a spinner nor a
-    progress callback — the child then runs with no progress callback at all (zero behavior change)."""
+    progress callback — the child then runs with no progress callback at all (zero behavior change).
+
+    ``agent_type``/``profile`` are WHO the child is running as (route label + profile name), fixed at dispatch;
+    they ride every relayed event for surfaces that name a subagent rather than only its model.
+    """
     spinner = getattr(parent_agent, "_delegate_spinner", None)
     parent_cb = getattr(parent_agent, "tool_progress_callback", None)
     if not spinner and not parent_cb:
@@ -469,7 +503,8 @@ def _build_child_progress_callback(
         # Not an identity kwarg (underscore-prefixed, never relayed); only scopes the batch ordinal.
         session_ref["_parent_scope"] = parent_agent
     relay = _ChildProgressRelay(
-        task_index, goal, spinner, parent_cb, task_count, subagent_id, parent_id, depth, model, toolsets, session_ref,
+        task_index, goal, spinner, parent_cb, task_count, subagent_id, parent_id, depth, model, toolsets,
+        session_ref, agent_type=agent_type, profile=profile,
     )
     relay.parent_scope = parent_agent
     return relay

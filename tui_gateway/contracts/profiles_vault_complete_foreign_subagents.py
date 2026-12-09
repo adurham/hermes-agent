@@ -704,6 +704,10 @@ class SubagentSnapshot(Result):
     goal: str | None = None
     delegation_id: str | None = None
     model: str | None = None
+    #: WHO the child runs as, fixed at dispatch: the route/persona label it was dispatched with and the profile
+    #: it runs under. The Desktop composer roster renders "model · persona · profile"; older emitters omit them.
+    agent_type: str | None = None
+    profile: str | None = None
     started_at: float | None = None
     status: SubagentStatus | None = None
     tool_count: int | None = None
