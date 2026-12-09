@@ -6,7 +6,7 @@ import { useI18n } from '@/i18n'
 import { distributionLabelKey } from '@/lib/distribution-label'
 import { ExternalLink } from '@/lib/external-link'
 import { shortVersion } from '@/lib/version-label'
-import { $updateStatus, sourceUpdateTrack, type SourceUpdateTrack } from '@/store/updates'
+import { $updateStatus, sourceUpdateTrack, type SourceUpdateTrack, type UpdateTarget } from '@/store/updates'
 
 /**
  * Human label for an external build's runtime source: the resolution rung
@@ -105,6 +105,9 @@ interface VersionDetailsProps {
   channelAction?: ReactNode
   /** False when the caller already names each participant (the redesign's Version card). */
   showVersions?: boolean
+  /** Which side this panel is speaking about. `backend` names the commit the connected process
+   *  LOADED; anything else names this install's stamp. */
+  target?: UpdateTarget
 }
 
 /**
@@ -127,11 +130,18 @@ export function VersionDetails(props: VersionDetailsProps): ReactElement | null 
 function VersionDetailsList({
   channelAction,
   showVersions = true,
+  target,
   track,
   version
 }: VersionDetailsProps & { track: SourceUpdateTrack | null }): ReactElement {
   const { t } = useI18n()
   const u = t.updates
+
+  // The backend view names the process that answered: its own loaded commit. On a remote
+  // connection `version.commit` is THIS install's stamp, so the old row named the wrong tree.
+  const backendCommit = target === 'backend' ? version.backendCommit || '' : ''
+  const commit = backendCommit || version.commit
+  const commitIsThisInstall = !backendCommit
 
   const source =
     version.source === 'ci' ? 'CI' : version.source ? version.source[0].toUpperCase() + version.source.slice(1) : null
@@ -162,18 +172,20 @@ function VersionDetailsList({
   return (
     <dl className="grid gap-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-3 text-sm">
       <VersionRows show={showVersions} version={version} />
-      {version.commit && (
+      {commit && (
         <div className="flex justify-between gap-4">
           <dt className="text-muted-foreground">{u.versionDetailsCommit}</dt>
           <dd className="break-all text-right">
             <ExternalLink
               className="break-all font-mono text-xs"
-              href={`https://github.com/NousResearch/hermes-agent/commit/${version.commit}`}
+              href={`https://github.com/NousResearch/hermes-agent/commit/${commit}`}
               native
             >
-              {version.commit.slice(0, 14)}
+              {commit.slice(0, 14)}
             </ExternalLink>
-            {version.dirty && <span className="text-warning"> {u.versionDetailsUncommittedChanges}</span>}
+            {commitIsThisInstall && version.dirty && (
+              <span className="text-warning"> {u.versionDetailsUncommittedChanges}</span>
+            )}
           </dd>
         </div>
       )}
