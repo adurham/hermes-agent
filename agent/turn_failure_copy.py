@@ -99,14 +99,46 @@ def untyped_failed_turn_display_kind(role: Any, content: Any) -> Optional[str]:
     return None
 
 
-def failed_turn_notice(turn_messages: Any) -> str:
-    """Boundary copy for a failed turn: never claim "not processed" when a tool may have run."""
+def turn_ran_tools(turn_messages: Any) -> bool:
+    """True when this turn's rows show a tool result or an assistant tool call (side effects possible)."""
     for row in turn_messages or ():
         if isinstance(row, dict) and (
             row.get("role") == "tool" or (row.get("role") == "assistant" and row.get("tool_calls"))
         ):
-            return PARTIAL_FAILED_TURN_NOTICE
-    return FAILED_TURN_NOTICE
+            return True
+    return False
+
+
+def interrupted_turn_notice(turn_messages: Any, *, interrupt_reason: Any = None) -> str:
+    """Boundary copy for a turn an interrupt (a Stop, a superseding message, a watchdog) ended.
+
+    Names the stop and never the failure: the request WAS processed up to the moment the loop was
+    told to stop. The recorded cause (``result["interrupt_reason"]``, ``agent._tool_interrupt_reason``)
+    distinguishes the owner's own Stop; any other cause stays neutral — every system producer that
+    calls ``interrupt()`` without a ``tool_reason`` looks the same, so an absent issuer is not
+    evidence of a human.
+    """
+    cause = str(interrupt_reason or "").strip()
+    # The cause strings are owned by agent/interrupt_control.py (lazy: keep this copy module free
+    # of the interrupt runtime's import graph).
+    from agent.interrupt_control import STOP_INTERRUPT_REASON
+    lead = "You stopped this turn" if cause == STOP_INTERRUPT_REASON else "This turn was stopped"
+    if turn_ran_tools(turn_messages):
+        return (f"{lead} before the model finished its reply. Some actions may already have run; "
+                f"verify their effects before resending.")
+    return (f"{lead} before the model finished its reply, so there is no answer to it. "
+            "Send the message again to get one.")
+
+
+def failed_turn_notice(
+    turn_messages: Any, *, interrupted: bool = False, interrupt_reason: Any = None,
+) -> str:
+    """Boundary copy for a turn that ended without an assistant row: never claim "not processed"
+    when a tool may have run, and never call an interrupt a failure (``interrupted``: the loop
+    exited on a stop; ``interrupt_reason`` names who asked for it)."""
+    if interrupted:
+        return interrupted_turn_notice(turn_messages, interrupt_reason=interrupt_reason)
+    return PARTIAL_FAILED_TURN_NOTICE if turn_ran_tools(turn_messages) else FAILED_TURN_NOTICE
 
 
 def provider_label_for(provider: Any) -> str:
