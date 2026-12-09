@@ -39,7 +39,7 @@ _HANDOFF_ECHO_RETRY_HINT = (
 # Ephemeral retry scaffolding rows popped before the final answer becomes durable.
 _EPHEMERAL_SCAFFOLDING_FLAGS = (
     "_thinking_prefill", "_empty_recovery_synthetic", "_empty_terminal_sentinel",
-    "_dropped_toolcall_nudge",
+    "_dropped_toolcall_nudge", "_turn_contract_nudge",
 )
 
 
@@ -254,7 +254,7 @@ def finish_text_response(
     # conversation context and the cached prompt prefix stay byte-identical.
     from agent.agent_runtime_helpers import (
         intent_ack_continuation_mode, looks_like_degenerate_final, promoted_reasoning_announces_action,
-        tool_results_this_turn, trailing_continue_intent,
+        tool_calls_this_turn, tool_results_this_turn, trailing_continue_intent,
     )
 
     _ack_mode = intent_ack_continuation_mode(agent)
@@ -422,6 +422,22 @@ def finish_text_response(
     if _sg.continue_turn:
         final_response = None
         return _verdict("continue")
+
+    # Turn-close contract (agent/turn_final_response_contract.py, agent/end_turn.py): a turn
+    # that used a tool may not end on prose — the model must call end_turn and its summary IS
+    # the reply. Judged after the stop gates and before the output transform, so a plugin
+    # rewrite still reaches the delivered text.
+    from agent.turn_final_response_contract import apply_turn_contract
+    _tc = apply_turn_contract(
+        agent, messages=messages, final_msg=final_msg,
+        tool_calls_this_turn=tool_calls_this_turn(messages),
+    )
+    if _tc.reprompt:
+        agent._session_messages = messages
+        final_response = None
+        return _verdict("continue")
+    if _tc.final_response is not None:
+        final_response = _tc.final_response
 
     # Plugins rewrite the reply BEFORE it is appended and flushed: SQLite treats a non-blank
     # assistant row as settled, so a transform after this write would reach the user but never
