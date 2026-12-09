@@ -9,7 +9,15 @@ lost attempt:
   A2  an elapsed ``claim_expires`` never leaves the card ``running`` after one tick, even
       with no heartbeat and no pid (and even behind a settled owner receipt);
   A3  every such booking increments ``consecutive_failures``, so ``kanban.failure_limit``
-      covers this outcome class and the card blocks at the limit.
+      covers this outcome class and the card blocks at the limit — EXCEPT an attempt the
+      owner settled ``interrupted`` itself, which is not a card verdict and charges nothing;
+
+Three fork tests that drive ``gateway.session_managed_worker._record_lost_attempt`` /
+``ManagedWorker.loss_state`` (a drain-time owner state, a SIGKILLed child's wait status, and a
+``close()`` that must write no loss note) are NOT ported here: that CALLER lives in
+``gateway/session_managed_worker.py``, which no S4 unit owns. The recorder they feed
+(``gateway.session_kanban.record_worker_loss``) does carry ``owner`` / ``exit_status`` /
+``owner_closed`` / ``memory``; the tests belong with the slice that ports that caller.
 """
 
 from __future__ import annotations
@@ -69,7 +77,7 @@ class _Board:
         self, tid: str = "t_lost", *, worker_pid=None, record_worker_pid: bool = True,
         claim_expires_in: int = 900, heartbeat_age=None, owner: bool = True,
         admission=("terminal", "interrupted"), worker_lost=None, dead_seconds: int = 120,
-        owner_pid=None,
+        owner_pid=None, loss_extra: dict | None = None,
     ) -> int:
         """A ``running`` card whose managed worker was lost."""
         worker_pid = _absent_pid() if worker_pid is None else int(worker_pid)
@@ -102,7 +110,7 @@ class _Board:
         if worker_lost:
             self.event(tid, run_id, "worker_lost",
                        {"reason": worker_lost, "claim_lock": lock, "run_id": run_id,
-                        "pid": worker_pid, "bound": False}, started + 24)
+                        "pid": worker_pid, "bound": False, **(loss_extra or {})}, started + 24)
         self.conn.commit()
         return run_id
 
@@ -205,20 +213,22 @@ def test_a_crash_whose_output_quotes_protocol_violation_is_not_one(board):
 
 # --- A2: an elapsed claim lock is never "still running" after one tick ---------------------
 
-@pytest.mark.parametrize("shape, error", [
-    (dict(record_worker_pid=False, owner=False), "stale_lock="),
-    (dict(record_worker_pid=False, owner=True), "owner admission settled interrupted"),
-    (dict(owner=False), "stale_lock="),
-    (dict(owner=True, worker_lost="managed_worker_failed"), "managed worker lost: managed_worker_failed"),
+@pytest.mark.parametrize("shape, error, failures", [
+    (dict(record_worker_pid=False, owner=False), "stale_lock=", 1),
+    # The owner's own interrupt is not a card verdict: requeued with no attempt charged
+    # (``owner_attempt_interrupted``).
+    (dict(record_worker_pid=False, owner=True), "owner admission settled interrupted", 0),
+    (dict(owner=False), "stale_lock=", 1),
+    (dict(owner=True, worker_lost="managed_worker_failed"), "managed worker lost: managed_worker_failed", 1),
 ], ids=["no-pid", "no-pid-receipt", "dead-pid", "dead-pid-lost"])
-def test_an_elapsed_claim_never_stays_running_after_one_tick(board, shape, error):
+def test_an_elapsed_claim_never_stays_running_after_one_tick(board, shape, error, failures):
     run_id = board.running("t_lapsed", claim_expires_in=CLAIM_LAPSED, heartbeat_age=None, **shape)
     board.tick(failure_limit=2)
     row, run = board.state("t_lapsed"), board.run(run_id)
     assert row["status"] == "ready"
     assert run["outcome"] == "reclaimed"
     assert error in run["error"]
-    assert row["consecutive_failures"] == 1
+    assert row["consecutive_failures"] == failures
 
 
 def test_a_settled_receipt_with_a_live_gateway_owner_no_longer_holds_the_claim(board):
@@ -306,3 +316,176 @@ def test_a_loss_recorded_against_a_superseded_run_is_dropped(board):
     board.conn.commit()
     record_worker_loss(policy, "managed_worker_failed", pid=1234, bound=False)
     assert count() == 1
+
+
+# --- the loss must say WHY the pipe closed, not only that it did --------------------------
+#
+# 2026-11-17: four card attempts died with ``[managed worker lost: EOFError]`` during two
+# update restarts, and the card that read those records concluded a memory-cgroup OOM kill
+# from a ``free -g`` and one unrelated kernel line. The owner knows the worker's cgroup and
+# the planned-restart marker at the moment of loss; carrying them into the ``worker_lost``
+# payload is what makes the next reader's question answerable.
+
+def test_a_loss_record_carries_the_cgroup_counters_and_the_restart_marker(board, monkeypatch):
+    from gateway import session_kanban
+    run_id = board.running("t_evidence", claim_expires_in=900, heartbeat_age=30)
+    policy = _owner_policy(board, "t_evidence", run_id)
+    monkeypatch.setattr(session_kanban, "_loss_memory",
+                        lambda pid: {"path": "/x.scope", "max": 6442450944,
+                                     "peak": 6597069766, "events": {"oom_kill": 0}})
+    monkeypatch.setattr(session_kanban, "_planned_restart_evidence",
+                        lambda: {"requested_at": 1.0, "age_s": 152})
+
+    session_kanban.record_worker_loss(policy, "EOFError", pid=4242, bound=True)
+
+    payload = json.loads(board.conn.execute(
+        "SELECT payload FROM task_events WHERE task_id='t_evidence' AND kind='worker_lost' "
+        "ORDER BY id DESC LIMIT 1").fetchone()[0])
+    assert payload["reason"] == "EOFError" and payload["bound"] is True
+    assert payload["memory"]["events"]["oom_kill"] == 0
+    assert payload["memory"]["peak"] == 6597069766
+    assert payload["planned_restart"]["age_s"] == 152
+
+
+def test_the_run_error_names_the_cgroup_and_the_planned_restart(board):
+    """The booked crash says ``oom_kill=0`` and the restart age, so memory is not the suspect."""
+    run_id = board.running("t_note", claim_expires_in=900, heartbeat_age=30, worker_lost="EOFError")
+    board.event("t_note", run_id, "worker_lost", {
+        "reason": "EOFError", "run_id": run_id, "pid": 1, "bound": True,
+        "memory": {"max": 6442450944, "peak": 6597069766, "events": {"oom_kill": 0}},
+        "planned_restart": {"age_s": 152},
+    }, NOW + 24)
+    board.conn.commit()
+
+    board.tick(failure_limit=2)
+
+    run = board.run(run_id)
+    assert run["outcome"] == "crashed"
+    assert "managed worker lost: EOFError" in run["error"]
+    assert "oom_kill=0" in run["error"]
+    assert "cgroup peak 6.14 GiB of 6.00 GiB cap" in run["error"]
+    assert "planned restart 152s earlier" in run["error"]
+    # The record says a planned restart was in flight: the host's drain, not the card's work.
+    # (The old assertion here was ``consecutive_failures == 1`` — the charge this card removes.)
+    assert board.state("t_note")["consecutive_failures"] == 0
+    assert json.loads(board.conn.execute(
+        "SELECT payload FROM task_events WHERE task_id='t_note' AND kind='crashed' "
+        "ORDER BY id DESC LIMIT 1").fetchone()[0])["infrastructure"] is True
+
+
+# --- a restart-caused loss is the HOST's, whatever words the worker left --------------------
+#
+# After a worker waits out a planned restart (``test_kanban_worker_restart_patience.py``) the
+# attempt can still end when the drain's cap interrupts the turn. That record no longer quotes
+# "Kanban owner silent for ...": the words are the drain's own, so the booking must read the
+# owner's structured evidence (``planned_restart`` / ``owner.restart_requested``) instead of a
+# phrase, and it must never charge the card — `hermes update` runs on a timer, so a card in
+# flight often enough would otherwise block itself on the third restart.
+
+def test_a_planned_restart_loss_is_booked_host_side_and_charges_nothing(board):
+    run_id = board.running("t_restart", claim_expires_in=900, heartbeat_age=30,
+                           worker_lost="EOFError",
+                           loss_extra={"owner": {"restart_requested": True, "draining": True}})
+
+    board.tick(failure_limit=2)
+
+    row, run = board.state("t_restart"), board.run(run_id)
+    assert row["status"] == "ready" and row["consecutive_failures"] == 0
+    crashed = json.loads(board.conn.execute(
+        "SELECT payload FROM task_events WHERE task_id='t_restart' AND kind='crashed' "
+        "ORDER BY id DESC LIMIT 1").fetchone()[0])
+    assert crashed["infrastructure"] is True
+    assert "managed worker lost: EOFError" in run["error"]
+    assert "owner restart requested" in run["error"]
+
+
+def test_a_planned_restart_never_exhausts_the_strike_free_budget(board):
+    """The fourth restart of one card is still the host's: `hermes update` is not the card's bug."""
+    run_id = board.running("t_many", claim_expires_in=900, heartbeat_age=30, worker_lost="EOFError",
+                           loss_extra={"planned_restart": {"requested_at": 1.0, "age_s": 30}})
+    for _ in range(kbd.INFRA_STRIKE_FREE_LIMIT):
+        board.event("t_many", run_id, "crashed", {
+            "pid": 1, "claimer": "x", "infrastructure": True,
+            "worker_lost": {"reason": "EOFError", "planned_restart": {"requested_at": 1.0, "age_s": 30}},
+        }, NOW + 24)
+    board.conn.commit()
+
+    board.tick(failure_limit=2)
+
+    row = board.state("t_many")
+    assert row["status"] == "ready" and row["consecutive_failures"] == 0
+    assert not any(r["kind"] == "gave_up" for r in board.conn.execute(
+        "SELECT kind FROM task_events WHERE task_id='t_many'"))
+
+
+def test_an_oom_kill_during_a_drain_is_still_the_cards_failure():
+    # The marker says a restart was planned; the cgroup says memory killed the worker anyway.
+    # The counter outranks the marker, so the loss is not booked strike-free.
+    planned = {"reason": "EOFError", "planned_restart": {"requested_at": 1.0, "age_s": 5},
+               "owner": {"draining": True}}
+    assert kanban_owner_recovery.planned_restart_loss(planned) is True
+    assert kanban_owner_recovery.planned_restart_loss(
+        {**planned, "memory": {"events": {"oom_kill": 0}}}) is True
+    assert kanban_owner_recovery.planned_restart_loss(
+        {**planned, "memory": {"events": {"oom_kill": 1}}}) is False
+
+
+# --- the loss must name a SIGNAL, not only the exception's class ---------------------------
+#
+# 2026-11-25: 81 losses read ``managed worker lost: EOFError`` and 80 named no cause at all.
+# At that instant the owner holds the child's wait status — the one field that separates
+# SIGKILL from exit 0 from its own SIGTERM, and the only thing that could name a silent
+# cross-lane kill (two sibling ``ps5-resident-guard-*`` units died ``status=9/KILL`` in the
+# same second as three worker EOFs, with no ``Stopping`` line and no kernel OOM).
+
+def test_the_run_note_names_the_signal_that_killed_the_worker(board):
+    run_id = board.running("t_signal", claim_expires_in=900, heartbeat_age=30,
+                           worker_lost="EOFError",
+                           loss_extra={"exit_status": -9, "owner_closed": False})
+    board.tick(failure_limit=2)
+    run = board.run(run_id)
+    assert run["outcome"] == "crashed"
+    assert "managed worker lost: EOFError" in run["error"]
+    assert "exit=SIGKILL(9)" in run["error"]
+    assert "owner_closed=False" in run["error"]
+    assert board.state("t_signal")["consecutive_failures"] == 1
+
+
+def test_an_oom_killed_worker_still_shows_the_signal_and_is_charged(board):
+    """The wait status adds to the cgroup counter; it never launders an OOM kill as a host fault."""
+    run_id = board.running("t_oom_sig", claim_expires_in=900, heartbeat_age=30,
+                           worker_lost="EOFError",
+                           loss_extra={"exit_status": -9, "owner_closed": False,
+                                       "memory": {"max": 6442450944, "peak": 6442450944,
+                                                  "events": {"oom_kill": 1}}})
+    board.tick(failure_limit=2)
+    run = board.run(run_id)
+    assert "oom_kill=1" in run["error"] and "exit=SIGKILL(9)" in run["error"]
+    assert board.state("t_oom_sig")["consecutive_failures"] == 1
+
+
+def test_a_loss_record_carries_the_wait_status_only_when_it_was_observed(board, monkeypatch):
+    from gateway import session_kanban
+    run_id = board.running("t_status", claim_expires_in=900, heartbeat_age=30)
+    policy = _owner_policy(board, "t_status", run_id)
+    monkeypatch.setattr(session_kanban, "_loss_memory", lambda pid: {})
+
+    session_kanban.record_worker_loss(policy, "EOFError", pid=4242, bound=True,
+                                      exit_status=-9, owner_closed=False)
+    session_kanban.record_worker_loss(policy, "EOFError", pid=4242, bound=True)
+
+    first, second = [json.loads(r[0]) for r in board.conn.execute(
+        "SELECT payload FROM task_events WHERE task_id='t_status' AND kind='worker_lost' ORDER BY id")]
+    assert (first["exit_status"], first["owner_closed"]) == (-9, False)
+    # "not observed" is not "exit 0": a caller that cannot read the status says nothing.
+    assert "exit_status" not in second and "owner_closed" not in second
+
+
+def _spawn_child(script: str):
+    """A real child that only sleeps: the wait status is the test's subject, not its work."""
+    import subprocess
+    import sys
+    return subprocess.Popen([sys.executable, '-c', script], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
