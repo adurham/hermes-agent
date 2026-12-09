@@ -94,6 +94,7 @@ import { closeWorkspaceTab } from '../chat/close-tab'
 import { requestComposerInsert } from '../chat/composer/focus'
 import { useComposerActions } from '../chat/hooks/use-composer-actions'
 import { openNewSessionTab as openNewSessionTabAction } from '../chat/new-session-tab'
+import { useSessionsScopeAfterBots } from '../chat/sidebar/use-sessions-scope-after-bots'
 import { CommandPalette } from '../command-palette'
 import { triggerAndRefreshCronJobs } from '../cron/cron-actions'
 import { useHeldPromptRun } from '../discovery/held-prompt-run'
@@ -110,6 +111,7 @@ import {
   mainChatOccupied,
   openSession,
   openSessionFromPicker,
+  type OpenSessionIntent,
   type OpenSessionNavigate,
   promoteSessionToMain
 } from '../open-session'
@@ -406,7 +408,8 @@ function openStoredSessionFromWiring(
   sessionId: string,
   session: SessionInfo | undefined,
   navigate: OpenSessionNavigate,
-  runtimeIdByStoredSessionId: Map<string, string>
+  runtimeIdByStoredSessionId: Map<string, string>,
+  intent: OpenSessionIntent = 'in-place'
 ): void {
   // An omitted row still has durable metadata in the unified list; resolve it
   // before deciding the owner and whether a speculative read is safe.
@@ -442,7 +445,7 @@ function openStoredSessionFromWiring(
   openSession(
     sessionId,
     navigate,
-    'in-place',
+    intent,
     ownerRoute ? { ownerRoute, workspaceMode: 'sessions' } : { workspaceMode: 'sessions' }
   )
 }
@@ -466,6 +469,9 @@ export function ContribWiring({ children }: { children: ReactNode }) {
 
   useRouteRequestNavigation(navigate)
   useRecoveryRequestToasts()
+  // Bot Mode flips the Sessions sidebar to every-profile mode; leaving it must
+  // put the chosen gateway's scope back (see the hook's contract).
+  useSessionsScopeAfterBots()
   useEffect(() => preloadRailPagesInRedesign(), [])
 
   const freshDraftReady = useStore($freshDraftReady)
@@ -1151,8 +1157,8 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     return () => registerPaneCloser('workspace')
   }, [navigate])
 
-  const openStoredSession = (sessionId: string, session?: SessionInfo) =>
-    openStoredSessionFromWiring(sessionId, session, navigate, runtimeIdByStoredSessionIdRef.current)
+  const openStoredSession = (sessionId: string, session?: SessionInfo, intent: OpenSessionIntent = 'in-place') =>
+    openStoredSessionFromWiring(sessionId, session, navigate, runtimeIdByStoredSessionIdRef.current, intent)
 
   // The controller's entire callback surface, gathered into the stable
   // `actions` bag. `nextActions` is TS-checked against WiringActions each
@@ -1217,9 +1223,12 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     onRemoveAttachment: id => void composer.removeAttachment(id),
     onRestoreToMessage: restoreToMessage,
     // Already on screen (open tile, or the main session)? Jump to its tab;
-    // otherwise load it into main. Same owner-aware door every other session
-    // link uses (openStoredSession).
-    onResumeSession: openStoredSession,
+    // otherwise `stack` keeps browser-tab semantics for a plain sidebar
+    // click — an occupied main stays put and the session opens as an
+    // additional tab beside it, while an empty main (fresh draft, or a
+    // full-page route) is loaded directly. Same owner-aware door every other
+    // session link uses (openStoredSession).
+    onResumeSession: (sessionId: string, session?: SessionInfo) => openStoredSession(sessionId, session, 'stack'),
     onRetryResume: sessionId => retryManualRouteResume(resumeSession, sessionId),
     onSteer: steerPrompt,
     onSteerHidden: injectHiddenPrompt,
