@@ -1121,3 +1121,14 @@ class TestContextFileReadTimeout:
 
         with pytest.raises(FileNotFoundError):
             _read_text_with_timeout(tmp_path / "missing.md", timeout=1.0)
+
+
+def test_kanban_guidance_tells_the_worker_how_a_deferred_completion_settles():
+    """S4's settlement write path is live on the dispatcher worker: kanban_complete takes settlement= and
+    subject=, so the guidance must name both or a worker only knows how to claim 'landed'."""
+    from agent.prompt_builder import KANBAN_GUIDANCE
+
+    assert "**Settlement.**" in KANBAN_GUIDANCE
+    assert "settlement='deferred'" in KANBAN_GUIDANCE
+    assert "subject=<path>" in KANBAN_GUIDANCE
+    assert "hermes kanban unsettled" in KANBAN_GUIDANCE
