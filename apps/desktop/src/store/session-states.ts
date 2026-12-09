@@ -27,6 +27,7 @@ import {
   $layoutTree,
   focusedSessionTabAnchor,
   isPaneVisible,
+  isLayoutHydrating as layoutHydratingNow,
   moveTreePane,
   noteActiveTreeGroup,
   revealTreePane
@@ -2184,11 +2185,93 @@ export function sessionTileDelegate(): SessionTileDelegate | null {
 }
 
 function syncTileStripOrder() {
-  const next = orderTilesByTree($layoutTree.get(), $sessionTiles.get())
+  if (syncingStripOrder || layoutHydratingNow()) {
+    return
+  }
 
-  if (next) {
+  syncingStripOrder = true
+
+  try {
+    syncTileStripAnchors()
+
+    const next = orderTilesByTree($layoutTree.get(), $sessionTiles.get())
+
+    if (next) {
+      saveTiles(next)
+    }
+  } finally {
+    syncingStripOrder = false
+  }
+}
+
+let syncingStripOrder = false
+
+/** The tile↔MAIN-tab slot. Array order carries tile↔tile order, but "left of
+ *  the main tab" has no array expression — the workspace pane is not a tile —
+ *  so a drag that parks a tab there has to be recorded on the tile itself.
+ *  Only NON-tile neighbours qualify: a tile neighbour is already implied by
+ *  the array, and stamping it here would pin a slot the next drag invalidates.
+ *  Runs on every tree change, so a later drag away from main clears it. */
+function syncTileStripAnchors() {
+  const tree = $layoutTree.get()
+
+  if (!tree) {
+    return
+  }
+
+  const tiles = $sessionTiles.get()
+  let changed = false
+
+  const next = tiles.map(tile => {
+    const paneId = `${TILE_PANE_PREFIX}${tile.storedSessionId}`
+    const group = findGroupOfPane(tree, paneId)
+
+    if (!group) {
+      return tile
+    }
+
+    const at = group.panes.indexOf(paneId)
+    // The next NON-tile pane to the RIGHT, not merely the next pane: a run of
+    // tabs parked left of the main tab all anchor to that same main tab, so
+    // replaying them in array order (each "before workspace") rebuilds the run
+    // in order. Anchoring only the tab immediately before main would leave the
+    // others appending on the wrong side of it.
+    const sibling = at >= 0 ? group.panes.slice(at + 1).find(id => !id.startsWith(TILE_PANE_PREFIX)) : undefined
+    const slot = sibling
+    const current = tile.before ?? undefined
+
+    if (current === slot) {
+      return tile
+    }
+
+    // A stale tile→tile slot is harmless (the resolver prefers array order),
+    // but a stale tile→NON-tile slot would pin the tab against main forever.
+    if (slot === undefined && !(current && !current.startsWith(TILE_PANE_PREFIX))) {
+      return tile
+    }
+
+    changed = true
+
+    return { ...tile, before: slot }
+  })
+
+  if (changed) {
     saveTiles(next)
   }
+}
+
+// `sessionTiles` is the REPLAY order: whenever panes have to be re-adopted —
+// a connection/profile scope swap drops the visible tiles' panes, ⌘⇧T re-opens
+// a closed tab, a restart re-docks the persisted set — the mirror docks them in
+// array order. Only the OPEN/MOVE paths used to re-sync it, so a plain strip
+// drag (reorderTreePanes) left the array in the pre-drag order and the next
+// re-adoption silently reshuffled the tabs (a restart on a different primary
+// source did it every launch). The tree is the truth for tab order: follow
+// every mutation of it, and re-align once at module load so an array left stale
+// by an older build heals on the first run instead of on the next drag.
+if (!isSecondaryWindow() && !isBrowserWindow()) {
+  $layoutTree.listen(syncTileStripOrder)
+  syncTileStripOrder()
 }
 
 /** Open a tile for a stored session, or MOVE an existing one to the new dock
@@ -2237,6 +2320,20 @@ export function openSessionTile(
   const aliases = lineageAliases(storedSessionId, $sessions.get())
 
   if (workspaceScope.workspaceMode === 'sessions' && aliases.includes($selectedStoredSessionId.get() ?? '')) {
+    // Already the loaded MAIN session: never duplicate it as a tile, but its
+    // own tab (or a sidebar row dragged for it) still needs to DO something —
+    // relocate/reorder the WORKSPACE pane itself, since that's what carries
+    // this session on screen. Without this, every drag of the loaded main
+    // tab (reorder within its strip, split into an edge, stack elsewhere)
+    // silently no-op'd.
+    const tree = $layoutTree.get()
+    const target = tree && anchor ? findGroupOfPane(tree, anchor)?.id : null
+
+    if (target) {
+      moveTreePane('workspace', { before: before ?? null, groupId: target, pos: dir })
+      syncTileStripOrder()
+    }
+
     return
   }
 
