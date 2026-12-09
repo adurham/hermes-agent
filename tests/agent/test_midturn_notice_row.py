@@ -82,3 +82,24 @@ def test_a_drained_notice_reads_consumed_and_a_requeue_makes_it_undelivered_agai
 
     assert [part[0] for part in (agent._pending_notices or [])] == ["adm-1"], "nothing took it: back in the buffer"
     assert agent.withdraw_notice("adm-1") is True, "and its ticket reads unconsumed again"
+
+
+def test_the_row_keeps_its_display_kind_and_claims_no_user_authority():
+    """A notice routed through ``steer_user_row`` would carry the out-of-band user marker and
+    ``display_kind='steer'`` — the model tells the user "you told me X", and the desktop paints a user
+    bubble instead of the process card."""
+    from agent.prompt_builder import STEER_MARKER_OPEN, notice_user_row
+
+    row = notice_user_row(NOTICE, "process_complete", DISPLAY)
+
+    assert row == {"role": "user", "content": NOTICE, "display_kind": "process_complete",
+                   "display_metadata": DISPLAY}
+    assert STEER_MARKER_OPEN not in row["content"], "a machine notice claims user authority"
+    assert "OUT-OF-BAND USER MESSAGE" not in row["content"]
+
+
+def test_a_notice_row_without_metadata_carries_no_metadata_key():
+    from agent.prompt_builder import notice_user_row
+
+    assert notice_user_row("done", "process_complete") == {
+        "role": "user", "content": "done", "display_kind": "process_complete"}
