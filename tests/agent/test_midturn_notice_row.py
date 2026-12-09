@@ -17,6 +17,7 @@ What each guard below fails on without its fix:
 import threading
 
 from agent.interrupt_control import InterruptControlMixin, requeue_drained_notices
+from agent.turn_iteration_prep import _drain_midturn_notices
 
 NOTICE = ("[IMPORTANT: Background process proc_395b7b937e8f completed normally (exit code 0).\n"
           "Command: cd ~/switch2-socket; python3 - <<'PY'\nOutput:\nDONE]\n\n"
@@ -103,3 +104,97 @@ def test_a_notice_row_without_metadata_carries_no_metadata_key():
 
     assert notice_user_row("done", "process_complete") == {
         "role": "user", "content": "done", "display_kind": "process_complete"}
+
+
+def _messages():
+    return [{"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ran"},
+            {"role": "assistant", "content": "still working"}]
+
+
+def test_a_notice_is_delivered_as_its_own_row_after_the_newest_tool_result():
+    agent, messages = Agent(), _messages()
+    assert _push(agent) is True
+
+    _drain_midturn_notices(agent, messages)
+
+    row = messages[3]
+    assert row["role"] == "user"
+    assert row["content"] == NOTICE
+    assert "OUT-OF-BAND USER MESSAGE" not in row["content"], "a machine notice claims user authority"
+    assert row["display_kind"] == "process_complete", "the desktop's process card must survive the injection"
+    assert row["display_metadata"] == DISPLAY
+    # Delivered into the running turn: the notice is not waiting for a next-turn delivery, and the user
+    # did not intervene (nothing about a running turn's course changed because a process finished).
+    assert agent._pending_notices == []
+    assert agent.withdraw_notice("adm-1") is False
+    assert not getattr(agent, "_turn_user_intervened", False)
+
+
+def test_a_notice_is_delivered_as_its_own_row_not_smeared_onto_the_tool_row():
+    """Anchor pin: the tool row is already persisted append-only, so the notice rides its own row."""
+    agent, messages = Agent(), _messages()
+    _push(agent)
+    before = dict(messages[2])
+
+    _drain_midturn_notices(agent, messages)
+
+    assert messages[2] == before
+    assert len(messages) == 5 and messages[3]["content"] == NOTICE
+
+
+def test_a_notice_with_no_tool_result_goes_back_rather_than_being_lost():
+    agent, messages = Agent(), [{"role": "user", "content": "go"}]
+    _push(agent)
+
+    _drain_midturn_notices(agent, messages)
+
+    assert messages == [{"role": "user", "content": "go"}], "nothing to deliver after"
+    # Its ticket reads unconsumed again, so the delivery that pushed it settles undelivered and its row
+    # stays queued: at-least-once, never dropped, never delivered twice.
+    assert agent.withdraw_notice("adm-1") is True
+
+    delivered = _messages()
+    agent.push_notice(NOTICE, display_kind="process_complete", display_metadata=DISPLAY, ticket="adm-1")
+    _drain_midturn_notices(agent, delivered)
+    assert delivered[3]["content"] == NOTICE
+
+
+def test_a_steer_ticket_and_a_notice_ticket_never_settle_each_other():
+    agent = Agent()
+    agent.steer("use the other port", ticket="adm-steer")
+    agent.push_notice(NOTICE, display_kind="process_complete", display_metadata=DISPLAY, ticket="adm-notice")
+
+    assert agent.withdraw_notice("adm-steer") is False, "a steer ticket is not a notice ticket"
+    assert agent.withdraw_steer("adm-notice") is False, "a notice ticket is not a steer ticket"
+    # Both are still buffered: an unknown ticket in one buffer settles nothing in the other.
+    assert agent._drain_pending_steer() == "use the other port"
+    assert [part[1] for part in agent._drain_pending_notices()] == [NOTICE]
+
+
+def test_the_real_turn_seam_injects_a_pushed_notice(tmp_path, monkeypatch):
+    """The seam itself, on a real agent: ``prepare_iteration`` is what every turn calls before each API
+    request, and it is where a mid-turn notice becomes a row the model sees THIS iteration."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from agent.turn_context import _reset_per_turn_agent_state
+    from agent.turn_iteration_prep import prepare_iteration
+    from hermes_state import SessionDB
+    from run_agent import AIAgent
+
+    agent = AIAgent(session_db=SessionDB(db_path=tmp_path / "state.db"), model="test-model",
+                    provider="openai-compat", api_key="test-key", base_url="http://127.0.0.1:1/v1",
+                    max_iterations=4, quiet_mode=True, skip_context_files=True, skip_memory=True)
+    try:
+        _reset_per_turn_agent_state(agent)
+        messages = _messages()
+        assert _push(agent) is True
+
+        prepare_iteration(agent, messages=messages, api_call_count=1)
+
+        assert messages[3]["content"] == NOTICE
+        assert messages[3]["display_kind"] == "process_complete"
+        assert messages[3]["display_metadata"] == DISPLAY
+        assert agent.withdraw_notice("adm-1") is False, "the turn took it: the row settles delivered"
+    finally:
+        agent._session_db.close()
