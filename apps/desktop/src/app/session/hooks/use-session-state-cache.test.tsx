@@ -830,6 +830,52 @@ describe('useSessionStateCache — refs stay coherent with the committed session
   })
 })
 
+// Clicking back into a still-running session must paint its transcript even
+// when the window is occluded/backgrounded and Electron has throttled rAF to
+// zero. Without the session-switch term in `isCriticalTransition` the first
+// paint after the switch stays parked in `pendingViewStateRef` and the
+// transcript looks blank until the turn ends (owner report, 2026-07-22).
+describe('useSessionStateCache — first paint when switching onto a busy session', () => {
+  afterEach(() => {
+    cleanup()
+    $messages.set([])
+    $sessionStates.set({})
+    vi.restoreAllMocks()
+  })
+
+  it('paints the busy session transcript even though requestAnimationFrame never fires', () => {
+    // A throttled/occluded window: the callback is never invoked.
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 1 as unknown as number)
+
+    let cache!: Cache
+    const { rerender } = render(<ViewHarness activeSessionId="thread-A" onReady={c => (cache = c)} />)
+
+    act(() => {
+      cache.updateSessionState(
+        'thread-A',
+        state => ({ ...state, busy: false, messages: [userMessage('a-1', 'done')] }),
+        'stored-A'
+      )
+    })
+
+    expect($messages.get().map(message => message.id)).toEqual(['a-1'])
+
+    // Switch onto a session that is still running; its cached state is the
+    // first paint for this view and must not wait for a RAF that never comes.
+    rerender(<ViewHarness activeSessionId="thread-B" onReady={c => (cache = c)} />)
+
+    act(() => {
+      cache.updateSessionState(
+        'thread-B',
+        state => ({ ...state, busy: true, messages: [userMessage('m1', 'still running')] }),
+        'stored-B'
+      )
+    })
+
+    expect($messages.get().map(message => message.id)).toEqual(['m1'])
+  })
+})
+
 function userMessage(id: string, text: string): ChatMessage {
   return { id, role: 'user', parts: [{ type: 'text', text }] }
 }
