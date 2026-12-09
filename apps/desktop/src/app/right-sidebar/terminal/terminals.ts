@@ -115,11 +115,11 @@ export interface TerminalEntry {
   /** Display label. `auto` adopts the resolved shell name until the user renames. */
   title: string
   auto: boolean
-  /** Working directory, snapshotted once at creation. Terminals live outside
-   *  session/project state — the only thing they inherit is this initial cwd
-   *  (the project root if opened in one, else the backend's default). Switching
-   *  sessions never moves or recreates a terminal; at most it re-SELECTS a tab
-   *  already pointed at the session's cwd (see the $currentCwd listener). */
+  /** Working directory, snapshotted once at creation. A plain terminal lives
+   *  outside session/project state — the only thing it inherits is this
+   *  initial cwd. A `projectId`-bound tab (see `ensureProjectTerminal`) is the
+   *  one exception: switching to that project re-selects this tab. Switching
+   *  *sessions* never moves or recreates a terminal either way. */
   cwd: string
   /** Last observed working directory of the live shell (tracked via the PTY
    *  cwd probe / OSC 7). Used to reopen the tab where the user last `cd`'d
@@ -136,6 +136,12 @@ export interface TerminalEntry {
    *  background process (`terminal(background=true)`), keyed by `procId`. */
   kind: 'user' | 'agent'
   procId?: string
+  /** The sidebar project ($projectScope id) this tab is bound to, if it was
+   *  created via `ensureProjectTerminal` (opening/switching to a scoped
+   *  project). Unlike `cwd`, this ties the tab to the project going forward:
+   *  entering that project again re-selects this same tab instead of the
+   *  cwd-only match `createTerminal` gives every other tab. User tabs only. */
+  projectId?: string
   /** The gateway this tab was opened on (`local` = This device). The shell
    *  runs on that host whichever gateway the window shows later; absent on a
    *  tab from an older Desktop until its first start reports where it ran. */
@@ -154,6 +160,7 @@ interface PersistedTerminalEntry {
   gatewayRemoved?: boolean
   cwd: string
   id: string
+  projectId?: string
   restoreCwd?: string
   reviveBuffer?: string
   /** A server shell was created for this tab; restoration must never respawn it. */
@@ -190,6 +197,7 @@ function sanitizePersistedTerminal(value: unknown): PersistedTerminalEntry | nul
   const id = typeof record.id === 'string' ? record.id.trim() : ''
   const title = typeof record.title === 'string' ? record.title.trim() : ''
   const cwd = typeof record.cwd === 'string' ? record.cwd : ''
+  const projectId = typeof record.projectId === 'string' && record.projectId ? record.projectId : undefined
   const restoreCwd = typeof record.restoreCwd === 'string' && record.restoreCwd ? record.restoreCwd : undefined
   const reviveBuffer = typeof record.reviveBuffer === 'string' ? record.reviveBuffer : undefined
 
@@ -203,6 +211,7 @@ function sanitizePersistedTerminal(value: unknown): PersistedTerminalEntry | nul
     ...(record.gatewayRemoved === true ? { gatewayRemoved: true } : {}),
     cwd,
     id,
+    ...(projectId ? { projectId } : {}),
     ...(restoreCwd ? { restoreCwd } : {}),
     ...(reviveBuffer ? { reviveBuffer } : {}),
     ...(record.persistent === true ? { persistent: true } : {}),
@@ -254,6 +263,7 @@ function persistTerminals(list: readonly TerminalEntry[], activeTerminalId: null
       ...(term.gatewayRemoved ? { gatewayRemoved: true } : {}),
       cwd: term.cwd,
       id: term.id,
+      ...(term.projectId ? { projectId: term.projectId } : {}),
       ...(term.profile ? { profile: term.profile } : {}),
       ...(term.restoreCwd ? { restoreCwd: term.restoreCwd } : {}),
       ...(term.reviveBuffer ? { reviveBuffer: term.reviveBuffer } : {}),
@@ -310,14 +320,96 @@ let unbindDefaultGateway = () => {}
 /** Append a fresh terminal and focus it. Captures the current cwd once (its only
  *  tie to session/project state) and the gateway: an explicit one, else the one
  *  picked in Sessions now, so a failed first start can never retry elsewhere.
- *  Returns the id. */
-export function createTerminal(cwd: string = $currentCwd.get(), gateway?: TerminalGateway): string {
+ *  Pass `projectId` to bind the tab to a sidebar project (see
+ *  `ensureProjectTerminal`). Returns the id. */
+export function createTerminal(
+  cwd: string = $currentCwd.get(),
+  gateway?: TerminalGateway,
+  projectId?: string
+): string {
   const id = newId()
   const owner = gateway ?? $defaultGateway.get()
-  $terminals.set([...$terminals.get(), { id, title: 'Terminal', auto: true, cwd, kind: 'user', ...owner }])
+  $terminals.set([
+    ...$terminals.get(),
+    { id, title: 'Terminal', auto: true, cwd, kind: 'user', ...owner, ...(projectId ? { projectId } : {}) }
+  ])
   frontNewTerminal(id)
 
   return id
+}
+
+// The most-recently-active tab per bound project, so re-entering a project
+// resumes wherever the user left it there rather than always the first match.
+// Runtime-only (not persisted) — a fresh app launch falls back to "first tab
+// bound to this project" via ensureProjectTerminal below.
+const lastActiveTerminalByProject = new Map<string, string>()
+
+$activeTerminalId.subscribe(id => {
+  const term = id ? $terminals.get().find(t => t.id === id) : undefined
+
+  if (term?.kind === 'user' && term.projectId) {
+    lastActiveTerminalByProject.set(term.projectId, term.id)
+  }
+})
+
+// True when `child` is `parent` itself or a path nested under it. Mirrors the
+// identically-named helper in store/projects.ts — duplicated rather than
+// imported, since projects.ts imports ensureProjectTerminal from this module
+// and importing back would form a cycle.
+const underPath = (parent: string, child: string): boolean =>
+  child === parent || child.startsWith(parent.endsWith('/') ? parent : `${parent}/`)
+
+/** Switch to the terminal tab bound to `projectId` (from a previous call here),
+ *  adopt an existing *unbound* tab already sitting inside `cwd` (the project
+ *  root), or create a fresh one anchored there if neither exists. The adopt
+ *  step matters: the pane's very first tab (opened via `ensureTerminal` before
+ *  any project was ever entered, or spawned via the plain "+" control) has no
+ *  `projectId` — without adopting it, entering that project would spawn a
+ *  redundant duplicate right next to a tab that already covers it. Called when
+ *  the sidebar project scope changes, so each project keeps — and returns to —
+ *  its own terminal tab instead of a single shell drifting between working
+ *  directories. Store-only: the underlying PTY spawns lazily when the pane
+ *  actually mounts (see PersistentTerminal), so this is cheap even while the
+ *  terminal pane is closed. Returns the tab id. */
+export function ensureProjectTerminal(projectId: string, cwd: string): string {
+  const list = $terminals.get()
+  const remembered = lastActiveTerminalByProject.get(projectId)
+
+  const bound =
+    (remembered && list.find(term => term.id === remembered && term.kind === 'user')) ||
+    list.find(term => term.kind === 'user' && term.projectId === projectId)
+
+  if (bound) {
+    $activeTerminalId.set(bound.id)
+
+    return bound.id
+  }
+
+  const root = cwd.trim()
+  // Same path string, different host: `/repo` on another gateway is not this
+  // project's directory, so adoption follows the (host, cwd) pair like the
+  // session-cwd link above.
+  const host = $defaultGateway.get()?.connectionId
+
+  const adoptable =
+    root &&
+    list.find(
+      term =>
+        term.kind === 'user' &&
+        !term.projectId &&
+        !term.gatewayRemoved &&
+        (!host || !term.connectionId || term.connectionId === host) &&
+        underPath(root, (term.restoreCwd || term.cwd).trim())
+    )
+
+  if (adoptable) {
+    $terminals.set(list.map(term => (term.id === adoptable.id ? { ...term, projectId } : term)))
+    $activeTerminalId.set(adoptable.id)
+
+    return adoptable.id
+  }
+
+  return createTerminal(cwd, undefined, projectId)
 }
 
 /** Record where a tab that had no gateway first ran. A recorded gateway never
@@ -393,12 +485,21 @@ export function openAgentTerminal(procId: string, title: string): void {
   setTerminalTakeover(true)
 }
 
-/** Guarantee at least one tab exists when the pane opens.
- *  If a status-stack click already opened an agent tab, don't create a
- *  second, unrelated user shell just because the pane became visible. */
-export function ensureTerminal(): void {
+/** Guarantee at least one tab exists when the pane opens for the very first
+ *  time. If a status-stack click already opened an agent tab, don't create a
+ *  second, unrelated user shell just because the pane became visible. Pass
+ *  `project` (a currently-scoped sidebar project's id + root cwd) so that
+ *  first tab comes up already bound to it — otherwise a user who launches the
+ *  app already inside a project and opens the terminal pane for the first
+ *  time would get a blind, unbound tab that a later project switch has to
+ *  detect and adopt instead of just starting out right. */
+export function ensureTerminal(project?: { id: string; cwd: string }): void {
   if ($terminals.get().length === 0) {
-    createTerminal()
+    if (project?.cwd) {
+      ensureProjectTerminal(project.id, project.cwd)
+    } else {
+      createTerminal()
+    }
   }
 }
 

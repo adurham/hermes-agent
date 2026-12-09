@@ -2,12 +2,15 @@ import { useStore } from '@nanostores/react'
 import { atom } from 'nanostores'
 import { type CSSProperties, lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
+import type { SidebarProjectTree } from '@/app/chat/sidebar/projects/workspace-groups'
 import { isElementInHiddenPane, PANE_HIDDEN_ATTR } from '@/components/pane-shell/pane-visibility'
 import { $layoutTree } from '@/components/pane-shell/tree/store'
 import { markRightPanePerf } from '@/debug/right-pane-events'
 import { browserUiScale } from '@/lib/browser-zoom'
 import { createRendererLoopPauseController } from '@/lib/renderer-loop-pause'
 import { $paneStates } from '@/store/panes'
+import { $projectScope, ALL_PROJECTS } from '@/store/project-scope'
+import { $projectTree, projectRootCwd } from '@/store/projects'
 
 import { $terminalTakeover } from '../store'
 
@@ -78,7 +81,12 @@ export function PersistentTerminal({ onAddSelectionToChat }: PersistentTerminalP
   useEffect(() => {
     if (terminalTakeover && ready) {
       setMounted(true)
-      ensureTerminal()
+      const scope = $projectScope.get()
+      const cwd =
+        scope !== ALL_PROJECTS
+          ? projectRootCwd($projectTree.get().find((node: SidebarProjectTree) => node.id === scope))
+          : ''
+      ensureTerminal(cwd ? { id: scope, cwd } : undefined)
     }
   }, [terminalTakeover, ready])
 

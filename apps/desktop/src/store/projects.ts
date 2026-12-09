@@ -10,6 +10,8 @@ import {
   projectOwnerBySessionId,
   type SidebarProjectTree
 } from '@/app/chat/sidebar/projects/workspace-groups'
+import { $terminalTakeover } from '@/app/right-sidebar/store'
+import { ensureProjectTerminal } from '@/app/right-sidebar/terminal/terminals'
 import type { HermesGitBaseBranch, HermesGitBranch } from '@/global'
 import { getHermesConfig, hermesApi, type HermesGateway, type SessionInfo } from '@/hermes'
 import { translateNow } from '@/i18n'
@@ -127,6 +129,20 @@ export function enterProject(id: string): void {
   // to pin, so they're view-scope only.
   if (id.startsWith('p_')) {
     void setActiveProject(id).catch(() => undefined)
+  }
+
+  // Follow the terminal pane into the project too, so "switch project" reads
+  // as one workspace move rather than sessions and shell drifting apart. Only
+  // once the user has opened the pane at least once ($terminalTakeover) —
+  // entering a project shouldn't spawn a PTY nobody asked to see yet. Each
+  // project keeps its own tab (ensureProjectTerminal reuses/creates by
+  // projectId), so this never disturbs an unrelated tab's live shell.
+  if ($terminalTakeover.get()) {
+    const cwd = projectRootCwd($projectTree.get().find(node => node.id === id))
+
+    if (cwd) {
+      ensureProjectTerminal(id, cwd)
+    }
   }
 }
 
