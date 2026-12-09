@@ -15,6 +15,20 @@ from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
 
+@pytest.fixture(autouse=True)
+def _no_ambient_systemd_unit(monkeypatch):
+    """A spawn test must not inherit the pytest process's own systemd unit.
+
+    ``_default_spawn`` asks ``restart_safe_gateway_child_argv`` where the worker should live, and
+    that helper takes the managed-systemd path whenever ``INVOCATION_ID`` is set — which it is
+    when the suite runs inside a unit (a kanban worker IS a systemd scope). A run-id-less task is
+    then refused with "cannot create restart-safe systemd scope", a fact about the caller's
+    topology and not about the env tagging asserted here. Tests that want the managed path set
+    ``INVOCATION_ID`` themselves, as ``test_kanban_gateway_restart_handoff`` does.
+    """
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
+
+
 @pytest.fixture()
 def db(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -37,6 +51,7 @@ def test_worker_spawn_tags_session_source_kanban(monkeypatch, tmp_path):
         return _Proc()
 
     monkeypatch.setattr("subprocess.Popen", _fake_popen)
+    monkeypatch.setattr(kbd, "_retag_legacy_worker_sessions", lambda _root: None)
     monkeypatch.setattr(kb, "worker_logs_dir", lambda board=None: tmp_path / "logs")
 
     task = kb.Task(
