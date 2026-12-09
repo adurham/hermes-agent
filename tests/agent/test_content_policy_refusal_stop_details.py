@@ -57,6 +57,28 @@ def test_refusal_that_falls_back_names_the_cause(caplog):
     assert "native_stop_reason=refusal" in caplog.text and "cyber" in caplog.text
 
 
+def test_a_declined_fallback_surfaces_the_refusal():
+    """When the activator declines (the default ``fallback.on_policy_refusal: false`` veto lives
+    in ``try_activate_fallback`` -- see test_provider_fallback), the refusal is surfaced on the
+    operator's own provider instead of being routed away."""
+    from agent.error_classifier import FailoverReason
+
+    agent = _agent()
+    agent._has_pending_fallback.return_value = True
+    agent._try_activate_fallback.return_value = False
+    response = SimpleNamespace(
+        content=[], stop_reason="refusal", usage=None, model="claude",
+        stop_details={"type": "refusal", "category": "cyber", "explanation": None},
+    )
+    verdict = handle_content_policy_refusal(
+        agent, response, TurnRetryState(), thinking_spinner=None, messages=[], api_messages=[], api_kwargs={},
+        active_system_prompt=None, conversation_history=[], api_call_count=1, effective_task_id="t", turn_id="u",
+        api_request_id="r", api_start_time=0.0, retry_count=0, max_retries=0,
+    )
+    agent._try_activate_fallback.assert_called_once_with(reason=FailoverReason.content_policy_blocked)
+    assert verdict.action == "return", "the refusal is surfaced, not routed away"
+
+
 def test_refusal_log_caps_a_long_stop_details_explanation(caplog):
     agent = _agent()
     response = SimpleNamespace(

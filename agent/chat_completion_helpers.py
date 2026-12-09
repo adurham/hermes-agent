@@ -29,7 +29,7 @@ from hermes_cli.timeouts import get_provider_request_timeout, get_provider_stale
 from hermes_constants import PARTIAL_STREAM_STUB_ID, FINISH_REASON_LENGTH
 from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
-    _extract_status_code)
+    _extract_status_code, policy_refusal_fallback_enabled)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
 from agent.errors import EmptyStreamError
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
@@ -1982,6 +1982,16 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
     """Switch to the next fallback model/provider in the chain; False when exhausted. Swaps client,
     model slug and provider in place so the retry loop continues on the new backend; client
     construction goes through resolve_provider_client (no duplicated provider→key mappings)."""
+    # A safety refusal is not an outage (``fallback.on_policy_refusal``, default off): the chain
+    # covers an unavailable provider, an overloaded model and a spent allowance, and none of them
+    # is what a refusal means. Guarded here rather than at each caller so every refusal path
+    # (HTTP 200 finish_reason=content_filter, a classified 400 content block, a filter-killed
+    # stream) obeys the same rule and falls through to its own typed refusal result.
+    if reason is FailoverReason.content_policy_blocked and not policy_refusal_fallback_enabled():
+        logger.info(
+            "Fallback declined: %s is a refusal, not an outage (fallback.on_policy_refusal=false); "
+            "the turn stays on %s/%s", getattr(reason, "value", reason), agent.provider, agent.model)
+        return False
     from agent.fallback_cooldown import (
         _arm_primary_restore_hold, _arm_rate_limit_cooldown, _fallback_chain_exhausted, switch_deferred_by_reset,
     )
