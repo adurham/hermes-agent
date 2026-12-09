@@ -714,7 +714,7 @@ def restore_local_automation(authority, ref, row):
     return restore_origin(event, descriptor)
 
 
-async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None, *, replay=None):
+async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None, *, replay=None, principal_prefix='automation:'):
     """``replaces``: a queued automation row of the same session this input supersedes (a liveness
     tick carrying the output of the one still waiting). Its cancellation commits in this admission's
     own transaction, so neither lands without the other. ``fold``: ``replaces`` is a completion this
@@ -753,7 +753,7 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         if gate is None and replay is not None and replay.existing_only:
             gate = _EXISTING_ONLY
         row, created = store.admissions.admit(
-            epoch=authority.epoch, principal_id='automation:' + entry.session_key, session_id=ref.session_id,
+            epoch=authority.epoch, principal_id=principal_prefix + entry.session_key, session_id=ref.session_id,
             request_id=identity, payload=payload, gate=gate,
             supersedes=replaces if fold is None else None,
             fold=None if fold is None else QueuedFold(replaces, frozenset(fold)))

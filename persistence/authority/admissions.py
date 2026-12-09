@@ -345,8 +345,8 @@ class AdmissionRepository(Protocol):
         """Live rows matching every given filter, in ``seq`` order; ``include_retired`` appends the API tombstones carrying ``request_id`` that match the other filters."""
         ...
 
-    def list(self, *, session_id: str, pending_only: bool = True) -> builtins.list[AdmissionRecord]:
-        """The session's rows in ``seq`` order; pending is ``queued``, ``started`` or ``unknown``."""
+    def list(self, *, session_id: str, pending_only: bool = True, order: Literal['seq', 'head'] = 'seq') -> builtins.list[AdmissionRecord]:
+        """The session's rows in ``order``: ``seq`` (the ledger's own) or ``head`` (the claim's: a person's input before an internal wake, ``seq`` within each class); pending is ``queued``, ``started`` or ``unknown``."""
         ...
 
     def get(self, *, admission_id: str) -> AdmissionRecord | None:
