@@ -186,6 +186,7 @@ def test_a_window_plans_gauge_rides_the_canonical_usage_feed():
 
     day = WindowGauge(id='day', scope='all', label='today', used_bp=4_200, resets_at_ms=4_000_000_000_000)
     agent = _agent()
+    agent.provider = 'nous'  # the plan's owner; a gauge observed on another route is not this session's
     agent._credits_state = CreditsState(denominator_kind='usage_window', gauges=(day,))
     published = []
     publish_usage(_turn(Platform.LOCAL, published, agent), agent)
@@ -326,3 +327,153 @@ async def test_a_keep_alive_between_turns_moves_every_viewers_cache_deadline(tmp
     resident['agent'] = _agent()
     get_prompt_cache_warmer(agent)._announce()
     assert [f['params'] for f in frames if f['params']['type'] == 'session.usage'] == usage_frames
+
+
+def test_a_fallback_off_a_spent_nous_plan_shows_no_fabricated_allowance():
+    """The turn a usage preflight moved onto the fallback never sees a Nous reply, so there are no
+    ``x-nous-credits-*`` headers to read. The fork's Portal stand-in is NOT ported (the status-bar
+    renderer that consumed it is retired), so the gauge stays absent rather than inventing one."""
+    from gateway.session_usage import plan_gauge
+
+    agent = _agent()
+    agent._credits_state = None
+    agent.provider = 'ollama-cloud'
+
+    # A live fallback, no headers: nothing to show.
+    agent._fallback_activated = True
+    agent._primary_runtime = {'provider': 'nous', 'model': 'deepseek/deepseek-v4.1-flash'}
+    assert plan_gauge(agent) is None
+
+    # After a restart the bound route is the backup itself (`_primary_runtime` moves with it); the
+    # spent plan is out of the mix until the operator switches back.
+    agent._fallback_activated = False
+    agent._primary_runtime = {'provider': 'ollama-cloud', 'model': 'deepseek-v4.1-flash'}
+    assert plan_gauge(agent) is None
+
+
+def test_an_unspent_plan_on_another_provider_is_not_a_warning():
+    """Answering elsewhere with a healthy plan is a choice, not a fallback: stay quiet."""
+    from gateway.session_usage import plan_gauge
+
+    agent = _agent()
+    agent._credits_state = None
+    agent.provider = 'ollama-cloud'
+    agent._fallback_activated = False
+
+    assert plan_gauge(agent) is None
+
+
+def test_a_manual_switch_shows_the_new_providers_own_windows(monkeypatch):
+    """The reported bug: a session started on Nous, the plan hit 100%, and the operator switched it
+    to Claude by hand. ``switch_model`` moves ``_primary_runtime`` with the pick and clears the
+    fallback flag, so nothing was left behind — the bar must show Claude's own windows."""
+    import time
+    from datetime import UTC, datetime
+
+    from agent import account_usage_cache
+    from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+
+    from gateway.session_usage import plan_gauge, usage_stats
+
+    resets = datetime.fromtimestamp(int(time.time()) + 3 * 86_400, tz=UTC)
+    snapshot = AccountUsageSnapshot(
+        provider='claude-subscription-directsdk-experimental', source='oauth_usage_api',
+        fetched_at=datetime.now(UTC),
+        windows=(AccountUsageWindow('Current session', 12.0, resets),
+                 AccountUsageWindow('Current week', 42.0, resets),
+                 AccountUsageWindow('Opus week', 91.0, resets, scope='model')))
+    monkeypatch.setattr(account_usage_cache, 'cached_account_usage',
+                        lambda provider, **_kw: snapshot if provider == 'claude-subscription-directsdk-experimental' else None)
+    monkeypatch.setattr(account_usage_cache, 'snapshot_is_stale', lambda _snapshot: False)
+    agent = _agent()
+    agent.provider = 'claude-subscription-directsdk-experimental'
+    agent.model = 'claude-opus-5-5'
+    agent._credits_state = None
+    agent._fallback_activated = False
+    agent._primary_runtime = {'provider': 'claude-subscription-directsdk-experimental',
+                              'model': 'claude-opus-5-5'}
+
+    gauge = plan_gauge(agent)
+
+    # The current-session window wins over the fuller weekly one; the model-scoped Opus week (91%)
+    # cannot block the account.
+    assert gauge == {'id': 'session', 'label': 'Current session', 'used_bp': 1_200,
+                     'resets_at_ms': int(resets.timestamp() * 1000)}
+    stats = usage_stats(agent)
+    assert stats['plan_gauge'] == gauge
+
+
+def test_a_full_window_wins_over_the_session_window(monkeypatch):
+    """A full account window is what blocks, so it is the one allowance shown."""
+    import time
+    from datetime import UTC, datetime
+
+    from agent import account_usage_cache
+    from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+
+    from gateway.session_usage import plan_gauge
+
+    resets = datetime.fromtimestamp(int(time.time()) + 3 * 3_600, tz=UTC)
+    weekly_reset = datetime.fromtimestamp(int(time.time()) + 6 * 86_400, tz=UTC)
+    snapshot = AccountUsageSnapshot(
+        provider='claude-subscription-directsdk-experimental', source='oauth_usage_api',
+        fetched_at=datetime.now(UTC),
+        windows=(AccountUsageWindow('Current session', 100.0, resets),
+                 AccountUsageWindow('Current week', 42.0, weekly_reset)))
+    monkeypatch.setattr(account_usage_cache, 'cached_account_usage',
+                        lambda provider, **_kw: snapshot if provider == 'claude-subscription-directsdk-experimental' else None)
+    monkeypatch.setattr(account_usage_cache, 'snapshot_is_stale', lambda _snapshot: False)
+    agent = _agent()
+    agent.provider = 'claude-subscription-directsdk-experimental'
+    agent._credits_state = None
+    agent._fallback_activated = False
+
+    gauge = plan_gauge(agent)
+    assert gauge == {'id': 'session', 'label': 'Current session', 'used_bp': 10_000,
+                     'resets_at_ms': int(resets.timestamp() * 1000)}
+
+
+def test_a_rolled_over_session_window_never_fabricates_a_zero_percent(monkeypatch):
+    """Claude's 5-hour window resets several times a day, and until a fetch re-anchors it the cached
+    snapshot still holds the window that just ended. That window must never be promoted to the week,
+    and it must never be reported as a 0% either: a 0 with no reset is indistinguishable from a real
+    empty window, and a status bar that caches it has no reset instant to expire it — on 2026-11-30
+    the bar sat on `Current session 0%` while the account was 16% used, until the app restarted.
+    No gauge keeps the bar on that window's last honest number instead."""
+    from datetime import UTC, datetime, timedelta
+
+    from agent import account_usage_cache
+    from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+
+    from gateway.session_usage import plan_gauge
+
+    provider = 'claude-subscription-directsdk-experimental'
+    now = datetime.now(UTC)
+    snapshot = AccountUsageSnapshot(
+        provider=provider, source='claude_code_get_usage', fetched_at=now,
+        windows=(AccountUsageWindow('Current session', 42.0, now - timedelta(minutes=2)),
+                 AccountUsageWindow('Current week', 12.0, now + timedelta(days=6))))
+    refreshes = []
+    monkeypatch.setattr(account_usage_cache, 'cached_account_usage',
+                        lambda name, **_kw: snapshot if name == provider else None)
+    monkeypatch.setattr(account_usage_cache, 'snapshot_is_stale', lambda _snapshot: False)
+    monkeypatch.setattr(account_usage_cache, 'refresh_account_usage_async',
+                        lambda providers: refreshes.append(list(providers)))
+    agent = _agent()
+    agent.provider = provider
+    agent._credits_state = None
+    agent._fallback_activated = False
+
+    # Neither the rolled-over session window nor the weekly one: the bar keeps its last honest read.
+    assert plan_gauge(agent) is None
+    assert refreshes == [[provider]]
+
+    # A full window still blocks the bar whatever the session window is doing.
+    full = AccountUsageSnapshot(
+        provider=provider, source='claude_code_get_usage', fetched_at=now,
+        windows=(AccountUsageWindow('Current session', 42.0, now - timedelta(minutes=2)),
+                 AccountUsageWindow('Current week', 100.0, now + timedelta(days=6))))
+    monkeypatch.setattr(account_usage_cache, 'cached_account_usage',
+                        lambda name, **_kw: full if name == provider else None)
+    gauge = plan_gauge(agent)
+    assert gauge is not None and gauge['id'] == 'week' and gauge['used_bp'] == 10_000

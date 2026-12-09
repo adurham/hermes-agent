@@ -20,6 +20,7 @@ import contextlib
 import logging
 import os
 import time
+from typing import Any
 
 from gateway.run_watchers_idle import any_buffered_input
 from hermes_constants import get_hermes_home
@@ -29,6 +30,8 @@ logger = logging.getLogger("gateway.run")
 # How often the wait re-checks for idleness and refreshes the published ``active_work``.
 _POLL_S = 0.1
 _STATUS_EVERY_S = 30.0
+# How long the bound-expiry notice may hold the restart: the line is best-effort, the restart is not.
+_NOTICE_TIMEOUT_S = 5.0
 # Backoff after a failed Telegram transport barrier (the restart stays pending meanwhile).
 _BARRIER_RETRY_S = 5.0
 _BARRIER_RETRY_MAX_S = 60.0
@@ -109,6 +112,35 @@ def _log_view(units: list[dict]) -> str:
 def _idle(runner) -> bool:
     """No awaitable foreground work and no background work that will deliver a turn later."""
     return runner._awaitable_work_count() <= 0 and not background_units(runner)
+
+
+def _wait_bound(runner) -> float:
+    """Seconds this wait may hold before live work is stopped; 0 means unbounded (pre-bound)."""
+    try:
+        return max(float(getattr(runner, "_restart_wait_bound", 0.0) or 0.0), 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+async def _notify_owner_of_escalation(runner, bound: float, units: str) -> bool:
+    """One line to the owner's usual surface: the bound expired and live work is being stopped.
+
+    Best-effort and time-boxed — a transport that hangs must not delay the restart the bound exists
+    to guarantee. The gateway WARNING is the durable record; this is the part a person sees.
+    """
+    notify: Any = getattr(runner, "_notify_home_channels_restart_forced", None)
+    if not callable(notify):
+        return False
+    message = (
+        f"Gateway restart: live work was still running after {bound:.0f}s, so it is being stopped "
+        f"to restart now. Interrupted: {units}"
+    )
+    try:
+        await asyncio.wait_for(notify(message), timeout=_NOTICE_TIMEOUT_S)
+        return True
+    except Exception:
+        logger.warning("Could not deliver the restart-escalation notice to the owner", exc_info=True)
+        return False
 
 
 def _restart_ingress_adapters(runner) -> list:
@@ -203,8 +235,11 @@ async def await_idle(runner) -> bool:
     """Keep serving until the gateway is idle (True) or a force arrives (False).
 
     ``agent.restart_after_turn_timeout`` is a warning interval: each time it elapses with work
-    still live, a WARNING names every unit and the wait continues. Wedged chat turns (no activity
-    past ``agent.gateway_timeout``) and restart-safe external cron runs never hold it.
+    still live, a WARNING names every unit and the wait continues. ``agent.restart_wait_timeout``
+    is the bound: when it expires the wait stops live work through ``force_restart()`` and returns
+    False, so a user-initiated restart converges even when a holder never goes idle. A bound of 0
+    keeps the old unbounded wait. Wedged chat turns (no activity past ``agent.gateway_timeout``)
+    and restart-safe external cron runs never hold it.
     """
     force = getattr(runner, "_restart_force_event", None)
     if force is None:
@@ -212,18 +247,34 @@ async def await_idle(runner) -> bool:
     if _idle(runner) or force.is_set():
         return not force.is_set()
     warn_every = float(getattr(runner, "_restart_after_turn_timeout", 0.0) or 0.0)
-    logger.info("Restart requested; waiting for idle while serving normally (warn after %.0fs): %s",
-                warn_every, _log_view(runner._describe_active_work()))
+    bound = _wait_bound(runner)
+    logger.info(
+        "Restart requested; waiting for idle while serving normally (warn after %.0fs, force after %s): %s",
+        warn_every, f"{bound:.0f}s" if bound else "never", _log_view(runner._describe_active_work()))
     loop = asyncio.get_running_loop()
     started = loop.time()
+    deadline = started + bound if bound else None
     next_warn = started + warn_every
     last_status = 0.0
     while not _idle(runner):
         now = loop.time()
+        if deadline is not None and now >= deadline:
+            units = _log_view(runner._describe_active_work())
+            logger.warning(
+                "Restart wait bound %.0fs expired with live work still running: stopping it now so "
+                "the restart converges. Interrupting: %s", bound, units)
+            await _notify_owner_of_escalation(runner, bound, units)
+            force_restart(
+                runner,
+                detached=bool(getattr(runner, "_restart_detached", False)),
+                via_service=bool(getattr(runner, "_restart_via_service", True)),
+            )
+            return False
         if now >= next_warn:
             logger.warning(
-                "Restart still waiting after %.0fs; live work is NOT interrupted (only a forced "
-                "restart stops it). Waiting on: %s", now - started, _log_view(runner._describe_active_work()))
+                "Restart still waiting after %.0fs; live work is NOT interrupted (%s). Waiting on: %s",
+                now - started, f"forced restart or the {bound:.0f}s bound stops it" if bound
+                else "only a forced restart stops it", _log_view(runner._describe_active_work()))
             next_warn = now + max(warn_every, _STATUS_EVERY_S)
         if now - last_status >= _STATUS_EVERY_S:
             runner._scale_to_zero_status("draining", "restart wait: status mark failed")
@@ -239,13 +290,26 @@ async def await_idle(runner) -> bool:
 
 
 def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
-    """Schedule the restart-when-idle task (idempotent). Admission stays open until ``stop()``."""
+    """Schedule the restart-when-idle task (idempotent). Admission stays open until ``stop()``.
+
+    The wait is bounded by ``agent.restart_wait_timeout``: serving normally continues until the
+    gateway is idle or the bound expires, whichever comes first. An update pause re-bounds the same
+    wait with ``agent.update_restart_wait_timeout`` instead.
+    """
     if runner._restart_task_started:
         return False
     runner._restart_requested = True
     runner._restart_detached = detached
     runner._restart_via_service = via_service
     runner._restart_task_started = True
+    # Bound THIS wait: a restart the owner asked for has to converge. request_service_restart swaps
+    # in the (longer) update bound when an update adopts or starts the wait.
+    runner._restart_wait_bound = float(getattr(runner, "_restart_wait_timeout", 0.0) or 0.0)
+    # Hold dispatch from the moment the restart is requested: the idle wait counts in-flight
+    # workers, and a dispatcher that keeps filling freed slots can keep that count above zero
+    # forever (observed: a 40-minute wait that never converged). The hold clears when this
+    # process exits; an aborted/forced restart is still followed by the same exit.
+    runner._dispatch_hold = {"reason": "restart requested", "since": time.time()}
     if getattr(runner, "_restart_force_event", None) is None:
         runner._restart_force_event = asyncio.Event()
 
@@ -280,6 +344,10 @@ def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
             chat_restart = getattr(runner, "_restart_command_source", None) is not None
             runner._restart_command_source = None  # a /restart's requester: the next restart is not theirs
             runner._restart_force_event = None
+            # The failed restart will not exit: a hold left behind stops every future dispatch.
+            if isinstance(getattr(runner, "_dispatch_hold", None), dict) \
+                    and runner._dispatch_hold.get("reason") == "restart requested":
+                runner._dispatch_hold = None
             budgets = runner.__dict__.pop("_budgets_before_force", None)
             if budgets is not None:  # the force expected a stop that never came: drain as before it
                 runner._restart_drain_timeout, runner._cron_drain_timeout = budgets
@@ -347,6 +415,7 @@ def request_service_restart(runner) -> bool:
     stop has begun (``_run_restart`` closes admission in the tick it reads the plan)."""
     if request_restart(runner, detached=False, via_service=True):
         runner.__dict__.pop("_adopted_restart_plan", None)
+        runner._restart_wait_bound = float(getattr(runner, "_update_restart_wait_timeout", 0.0) or 0.0)
         return True
     if getattr(runner, "_stop_task", None) is not None or getattr(runner, "_draining", False):
         return False
@@ -356,6 +425,8 @@ def request_service_restart(runner) -> bool:
         (bool(getattr(runner, "_restart_detached", False)), bool(getattr(runner, "_restart_via_service", False))),
     )
     runner._restart_detached, runner._restart_via_service = False, True
+    # The pause's own (longer) bound replaces the restart's: an update must not be forced mid-write.
+    runner._restart_wait_bound = float(getattr(runner, "_update_restart_wait_timeout", 0.0) or 0.0)
     return True
 
 
@@ -372,6 +443,8 @@ def force_restart(runner, *, detached: bool = False, via_service: bool = True) -
         # A restart is already waiting: the force's relaunch plan replaces the one it captured
         # (an update pause must not launch a /restart's detached helper mid-update).
         runner._restart_detached, runner._restart_via_service = detached, via_service
+    # A force waits for nothing, so no bound applies to this wait.
+    runner._restart_wait_bound = 0.0
     return True
 
 
@@ -392,6 +465,8 @@ def cancel_update_pause(runner) -> dict[str, bool]:
     prior_plan = runner.__dict__.pop("_adopted_restart_plan", None)
     if prior_plan is not None:
         runner._restart_detached, runner._restart_via_service = prior_plan
+        # The restored wait is the user's /restart again, so its own bound applies (not the update's).
+        runner._restart_wait_bound = float(getattr(runner, "_restart_wait_timeout", 0.0) or 0.0)
         logger.info("Restored prior pending restart plan after update-pause cancel")
         return {"cancelled": False, "plan_restored": True}
     task = getattr(runner, "_restart_task", None)
@@ -403,6 +478,12 @@ def cancel_update_pause(runner) -> dict[str, bool]:
     runner._restart_detached = False
     runner._restart_via_service = False
     runner._restart_force_event = None
+    # No wait is pending any more: a stale update bound must not bound the next (plain) restart wait,
+    # and a stale dispatch hold must not keep the kanban dispatcher spawning nothing forever.
+    runner._restart_wait_bound = 0.0
+    if isinstance(getattr(runner, "_dispatch_hold", None), dict) \
+            and runner._dispatch_hold.get("reason") == "restart requested":
+        runner._dispatch_hold = None
     budgets = runner.__dict__.pop("_budgets_before_force", None)
     if budgets is not None:
         runner._restart_drain_timeout, runner._cron_drain_timeout = budgets

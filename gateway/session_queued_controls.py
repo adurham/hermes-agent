@@ -11,6 +11,7 @@ under the session's ``event_stream.lock`` (the lock the drain clears ``executing
 write ever waits under that lock, which loop-side receipts, attaches and publication take.
 """
 import asyncio
+import logging
 from dataclasses import asdict
 from functools import partial
 
@@ -19,14 +20,30 @@ from persistence.authority.admissions import QueuedReplacement, steer_replayed
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import AuthorityRefusal
 
-# A steer carries plain text and its presentation only. Attachments, finite runs, classic-CLI turns,
-# native envelopes and automation rows are whole turns: neither verb may drop what they carry.
-_TEXT_ONLY = frozenset({'text', 'surface_v1', 'display_v1', 'local_operator_v1'})
+logger = logging.getLogger(__name__)
+
+# What a steer hands the running turn: the row's TEXT and the way it is presented. Nothing else.
+_CARRIED_TEXT = frozenset({'text', 'surface_v1', 'display_v1', 'local_operator_v1'})
+# Run-mode flags are not content: they say how the row was going to run as ITS OWN turn (single-query
+# clarify, auto-approve). A steer never starts that turn — it hands the text to the turn already
+# running, which keeps its own mode — so a row carrying them is steerable. It is never REPLACEABLE: the
+# edited copy is re-admitted without them, silently changing what the row was going to be, and the
+# producer that asked for that mode gets neither.
+_RUN_MODE = frozenset({'finite', 'unattended'})
+# A local automation row carries its route's identity instead of a presentation. Its text is still a
+# whole instruction, and the gateway has the primitive that hands one to a running turn mid-flight
+# (push_notice, the completion handoff), so it is steerable — as a NOTICE, never as a user row. Editing
+# it is refused: a human-authored copy must not inherit the route's identity, and dropping it would
+# orphan the continuation the route is waiting on.
+_LOCAL_AUTOMATION = frozenset({'local_automation_v1'})
 # Sessions launched from an interactive local surface (classic CLI, TUI, Desktop, ACP editor): their
 # plain-text rows are prompt.submit input, whose observers settle a ``steered``/``cancelled`` row.
-# ``desktop`` is the label a Desktop chat migrated from main keeps (hermes_state_local_migration).
-# cron, kanban, a2a and hosted-room (bot_room) producers read a saved result for every outcome they
-# do not name, so a transfer or replacement would strand them: never offered, refused by name.
+# The label is read off the row by ``_launch_labels``: an owner-local row is STORED ``local`` with the
+# creating surface in ``created_source`` (session_local_title), while a chat migrated from main keeps
+# ``desktop`` in ``source`` and an older row keeps its creating label there. ``local`` itself is not a
+# surface and never admits a row on its own (session_policy._NOT_A_SURFACE).
+# cron, kanban, a2a and hosted-room (bot_room) producers read a saved result for every outcome they do
+# not name, so a transfer or replacement would strand them: never offered, refused by name.
 _INTERACTIVE_SOURCES = frozenset({'cli', 'tui', 'gui', 'desktop', 'acp'})
 _UNREAD = object()
 
@@ -38,31 +55,53 @@ def handlers(connection):
             'prompt.resume_queue': partial(resume_queue, connection)}
 
 
+def _launch_labels(value):
+    """The surface labels a session's row records: the ``(source, created_source)`` pair ``_interactive``
+    cached, or a single label a caller seeded into ``launch_sources`` directly."""
+    if isinstance(value, str):
+        return frozenset({value})
+    return frozenset(label for label in value if label)
+
+
 def _interactive(authority, session_id):
-    """The session's frozen launch source (a local session's row records it) names a local surface.
-    One plain read per session, cached (``get_session`` flushes token counts, a write), done by the
-    readers of ``read_then_lock`` outside the stream lock. Read into a local: a retirement may drop the
-    cached entry meanwhile."""
+    """Whether the session was launched from an interactive local surface, read as the row's labels.
+    One read per session, cached, done by the readers of ``read_then_lock`` outside the stream lock.
+    ``sessions.get`` is the read that carries ``created_source`` (the picker columns do not), and on
+    the loop its usage barrier never waits (``flush_for_read``). Read into a local: a retirement may
+    drop the cached entry meanwhile."""
     sources = authority.launch_sources
-    source = sources.get(session_id, _UNREAD)
-    if source is _UNREAD:
-        found = authority_persistence(authority).sessions.list_row(session_id)
-        if found is None:
+    labels = sources.get(session_id, _UNREAD)
+    if labels is _UNREAD:
+        row = authority_persistence(authority).sessions.get(session_id)
+        if row is None:
             return False
-        source = sources[session_id] = found.source
-    return source in _INTERACTIVE_SOURCES
+        labels = sources[session_id] = (row.source, row.created_source)
+    return bool(_launch_labels(labels) & _INTERACTIVE_SOURCES)
 
 
 def queued_controls(authority, row):
     """The queued-row verbs this owner serves for ``row``: a client shows only these (an older owner
-    lists none, so its clients show none)."""
+    lists none, so its clients show none).
+
+    The row's shape decides, not the producer: input text (anything a steer can carry whole) gets both
+    verbs; a row whose only extras are run-mode flags or a local automation descriptor gets ``steer``
+    alone, because steering hands its TEXT to the running turn and never re-runs or re-admits the row.
+    A row carrying content a steer cannot carry (attachments, a native envelope, a hidden note) gets
+    none."""
     payload = row.get('payload') or {}
     text = payload.get('text')
-    if (row.get('status') != 'queued' or set(payload) - _TEXT_ONLY or not isinstance(text, str) or not text.strip()
+    if (row.get('status') != 'queued' or not isinstance(text, str) or not text.strip()
             or (payload.get('display_v1') or {}).get('kind') == 'hidden'
             or not _interactive(authority, row['target_session_id'])):
         return []
-    return ['steer', 'replace']
+    extra = set(payload) - _CARRIED_TEXT
+    if not extra:
+        return ['steer', 'replace']
+    if extra <= _RUN_MODE and all(type(payload[key]) is bool for key in extra):
+        return ['steer']
+    if extra == _LOCAL_AUTOMATION and _automation_descriptor(payload) is not None:
+        return ['steer']
+    return []
 
 
 def pending_rows(authority, ref):
@@ -93,6 +132,17 @@ async def _queued(connection, ref, admission_id):
     return receipt, admission_row(authority_persistence(connection.authority).admissions.get(admission_id=admission_id))
 
 
+def _withdraw_ticket(agent, ticket) -> bool:
+    """Whether a transfer bound to *ticket* reached nobody (and must settle undelivered): a steer's text
+    or a machine notice's, whichever buffer the ticket names. Each reader is asked once — a ticket
+    unknown to a buffer answers False there, so the two never shadow each other."""
+    for name in ('withdraw_notice', 'withdraw_steer'):
+        settle = getattr(agent, name, None)
+        if callable(settle) and settle(ticket):
+            return True
+    return False
+
+
 def steer_transfers(authority, session_id, generation):
     """``{admission_id: delivered}`` handed to this claim; the caller holds the stream lock. Read by
     the claim's settlement after its execution returned, when no transfer can still be delivered.
@@ -102,9 +152,10 @@ def steer_transfers(authority, session_id, generation):
     if entry is None or entry[0] != generation:
         return None
     adopted_generation, agent = authority.adopted.get(session_id, (None, None))
-    withdraw = getattr(agent, 'withdraw_steer', None) if adopted_generation == generation else None
+    if adopted_generation != generation or agent is None:
+        return dict(entry[1])
     for admission_id, delivered in entry[1].items():
-        if delivered and callable(withdraw) and withdraw(admission_id):
+        if delivered and _withdraw_ticket(agent, admission_id):
             entry[1][admission_id] = False
     return dict(entry[1])
 
@@ -133,9 +184,39 @@ def _receiving_agent(authority, session_id, generation):
     return agent
 
 
-def _deliver(authority, session_id, generation, agent, admission_id, text):
-    """Hand the committed text to the claim's agent; the caller holds the stream lock. False once the
-    claim stopped executing (its settlement then decides the row) or its agent refused the text."""
+def _automation_descriptor(payload):
+    """The ``local_automation_v1`` block when it is the shape a transfer can hand over: its identity,
+    owner and route are what the notice carries and what the route's own restore validates. Anything
+    else is not this fork's local automation row, and gets no verb."""
+    descriptor = payload.get('local_automation_v1')
+    if not isinstance(descriptor, dict):
+        return None
+    if not all(isinstance(descriptor.get(key), str) and descriptor[key] for key in ('identity', 'owner', 'route')):
+        return None
+    return descriptor
+
+
+def _notice_display_metadata(descriptor):
+    """The card fields a notice hands the running turn (``display_text``/``notification_category``),
+    the same pair ``push_notice``'s completion callers pass."""
+    return {key: descriptor[key] for key in ('display_text', 'notification_category')
+            if isinstance(descriptor.get(key), str)} or None
+
+
+def _deliver(authority, session_id, generation, agent, admission_id, row):
+    """Hand the committed row to the claim's agent; the caller holds the stream lock. False once the
+    claim stopped executing (its settlement then decides the row) or its agent refused the text.
+
+    The shape picks the channel: input text rides ``steer`` (a user row); a local automation row's text
+    is a MACHINE notice, delivered through ``push_notice`` with the card its descriptor names, so the
+    running turn reads a goal continuation or a route wake as the route's own note instead of as
+    something the user typed."""
+    descriptor = _automation_descriptor(row['payload'])
+    if descriptor is not None:
+        return _deliver_notice(authority, session_id, generation, agent, admission_id, row['payload']['text'],
+                               descriptor.get('display_kind') or 'internal_notification',
+                               _notice_display_metadata(descriptor))
+    text = row['payload']['text']
     entry = authority.steer_transfers.get(session_id)
     if (entry is None or entry[0] != generation or admission_id not in entry[1]
             or _receiving_agent(authority, session_id, generation) is not agent):
@@ -145,6 +226,81 @@ def _deliver(authority, session_id, generation, agent, admission_id, text):
         ticketed = callable(getattr(agent, 'withdraw_steer', None))
         entry[1][admission_id] = bool(agent.steer(text, ticket=admission_id) if ticketed else agent.steer(text))
     return entry[1][admission_id]
+
+
+def _deliver_notice(authority, session_id, generation, agent, admission_id, text, display_kind, display_metadata):
+    """Hand the committed notice to the claim's agent (mid-turn machine notices); the caller holds the
+    stream lock. False once the claim stopped executing (its settlement then decides the row) or the agent
+    refused the notice. Mirrors ``_deliver``, but pushes a notice — the agent delivers it as its own row
+    with the caller's display kind and no out-of-band user marker."""
+    entry = authority.steer_transfers.get(session_id)
+    if (entry is None or entry[0] != generation or admission_id not in entry[1]
+            or _receiving_agent(authority, session_id, generation) is not agent):
+        return False
+    if not entry[1][admission_id]:
+        # Ticketed by its admission id: settlement withdraws exactly it if no drain of the turn took it.
+        pushed = callable(getattr(agent, 'push_notice', None)) and bool(
+            agent.push_notice(text, display_kind=display_kind, display_metadata=display_metadata,
+                              ticket=admission_id))
+        entry[1][admission_id] = pushed
+    return entry[1][admission_id]
+
+
+async def hand_notice_to_running_claim(authority, ref, admission_id, text, *, display_kind, display_metadata=None):
+    """Hand an admitted automation notice to the session's RUNNING turn instead of letting it wait
+    for that turn to end. A process completion that lands mid-turn used to sit queued for as long as the
+    turn ran (measured live: 84 and 22 minutes on one 90-minute turn), so the model learned about a
+    finished process only when the turn ended.
+
+    The transfer is ``prompt.steer_queued``'s, unchanged: the row goes queued -> terminal ``steering``
+    bound to the claim's generation, the text is pushed to the claim's agent as a mid-turn notice, and the
+    claim's own settlement decides it — taken by a drain of that turn -> settled, never replayed; not
+    taken (the turn ended first) -> queued again in its own FIFO place and runs as its own turn, exactly
+    as before this change. Nothing is lost and nothing is delivered twice either way; False means the row
+    is still queued and will run normally."""
+    live = authority.sessions.get(ref.session_id)
+    if live is None:
+        return False
+    try:
+        handle = authority._handle(ref)
+    except Exception:
+        logger.debug("Mid-turn notice handoff: no handle for %s", ref.session_id, exc_info=True)
+        return False
+    if handle is None or handle.execution_state != 'running':
+        return False
+    generation = handle.execution_generation
+    with live.event_stream.lock:
+        agent = _receiving_agent(authority, ref.session_id, generation)
+        if agent is None or not callable(getattr(agent, 'push_notice', None)):
+            return False  # no steer seam (cron, a managed worker) or a turn that cannot take it
+        _register(authority, ref.session_id, generation, admission_id)
+    from gateway.session_runtime_workers import tracked_write
+    admissions = authority_persistence(authority).admissions
+    try:
+        # The storage wait runs with no lock held; the registration above is the claim's fence.
+        _committed, fresh = await tracked_write(authority, partial(
+            admissions.steer, epoch=authority.epoch, admission_id=admission_id,
+            generation=generation))
+    except AuthorityRefusal:
+        with live.event_stream.lock:
+            _unregister(authority, ref.session_id, generation, admission_id)
+        return False  # claimed or settled first: the row runs where it is
+    if not fresh:
+        return False  # an exact retry of a committed transfer: it was delivered once already
+    with live.event_stream.lock:
+        delivered = _deliver_notice(authority, ref.session_id, generation, agent, admission_id, text,
+                                    display_kind, display_metadata)
+    if not delivered:
+        # The claim ended first: the text reached nobody, so the admission is queued again.
+        await tracked_write(authority, partial(admissions.revert_steer, epoch=authority.epoch,
+                                               admission_id=admission_id, generation=generation))
+        with live.event_stream.lock:
+            _unregister(authority, ref.session_id, generation, admission_id)
+        authority._publish_pending(ref)
+        authority._schedule(ref)
+        return False
+    authority._publish_pending(ref)  # the card leaves the queue: its text is in the running turn
+    return True
 
 
 async def steer_queued(connection, ref, params):
@@ -157,7 +313,7 @@ async def steer_queued(connection, ref, params):
             with authority.sessions[ref.session_id].event_stream.lock:
                 agent = _receiving_agent(authority, ref.session_id, row['generation'])
                 if agent is not None:
-                    _deliver(authority, ref.session_id, row['generation'], agent, admission_id, row['payload']['text'])
+                    _deliver(authority, ref.session_id, row['generation'], agent, admission_id, row)
         return asdict(receipt)  # an exact retry replays the committed transfer
     if receipt.status != 'queued':
         raise AuthorityRefusal('admission_started')
@@ -166,7 +322,7 @@ async def steer_queued(connection, ref, params):
     handle = authority._handle(ref)
     if handle.execution_state != 'running':
         raise AuthorityRefusal('session_idle')
-    generation, text, live = handle.execution_generation, row['payload']['text'], authority.sessions[ref.session_id]
+    generation, live = handle.execution_generation, authority.sessions[ref.session_id]
     session_id = ref.session_id
     with live.event_stream.lock:
         agent = _receiving_agent(authority, session_id, generation)
@@ -190,7 +346,7 @@ async def steer_queued(connection, ref, params):
         raise
     if fresh:
         with live.event_stream.lock:
-            delivered = _deliver(authority, session_id, generation, agent, admission_id, text)
+            delivered = _deliver(authority, session_id, generation, agent, admission_id, row)
         if not delivered:
             # The claim ended first: the text reached nobody, so the admission is queued again.
             await tracked_write(authority, partial(admissions.revert_steer, epoch=authority.epoch,

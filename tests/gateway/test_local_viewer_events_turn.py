@@ -321,7 +321,7 @@ def test_completion_payload_forwards_billing_failure_and_response_flags():
         def run_conversation(self, message, **kwargs):
             out = super().run_conversation(message, **kwargs)
             return {**out, 'final_response': 'partial answer', 'billing_block': billing,
-                    'warning': 'History changed during this turn'}
+                    'warning': 'History changed during this turn', 'final_content_replaced': True}
 
     runner = _gateway_runner()
     live = SimpleNamespace(tool_progress_mode=None)
@@ -344,6 +344,9 @@ def test_completion_payload_forwards_billing_failure_and_response_flags():
     assert captured['result']['billing_block'] == billing
     assert captured['result']['warning'] == 'History changed during this turn'
     assert captured['result']['response_previewed'] is True
+    # The reply replaced the final message's streamed content (turn-contract close): only a
+    # local viewer is told, so it settles its draft bubble onto the reply.
+    assert captured['result']['final_content_replaced'] is True
     complete = completion_payload(
         {'admission_id': 'a1', 'request_id': 'r1'}, {'outcome': 'failed'}, delivered['final_response'], captured)
     assert complete['billing'] == billing
@@ -351,8 +354,12 @@ def test_completion_payload_forwards_billing_failure_and_response_flags():
     assert complete['warning'] == 'History changed during this turn'
     assert complete['response_previewed'] is True
     assert complete['response_transformed'] is True
+    assert complete['final_content_replaced'] is True
+    # ``final_content_replaced`` joins the payload contract with S6's events.py slice (KEEP:
+    # "message.complete.final_content_replaced"), so it is excluded here until that lands.
     EVENTS['message.complete'].payload.model_validate(
-        {k: v for k, v in complete.items() if k not in ('content', 'admission_id', 'outcome')})
+        {k: v for k, v in complete.items()
+         if k not in ('content', 'admission_id', 'outcome', 'final_content_replaced')})
 
     # Non-viewer (messaging) turns do not probe _interim_text_was_delivered, attach viewer_meta, or emit TUI-6 completion fields.
     interim_probes.clear()
@@ -372,7 +379,8 @@ def test_completion_payload_forwards_billing_failure_and_response_flags():
     assert msg_captured['result']['response_previewed'] is False
     msg_complete = completion_payload(
         {'admission_id': 'a2', 'request_id': 'r2'}, {'outcome': 'failed'}, msg_delivered['final_response'], msg_captured)
-    for viewer_key in ('billing', 'failure_reason', 'warning', 'response_previewed', 'response_transformed'):
+    for viewer_key in ('billing', 'failure_reason', 'warning', 'response_previewed', 'response_transformed',
+                       'final_content_replaced'):
         assert viewer_key not in msg_complete
 
 
@@ -664,3 +672,26 @@ def test_subagent_roster_survives_a_parent_rebuild():
     finally:
         for sid in ('live-child', 'other-profile', 'other-conv'):
             _unregister_subagent(sid)
+
+
+def test_completion_payload_marks_a_replaced_final_content_for_a_local_viewer():
+    """A turn-contract close whose reply replaced the streamed final carries the flag so the viewer
+    settles its draft bubble onto the close text instead of painting both. A plain streamed turn
+    carries nothing (the stream WAS the delivery)."""
+    from gateway.session_settlement_recovery import completion_payload
+
+    row = {'admission_id': 'a1', 'request_id': 'r1'}
+    captured = {'result': {'local_viewer': True, 'final_content_replaced': True,
+                           'final_response': 'the close summary'}}
+    complete = completion_payload(row, {'outcome': 'completed'}, None, captured)
+    assert complete['final_content_replaced'] is True
+    assert complete['text'] == complete['content'] == 'the close summary'
+
+    plain = completion_payload(row, {'outcome': 'completed'}, None,
+                               {'result': {'local_viewer': True, 'final_response': 'streamed reply'}})
+    assert 'final_content_replaced' not in plain
+
+    # A messaging (non-viewer) turn never gets the viewer-only field.
+    messaging = completion_payload(row, {'outcome': 'completed'}, None,
+                                   {'result': {'final_content_replaced': True, 'final_response': 'x'}})
+    assert 'final_content_replaced' not in messaging

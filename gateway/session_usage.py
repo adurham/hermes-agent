@@ -21,6 +21,10 @@ _COUNTERS = (("input_tokens", "session_input_tokens"), ("output_tokens", "sessio
              ("api_calls", "session_api_calls"))
 # The output-token count at the start of the viewer's current turn (``↓ N tok`` on main's spinner).
 TURN_BASE_ATTR = "_viewer_turn_output_base"
+# The owner of the window-plan gauges this module projects: they exist only for the ``x-nous-credits-*``
+# reply/account shape, so the allowance is Nous's no matter which session observed it — or whether that
+# session has since been pointed at another provider.
+GAUGE_PROVIDER = "nous"
 
 
 def _finite(value):
@@ -59,20 +63,163 @@ def _rate_limit(agent):
     return None
 
 
+def _gauge_payload(gauges) -> dict | None:
+    """The one allowance to show: a full one first (it is what blocks), else today's, else the binding one.
+
+    A gauge whose reset already passed is no longer current — the same rule the preflight applies.
+    """
+    from agent.usage_gauges import binding_gauge
+
+    gauges = tuple(gauges or ())
+    binding = binding_gauge(gauges)
+    day = next((g for g in gauges if g.id == "day" and g.scope == "all"), None)
+    gauge = binding if binding is not None and binding.full else (day or binding)
+    if gauge is None:
+        return None
+    reset = getattr(gauge, "resets_at_ms", None)
+    if isinstance(reset, int) and 0 < reset <= int(time.time() * 1000):
+        return None
+    return {"id": gauge.id, "label": gauge.label, "used_bp": int(gauge.used_bp),
+            "resets_at_ms": gauge.resets_at_ms}
+
+
+def _fallback_bound(agent) -> bool:
+    """True while a provider fallback (or a persisted fallback route) carries the turn."""
+    return getattr(agent, "_fallback_activated", False) is True
+
+
+def _provider_of(agent) -> str:
+    return str(getattr(agent, "provider", "") or "").strip().lower()
+
+
+def _primary_provider(agent) -> str:
+    primary = getattr(agent, "_primary_runtime", None)
+    primary = primary if isinstance(primary, dict) else {}
+    return str(primary.get("provider") or "").strip().lower()
+
+
+def _gauge_owner(agent) -> str:
+    """Whose allowance the status bar shows: the chat's OWN route, not merely who answered.
+
+    While a fallback carries the turn the chat keeps its route in ``_primary_runtime`` (the next
+    turn restores it), so the number belongs to that primary. Without a fallback the chat's route
+    is the provider that is answering — a deliberate ``switch_model`` moves ``_primary_runtime``
+    with it — so the previous provider's allowance must not linger on the bar. That distinction is
+    the whole bug: a spent plan used to be read as proof of a fallback, which painted "Nous Portal
+    → <provider>" on a session the operator had simply switched away.
+    """
+    provider = _provider_of(agent)
+    if _fallback_bound(agent):
+        primary = _primary_provider(agent)
+        if primary and primary != provider:
+            return primary
+    return provider
+
+
+# Account-usage window labels → the ids each surface knows (desktop/i18n and the TUI render the
+# client words for these; any other id shows the window's own label).
+_WINDOW_GAUGE_IDS = {
+    "current session": "session", "session": "session",
+    "current week": "week", "weekly": "week", "week": "week",
+    "today": "day", "daily": "day", "day": "day",
+    "monthly": "month", "month": "month",
+    "large models (monthly)": "top_tier",
+}
+
+
+def _window_gauge_id(label) -> str:
+    return _WINDOW_GAUGE_IDS.get(str(label or "").strip().lower(), "window")
+
+
+def _account_window_gauge(provider: str) -> dict | None:
+    """The answering provider's own subscription allowance, from the account-usage cache.
+
+    The cache is what the model picker and ``/usage`` fill; this only reads it and asks for a
+    background refresh when the snapshot is missing or stale. Never fetch inline: this runs on
+    every usage tick, and the providers' usage APIs are rate-limited (the plugin hook that owns
+    Claude's endpoint honours its ``retry-after`` on its own).
+
+    Only account-scoped windows are eligible: a model-scoped weekly cap (Anthropic's Opus/Sonnet
+    weeks) says nothing about the account, so showing it as the session's one allowance would
+    claim a limit that does not block the model in use.
+    """
+    from agent.account_usage_cache import cached_account_usage, refresh_account_usage_async, snapshot_is_stale
+
+    snapshot = cached_account_usage(provider)
+    if snapshot is None or snapshot_is_stale(snapshot):
+        refresh_account_usage_async([provider])
+    if snapshot is None or snapshot_is_stale(snapshot):
+        return None
+    now_ms = int(time.time() * 1000)
+    live: list[tuple[object, int | None, float]] = []
+    rolled_session: object | None = None
+    for window in snapshot.windows:
+        used = getattr(window, "used_percent", None)
+        if getattr(window, "scope", "account") != "account" or used is None:
+            continue
+        reset = getattr(window, "reset_at", None)
+        reset_ms = int(reset.timestamp() * 1000) if reset is not None else None
+        if reset_ms is not None and reset_ms <= now_ms:
+            # The window it describes already rolled over. For the current-session window that is the
+            # normal state right after it resets — the provider keeps handing back the window that
+            # just ended until a fetch re-anchors it — so the snapshot is behind, not informative:
+            # ask for a fresh one and remember the window instead of quietly promoting another.
+            if _window_gauge_id(getattr(window, "label", "")) == "session" and rolled_session is None:
+                rolled_session = window
+            continue
+        live.append((window, reset_ms, float(used)))
+    if rolled_session is not None:
+        refresh_account_usage_async([provider])
+    if not live and rolled_session is None:
+        return None
+    full = [row for row in live if row[2] >= 100.0]
+    session = [row for row in live if _window_gauge_id(getattr(row[0], "label", "")) == "session"]
+    # A full window is what blocks, and of several the one that frees up last (same rule as
+    # ``usage_gauges.binding_gauge``). Short of that, the current-session window (Claude's 5-hour,
+    # Codex's session) is what the operator watches while working, so it wins over a fuller
+    # weekly one; with no session window the fullest is the one worth showing.
+    if full:
+        window, reset_ms, used = max(full, key=lambda row: row[1] or 0)
+    elif session:
+        window, reset_ms, used = session[0]
+    elif rolled_session is not None:
+        # The session allowance just ended and the snapshot still describes it: the provider keeps
+        # handing back the window that just finished until a fetch re-anchors it. Keep the bar on
+        # that window — never promote the weekly one — but report NOTHING rather than a fabricated
+        # 0%. A 0% with no reset is indistinguishable from a real empty window, and a status bar
+        # that caches it has no reset instant to expire it: the number stuck at 0% while the
+        # account was 16% used, until the app restarted (2026-11-30). The refresh requested above
+        # answers with the new window's real number on the next tick, usually within seconds.
+        return None
+    else:
+        window, reset_ms, used = max(live, key=lambda row: row[2])
+    return {"id": _window_gauge_id(getattr(window, "label", "")), "label": getattr(window, "label", ""),
+            "used_bp": max(0, min(10_000, round(used * 100))), "resets_at_ms": reset_ms}
+
+
 def plan_gauge(agent) -> dict | None:
-    """Window plans only: the allowance the status bar shows at a glance (today's, else the one that binds),
-    from the reply headers the agent already tracks — no extra round trip, None for everyone else."""
+    """The allowance the status bar shows at a glance, from the route the chat is actually on.
+
+    On a Nous window plan the gauge comes from the ``x-nous-credits-*`` reply headers the agent
+    already tracks. On any other provider the gauge is that provider's own subscription windows
+    (Claude 5h/week, Codex session/weekly, ...), from the account-usage cache — never Nous's,
+    which is not in the mix for a session the operator moved away.
+
+    The dict is v1.0.0's PlanGauge shape: the contract has no owner field (the fork's
+    ``plan_gauge.provider`` / ``Route`` wire fields belong to the status-bar renderer, retired
+    with S8's fallback chip; S6 retires the matching contract fields).
+    """
     with contextlib.suppress(Exception):
-        state = getattr(agent, "_credits_state", None)
-        if getattr(state, "is_usage_window", False) is True:  # `is True`: a Mock agent's attribute is not a plan
-            binding = state.binding_gauge
-            day = next((g for g in state.gauges if g.id == "day" and g.scope == "all"), None)
-            # A full allowance is what blocks, so it wins over today's; a passed reset is no longer current.
-            gauge = binding if binding is not None and binding.full else (day or binding)
-            reset = getattr(gauge, "resets_at_ms", None)
-            if gauge is not None and not (isinstance(reset, int) and 0 < reset <= int(time.time() * 1000)):
-                return {"id": gauge.id, "label": gauge.label, "used_bp": int(gauge.used_bp),
-                        "resets_at_ms": gauge.resets_at_ms}
+        owner = _gauge_owner(agent)
+        if not owner:
+            return None
+        if owner == GAUGE_PROVIDER:
+            state = getattr(agent, "_credits_state", None)
+            if getattr(state, "is_usage_window", False) is True:  # `is True`: a Mock agent's attribute is not a plan
+                if (payload := _gauge_payload(getattr(state, "gauges", ()))) is not None:
+                    return payload
+            return None
+        return _account_window_gauge(owner)
     return None
 
 

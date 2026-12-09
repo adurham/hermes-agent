@@ -27,6 +27,10 @@ STOP_ACK_SECONDS = 30
 # How long a lost attempt's board note may hold up settling its admission (the note is
 # advisory; a busy board's write finishes in the background).
 LOSS_RECORD_WAIT_S = 10
+# How long the loss record waits for the child to become reapable so it can name a signal.
+# The wait is off-loop and runs before close(); a child that outlives it is recorded as
+# ``exit=running``, never waited on further.
+LOSS_STATUS_WAIT_S = 2.0
 # Own session (POSIX): a worker whose owner died kills its whole group (managed_worker
 # _die_with_owner); on Windows it exits itself.
 # detached-spawn: ok — covered: the worker kills its own group when its owner dies (_die_with_owner)
@@ -344,6 +348,27 @@ class ManagedWorker:
                 pass
         (self.process.kill if kill else self.process.terminate)()
 
+    def loss_state(self, wait=LOSS_STATUS_WAIT_S):
+        """The child's wait status and our own teardown latch, for the board's loss record.
+
+        ``returncode`` is the one fact that separates a SIGKILL (``-9``) from a clean exit
+        (``0``) and from our own SIGTERM (``-15``), and the owner holds it only at the instant
+        it takes the loss. Reading it REAPS the child, so the caller must capture the cgroup
+        counters first: ``/proc/<pid>/cgroup`` — the way the owner finds the worker's scope —
+        goes with the reap. A child that outlives ``wait`` is reported as ``None`` (still
+        running) rather than waited on; ``close()`` escalates it.
+        """
+        status = None
+        try:
+            status = self.process.poll()
+            if status is None:
+                with suppress(subprocess.TimeoutExpired):
+                    status = self.process.wait(timeout=wait)
+        except (OSError, ValueError):
+            status = None
+        return {'exit_status': status,
+                'owner_closed': self.closed.is_set() or self.stop.is_set()}
+
     def close(self):
         self.closed.set()
         self._demand.release()  # a reader parked between frames exits; one mid-read ends at EOF
@@ -570,20 +595,50 @@ def _stopped_before_spawn(authority, ref, row):
     return True
 
 
-def _record_lost_attempt(authority, policy, exc, reason, scope):
+def _record_lost_attempt(authority, policy, exc, reason, scope, worker=None):
     """Start the board disposition (``worker_lost``) for a lost Kanban card attempt; the task, or None.
 
     A worker that dies in ``worker.adopt`` never writes ``worker_bound``/``worker_result``, so
     without it the card's run learns nothing from its own loss. A deliberate Stop or a
     superseded generation is not a loss. Tracked, so retirement joins the write.
+
+    ``worker`` (the child, when it still exists) contributes the two facts only the owner can
+    read at this instant: the child's wait status — SIGKILL vs exit 0 vs our own SIGTERM — and
+    whether the owner itself had closed/stopped it.
     """
     if (not getattr(policy, 'kanban_json', None) or isinstance(exc, asyncio.CancelledError)
             or reason in ('managed_worker_stopped', 'stale_generation')):
         return None
+    import inspect
     from gateway.session_kanban import record_worker_loss
+    try:
+        from gateway.session_kanban import _loss_memory
+    except ImportError:  # the S4 counterpart (cross-slice package) is not on this tree
+        _loss_memory = None
     from gateway.session_runtime_workers import track_mutation
-    return track_mutation(authority, asyncio.to_thread(partial(record_worker_loss, policy, reason,
-                                                               pid=(scope or {}).get('pid'), bound=scope is not None)))
+    # The owner's own state is part of the evidence: a loss taken during a drain/restart is the
+    # restart's doing, and a run record that says so stops the next reader from blaming memory,
+    # the card or the transport (2026-11-17: four such deaths were diagnosed as an OOM kill).
+    owner = {key: True for key, attr in (('restart_requested', '_restart_requested'),
+                                         ('draining', '_draining'),
+                                         ('external_drain', '_external_drain_active'))
+             if getattr(authority, attr, False)}
+    pid = (scope or {}).get('pid')
+    # The evidence kwargs are S4's half of this package; on a tree without them the record keeps
+    # v1.0.0's shape (reason + pid) instead of raising into the loss path.
+    takes_evidence = {'owner', 'memory'} <= set(inspect.signature(record_worker_loss).parameters)
+
+    def record():
+        # Order matters: the cgroup counters are read from /proc/<pid>/cgroup, and reading the
+        # wait status reaps the child (taking /proc/<pid> with it), so memory goes first.
+        memory = _loss_memory(pid) if _loss_memory is not None else None
+        state = worker.loss_state() if worker is not None else {}
+        if takes_evidence:
+            record_worker_loss(policy, reason, pid=pid, bound=scope is not None,
+                               owner=owner or None, memory=memory, **state)
+        else:
+            record_worker_loss(policy, reason, pid=pid, bound=scope is not None)
+    return track_mutation(authority, asyncio.to_thread(record))
 
 
 async def _settle_lost(authority, row, scope, recording):
@@ -787,9 +842,9 @@ async def execute_managed(authority, ref, row, policy):
                 # Stopped before the child ever received its bootstrap: nothing executed, so
                 # this settles like an ordinary interrupted turn (the finally kills the child).
                 return _interrupted_before_bootstrap(authority, row, worker.stop_cause)
-            _record_lost_attempt(authority, policy, exc, reason, scope)  # nothing bound: a late note is dropped, never misbooked
+            _record_lost_attempt(authority, policy, exc, reason, scope, worker)  # nothing bound: a late note is dropped, never misbooked
             raise
-        await _settle_lost(authority, row, scope, _record_lost_attempt(authority, policy, exc, reason, scope))
+        await _settle_lost(authority, row, scope, _record_lost_attempt(authority, policy, exc, reason, scope, worker))
         live = authority.sessions[ref.session_id]
         authority._publish_pending(ref)  # reads storage: before the lock (persistence.core.io_guard)
         with live.event_stream.lock:
