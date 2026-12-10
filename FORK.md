@@ -56,6 +56,42 @@ what is still not true.
   does not learn it: that parse lives in the catalog plugin (`error_policy.py`) and would need an overlay.
   Python-side, so a backend restart is needed before the pill appears; the renderer needs the webapp rebuilt.
 
+### 2026-12-10 — the new-tab target is now a setting, defaulting to the Hermes agent
+
+- **Why**: the previous commit hard-coded ⌘T to the Hermes agent. The target is now a real setting:
+  `display.new_tab_target` in config.yaml — `"agent"` (default) or `"workspace"` (follow the bot Bot
+  Mode has selected, the pre-fork behavior). Also a toggle in Settings → Appearance → Window Layout.
+- **Where**: the default lives in `hermes_cli/config_defaults.py` as one line with a trailing note.
+  That file sits at its code-health line cap and may only shrink, so the fork's own `lazy_listing`
+  comment was re-wrapped by one line to pay for it (the file stays at 3065 lines). `newSessionTabTarget()`
+  (`apps/desktop/src/app/chat/new-session-tab.ts`) resolves the key, treating an absent key, an
+  unrecognized value, or a not-yet-loaded config record as `"agent"`;
+  `useShortcutSessionTab(openNewSessionTile, display)` (`app/chat/use-shortcut-session-tab.ts`) turns
+  that into the `session.newTab` handler, and `contrib/wiring.tsx` hands it `configRecord.data?.display`
+  (still the one `useKeybinds` line). The hook depends on the resolved target rather than the config
+  record, so the callback stays stable across config refetches. The row writes a sparse
+  `display.new_tab_target` patch through the shared config cache (`setHermesConfigCache` +
+  `saveHermesConfig`), the same path as `display.resume_last_session`. Copy is fork-local in
+  `app/settings/new-tab-target-copy.ts` (all nine bundled locales) and the row is in
+  `SETTINGS_MANIFEST`, so palette search and deep links reach it (`appearance.new-tab-target`).
+- **Evidence**: `new-session-tab.test.tsx` — resolver defaults (`undefined`, `{}`, unknown value →
+  `"agent"`; explicit `"workspace"`), the default shortcut creates on the window default while Bot
+  Mode points at a bot, the `"workspace"` value restores the bot target, and a config that lands
+  after the window opened flips the shortcut without a reload; `settings-manifest.test.tsx` — row
+  finds by "new tab" / "bot mode" and draws on Window & layout. Desktop vitest over the new-tab
+  test, `app/settings` and `app/hooks`: 133 files / 1079 tests green (1 skipped, not ours); the
+  desktop `typecheck` is clean; oxlint shows only the old floating-promise warnings; the
+  `tests/hermes_cli/test_config*` and config round-trip tests (4 files, 503 tests) are green, and
+  `DEFAULT_CONFIG["display"]["new_tab_target"]` reads `"agent"` from the pushing worktree's own
+  interpreter. The first version of this change (callback inline in `wiring.tsx`) was also built
+  into `dist-webapp` (sourceHash `ec23e29f…`).
+- **Still not true**: the final structure (hook file, one-line wiring) was checked by tests and the
+  typecheck, not by clicking through the app; an already-running desktop-serve keeps the old
+  defaults in memory until it restarts, but the renderer reads an absent key as `"agent"`, so
+  behavior is correct either way; non-English row copy is my translation, not a native review; the
+  window must be reloaded, and `dist-webapp` rebuilt, to see the new row.
+
+
 ### 2026-12-10 — ⌘T opened a chat with the selected bot in Bot Mode
 
 - **Symptom**: with a bot selected in the Hermes Agents sidebar, the New-tab shortcut opened another

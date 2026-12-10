@@ -841,6 +841,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "tui_auto_resume_recent": False,
         # Desktop reopens the last chat/page on cold start (also in Settings → Appearance).
         "resume_last_session": True,
+        "new_tab_target": "agent",  # ⌘T opens "agent" (a Hermes tab) or "workspace" (selected bot); FORK.md
         # One-time TUI hint ("subagents working · /agents to watch live") on first delegation.
         "tui_agents_nudge": True,
         "bell_on_complete": False,
@@ -1433,9 +1434,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # names + descriptions for every skill in every external_dirs source).
         # The model uses the existing ``skills_list`` tool to discover skills
         # on demand, then ``skill_view(name)`` to load the full content.
-        # Mirrors the tool_search pattern: same just-in-time-retrieval idea
-        # applied to skills. Big context win on stacks where the index alone
-        # is thousands of tokens (the owner's 176 skills: ~15k chars).
+        # Mirrors the tool_search pattern (just-in-time retrieval) applied to skills. Big context win on
+        # stacks where the index alone is thousands of tokens (the owner's 176 skills: ~15k chars).
         "lazy_listing": False,
         # Advisory NVIDIA SkillEvaluator Tier 1 scan on `hermes skills install` (alongside the
         # enforcing built-in guard), only if `skillevaluator` is on PATH (uv tool install

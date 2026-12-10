@@ -13,6 +13,7 @@ import { TRANSLUCENCY_SUPPORTED } from '@/store/translucency'
 import { appearanceAdvancedCopy, type AppearanceAdvancedCopy } from './appearance-advanced-copy'
 import { appearanceOverviewCopy } from './appearance-overview-copy'
 import type { AppearanceSubpageId } from './appearance-subpages'
+import { newTabTargetCopy } from './new-tab-target-copy'
 import { nativeHostOnly } from './other-subpages'
 import type { SettingsView } from './types'
 
@@ -254,6 +255,28 @@ export const SETTINGS_MANIFEST = {
       ['file browser', 'files', 'file tree', 'explorer', 'right sidebar', 'panel', 'startup'],
       'fileBrowser'
     ),
+    // FORK: the new-tab shortcut's target (display.new_tab_target). Copy lives in
+    // a fork-local module, like the redesigned Advanced rows above.
+    newTabTarget: {
+      subpage: 'window-layout',
+      keywords: [
+        'new tab',
+        'tab',
+        'shortcut',
+        'cmd+t',
+        'ctrl+t',
+        'hermes agent',
+        'agent',
+        'bot',
+        'bot mode',
+        'session'
+      ],
+      copy: (_t, _portal, locale) => {
+        const [label, description] = newTabTargetCopy(locale)
+
+        return { label, description }
+      }
+    },
     composerPopout: appearanceSetting(
       'window-layout',
       ['composer', 'floating', 'drag', 'popout', 'pop out', 'dock', 'lock', 'peel', 'input'],

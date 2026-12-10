@@ -16,6 +16,18 @@ type OpenNewSessionTile = ReturnType<typeof useSessionActions>['openNewSessionTi
  */
 export type NewSessionTabTarget = 'agent' | 'workspace'
 
+/**
+ * FORK: `display.new_tab_target` in config.yaml → the session.newTab target.
+ * "workspace" restores Bot Mode's contextual aim; anything else — "agent", an
+ * absent key, or a config record that has not loaded yet — keeps the fork
+ * default: the Hermes agent.
+ */
+export function newSessionTabTarget(display: unknown): NewSessionTabTarget {
+  const value = (display as { new_tab_target?: unknown } | null | undefined)?.new_tab_target
+
+  return value === 'workspace' ? 'workspace' : 'agent'
+}
+
 // The draft tab only exists once session.create answers, so until then the
 // reuse check cannot see it. Clicks meanwhile belong to that pending draft
 // (the create fronts it when it lands) rather than each starting a twin. The

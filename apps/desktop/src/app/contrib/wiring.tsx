@@ -1132,7 +1132,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   // keybind editor's capture mode (same as DesktopController).
   useKeybinds({
     archiveSelectedSession,
-    openNewSessionTab: useShortcutSessionTab(openNewSessionTile), // FORK: ⌘T opens a Hermes-agent tab (see FORK.md)
+    openNewSessionTab: useShortcutSessionTab(openNewSessionTile, configRecord.data?.display), // FORK: see FORK.md
     requestGateway,
     startFreshSession: startFreshSessionDraft,
     toggleCommandCenter,

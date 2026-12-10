@@ -12,6 +12,7 @@ import { ThemeProvider } from '@/themes/context'
 import { appearanceAdvancedCopy } from './appearance-advanced-copy'
 import { appearanceOverviewCopy } from './appearance-overview-copy'
 import { AppearanceSettings } from './appearance-settings'
+import { newTabTargetCopy } from './new-tab-target-copy'
 import {
   SETTING_IDS,
   settingDefinition,
@@ -62,6 +63,12 @@ describe('the redesign’s settings in search', () => {
       expect(matchedIds(query), query).toContain(id)
       expect(target(id).label, query).toBe(label)
     }
+  })
+
+  it('FORK: finds the new-tab-target row and names it from the row’s own copy', () => {
+    expect(matchedIds('new tab')).toContain(SETTING_IDS.appearance.newTabTarget)
+    expect(matchedIds('bot mode')).toContain(SETTING_IDS.appearance.newTabTarget)
+    expect(target(SETTING_IDS.appearance.newTabTarget).label).toBe(newTabTargetCopy('en')[0])
   })
 
   it('finds Interface mode by either mode name, whichever mode is active', () => {
@@ -187,6 +194,15 @@ describe('the redesign’s deep-link anchors', () => {
 
     expect(row).not.toBeNull()
     expect(row?.textContent).toContain('Reading width')
+  })
+
+  it('FORK: draws the new-tab-target row on Window & layout', () => {
+    renderPage('window-layout')
+
+    const row = byId(SETTING_IDS.appearance.newTabTarget)
+
+    expect(row).not.toBeNull()
+    expect(row?.textContent).toContain(newTabTargetCopy('en')[0])
   })
 
   it('anchors artwork on the overview toggle', () => {

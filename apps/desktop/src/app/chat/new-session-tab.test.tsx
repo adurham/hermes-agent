@@ -24,7 +24,7 @@ import * as states from '@/store/session-states'
 
 import { $workspaceIsPage } from '../routes'
 
-import { openNewSessionTab } from './new-session-tab'
+import { newSessionTabTarget, openNewSessionTab } from './new-session-tab'
 import { useShortcutSessionTab } from './use-shortcut-session-tab'
 
 vi.mock('@/store/profile', async original => ({
@@ -68,8 +68,11 @@ const NEW = { connectionId: 'new-host', profile: 'new-profile' }
 
 type OpenNewSessionTile = ReturnType<typeof useSessionActions>['openNewSessionTile']
 
-/** The real session hook, with the window's runtime cache backed by the real store; `render` wraps it. */
-function mountActions<T>(render: (openNewSessionTile: OpenNewSessionTile) => T) {
+/**
+ * The real session hook, with the window's runtime cache backed by the real store; `render` wraps it and is
+ * re-run with a new `display` (the config record's `display` block) when `setDisplay` is called.
+ */
+function mountActions<T>(render: (openNewSessionTile: OpenNewSessionTile, display: unknown) => T, display?: unknown) {
   const ref = <T,>(current: T) => ({ current })
 
   const updateSessionState = (id: string, updater: (state: ClientSessionState) => ClientSessionState) => {
@@ -79,45 +82,54 @@ function mountActions<T>(render: (openNewSessionTile: OpenNewSessionTile) => T) 
     return next
   }
 
-  const { result } = renderHook(() =>
-    render(
-      useSessionActions({
-        activeSessionId: 'existing-runtime',
-        activeSessionIdRef: ref<string | null>('existing-runtime'),
-        busyRef: ref(false),
-        creatingSessionRef: ref(false),
-        ensureSessionState: () => createClientSessionState(),
-        getRouteToken: () => 'route',
-        getRoutedStoredSessionId: () => null,
-        navigate: vi.fn(),
-        requestGateway: vi.fn(async () => ({}) as never),
-        resetViewSync: vi.fn(),
-        routedSessionId: null,
-        runtimeIdByStoredSessionIdRef: ref(new Map()),
-        selectedStoredSessionId: null,
-        selectedStoredSessionIdRef: ref<string | null>(null),
-        sessionStateByRuntimeIdRef: ref(new Map()),
-        syncSessionStateToView: vi.fn(),
-        updateSessionState
-      }).openNewSessionTile
-    )
+  const { rerender, result } = renderHook(
+    ({ display }: { display: unknown }) =>
+      render(
+        useSessionActions({
+          activeSessionId: 'existing-runtime',
+          activeSessionIdRef: ref<string | null>('existing-runtime'),
+          busyRef: ref(false),
+          creatingSessionRef: ref(false),
+          ensureSessionState: () => createClientSessionState(),
+          getRouteToken: () => 'route',
+          getRoutedStoredSessionId: () => null,
+          navigate: vi.fn(),
+          requestGateway: vi.fn(async () => ({}) as never),
+          resetViewSync: vi.fn(),
+          routedSessionId: null,
+          runtimeIdByStoredSessionIdRef: ref(new Map()),
+          selectedStoredSessionId: null,
+          selectedStoredSessionIdRef: ref<string | null>(null),
+          sessionStateByRuntimeIdRef: ref(new Map()),
+          syncSessionStateToView: vi.fn(),
+          updateSessionState
+        }).openNewSessionTile,
+        display
+      ),
+    { initialProps: { display } }
   )
 
-  return result
+  return { result, setDisplay: (next: unknown) => rerender({ display: next }) }
 }
 
 /** The tab-strip "+": the upstream opener, called with no target. */
 function mountPlus(options?: { target?: 'agent' | 'workspace' }) {
-  const result = mountActions(openNewSessionTile => openNewSessionTile)
+  const { result } = mountActions(openNewSessionTile => openNewSessionTile)
 
   return () => openNewSessionTab(result.current, options)
 }
 
-/** The ⌘T path: the real `useShortcutSessionTab` hook, exactly what ContribWiring hands to useKeybinds. */
-function mountShortcut() {
-  const result = mountActions(openNewSessionTile => useShortcutSessionTab(openNewSessionTile))
+/**
+ * The ⌘T path: the real `useShortcutSessionTab` hook, fed the config record's `display` block exactly as
+ * ContribWiring feeds useKeybinds. `setDisplay` plays a config load or refetch landing after mount.
+ */
+function mountShortcut(display?: unknown) {
+  const { result, setDisplay } = mountActions(
+    (openNewSessionTile, current) => useShortcutSessionTab(openNewSessionTile, current),
+    display
+  )
 
-  return () => result.current()
+  return Object.assign(() => result.current(), { setDisplay })
 }
 
 /** Each session.create answers only when the test releases it. */
@@ -261,14 +273,14 @@ describe('the registered New session "+" action (#145594)', () => {
   })
 })
 
-describe('FORK: ⌘T always opens a Hermes-agent session tab', () => {
-  /** Bot Mode viewing the NEW bot: the strip "+" would aim at that route. */
-  const enterBotMode = () =>
-    setWorkspaceScope('bots', 'bot:new-profile', {
-      kind: 'route',
-      route: { ...NEW, targetProfile: NEW.profile }
-    })
+/** Bot Mode viewing the NEW bot: the strip "+" would aim at that route. */
+const enterBotMode = () =>
+  setWorkspaceScope('bots', 'bot:new-profile', {
+    kind: 'route',
+    route: { ...NEW, targetProfile: NEW.profile }
+  })
 
+describe('FORK: ⌘T always opens a Hermes-agent session tab', () => {
   it('ignores the selected bot and creates on the window default owner', async () => {
     enterBotMode()
     vi.mocked(requestGatewayForAgent).mockResolvedValueOnce({
@@ -312,10 +324,64 @@ describe('FORK: ⌘T always opens a Hermes-agent session tab', () => {
   it('wiring hands the keybind the shortcut hook and keeps the strip "+" on the upstream opener', () => {
     const wiring = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../contrib/wiring.tsx'), 'utf8')
 
-    expect(wiring).toMatch(/useKeybinds\(\{[^}]*\bopenNewSessionTab: useShortcutSessionTab\(openNewSessionTile\)/)
+    expect(wiring).toMatch(
+      /useKeybinds\(\{[^}]*\bopenNewSessionTab: useShortcutSessionTab\(openNewSessionTile, configRecord\.data\?\.display\)/
+    )
     expect(wiring).toMatch(/\$newSessionTabAction\.set\(openNewSessionTab\)/)
     expect(wiring).toMatch(
       /const openNewSessionTab = useCallback\(\(\) => openNewSessionTabAction\(openNewSessionTile\)/
     )
+  })
+})
+
+describe('FORK: display.new_tab_target picks the shortcut target', () => {
+  it('defaults to the Hermes agent when the key is absent or the config is not loaded', () => {
+    expect(newSessionTabTarget(undefined)).toBe('agent')
+    expect(newSessionTabTarget(null)).toBe('agent')
+    expect(newSessionTabTarget({})).toBe('agent')
+    expect(newSessionTabTarget({ new_tab_target: 'agent' })).toBe('agent')
+    // Anything unrecognized falls back to the default rather than an invalid target.
+    expect(newSessionTabTarget({ new_tab_target: 'nonsense' })).toBe('agent')
+  })
+
+  it('honours the explicit workspace opt-out', () => {
+    expect(newSessionTabTarget({ new_tab_target: 'workspace' })).toBe('workspace')
+  })
+
+  it('the workspace opt-out restores the bot target for the shortcut', async () => {
+    enterBotMode()
+    vi.mocked(requestGatewayForAgent).mockResolvedValueOnce({
+      session_id: 'rt-workspace',
+      stored_session_id: 'workspace-draft',
+      info: {}
+    })
+    const shortcut = mountShortcut({ new_tab_target: 'workspace' })
+
+    shortcut()
+    await flush()
+
+    expect(creates()).toHaveLength(1)
+    expect(creates()[0].slice(0, 2)).toEqual([NEW.connectionId, NEW.profile])
+  })
+
+  it('follows the setting when the config lands after the window opened', async () => {
+    enterBotMode()
+    vi.mocked(requestGatewayForAgent)
+      .mockResolvedValueOnce({ session_id: 'rt-first', stored_session_id: 'first-draft', info: {} })
+      .mockResolvedValueOnce({ session_id: 'rt-second', stored_session_id: 'second-draft', info: {} })
+    // Config not loaded yet: the fork default, the Hermes agent.
+    const shortcut = mountShortcut()
+
+    shortcut()
+    await flush()
+    expect(creates()[0].slice(0, 2)).toEqual([OLD.connectionId, OLD.profile])
+
+    // The record arrives (or the Settings toggle flips it) with the opt-out: no reload needed.
+    shortcut.setDisplay({ new_tab_target: 'workspace' })
+    shortcut()
+    await flush()
+
+    expect(creates()).toHaveLength(2)
+    expect(creates()[1].slice(0, 2)).toEqual([NEW.connectionId, NEW.profile])
   })
 })

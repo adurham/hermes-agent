@@ -2,6 +2,7 @@ import { useStore } from '@nanostores/react'
 import { useQuery } from '@tanstack/react-query'
 import { type ReactNode, useContext, useEffect, useMemo, useState } from 'react'
 
+import { newSessionTabTarget } from '@/app/chat/new-session-tab'
 import { useDebounced } from '@/app/hooks/use-debounced'
 import { LanguageSwitcher } from '@/components/language-switcher'
 import { Badge } from '@/components/ui/badge'
@@ -93,6 +94,7 @@ import {
   RedesignedInterfaceToggle
 } from './interface-mode-settings'
 import { MinimizeToTraySetting } from './minimize-to-tray-setting'
+import { newTabTargetCopy } from './new-tab-target-copy'
 import { PetSettings } from './pet-settings'
 import { ListRow, RowFootnoteAction, SectionHeading, SettingsContent, ToggleRow } from './primitives'
 import { SettingsCard, SettingsGroup, SettingsOverview } from './settings-card'
@@ -147,6 +149,51 @@ function ResumeLastSessionSetting() {
       disabled={!config}
       id={settingElementId(ids.resumeLastSession)}
       label={a.resumeLastSessionTitle}
+      onChange={update}
+    />
+  )
+}
+
+// FORK: display.new_tab_target drives the session.newTab keybind (wiring.tsx).
+// On (the default) = the shortcut always opens a Hermes-agent session tab;
+// off = follow the selected bot inside Bot Mode, the pre-fork behavior.
+function NewTabTargetSetting() {
+  const { t, locale } = useI18n()
+  const [title, description] = newTabTargetCopy(locale)
+  const configQuery = useHermesConfigRecord()
+  const config = configQuery.data
+  const writeScope = configQuery.writeScope
+  const checked = newSessionTabTarget(config?.display) === 'agent'
+
+  const update = (on: boolean) => {
+    if (!config) {
+      return
+    }
+
+    const value = on ? 'agent' : 'workspace'
+    const next = setNested(config, 'display.new_tab_target', value)
+    setHermesConfigCache(next)
+    // Sparse patch: PUT /api/config deep-merges, and echoing the cached
+    // snapshot would overwrite keys other surfaces changed since it loaded.
+    void saveHermesConfig(setNested({}, 'display.new_tab_target', value), writeScope)
+      .then(result => {
+        if (!result.ok) {
+          throw new Error(t.settings.config.autosaveFailed)
+        }
+      })
+      .catch(error => {
+        setHermesConfigCache(config)
+        notifyError(error, t.settings.config.autosaveFailed)
+      })
+  }
+
+  return (
+    <ToggleRow
+      checked={checked}
+      description={description}
+      disabled={!config}
+      id={settingElementId(ids.newTabTarget)}
+      label={title}
       onChange={update}
     />
   )
@@ -849,6 +896,7 @@ function WindowDeviceRows() {
     <>
       {!portal && <TabStripRow />}
       {!portal && <AppActionsRow />}
+      <NewTabTargetSetting />
       <div id={settingElementId(ids.minimizeToTray)}>
         <MinimizeToTraySetting />
       </div>
