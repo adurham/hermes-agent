@@ -56,6 +56,31 @@ what is still not true.
   does not learn it: that parse lives in the catalog plugin (`error_policy.py`) and would need an overlay.
   Python-side, so a backend restart is needed before the pill appears; the renderer needs the webapp rebuilt.
 
+### 2026-12-10 — ⌘T opened a chat with the selected bot in Bot Mode
+
+- **Symptom**: with a bot selected in the Hermes Agents sidebar, the New-tab shortcut opened another
+  chat *with that bot* (its profile) instead of a Hermes-agent session tab.
+- **Cause**: the tab-strip "+" and `session.newTab` share one action (`openNewSessionTab`), and its
+  Bot Mode branch aims the create at `$workspaceNewSessionTarget` — the selected bot's route.
+- **Fix**: `openNewSessionTab` takes `{ target: 'agent' | 'workspace' }`. The ⌘T keybind
+  (`session.newTab`) is handed `useShortcutSessionTab`, a new fork-only file
+  (`app/chat/use-shortcut-session-tab.ts`) that passes `agent`: that skips the Bot Mode branch and
+  creates the ordinary ambient session tab (unlisted, sessions workspace scope, default owner route).
+  The strip's "+" still passes nothing and keeps the contextual bot aim. The fork's whole footprint in
+  `app/contrib/wiring.tsx` is one import and one `useKeybinds` line; upstream's `openNewSessionTab`
+  callback is untouched, because `ContribWiring` sits at the code-health line cap and may only shrink.
+- **Evidence**: `app/chat/new-session-tab.test.tsx` drives the real `useShortcutSessionTab` hook: with
+  Bot Mode pointing at `new-host/new-profile`, the shortcut creates on `old-host/old-profile` (tile
+  `workspaceMode: 'sessions'`, owner = the default route) while the "+" still creates on the bot route,
+  and a text check pins which opener reaches `useKeybinds` and which one the strip registers; vitest 7/7
+  there and 54/54 with `app/hooks`; the desktop `typecheck` (renderer, electron, e2e, builder) is clean.
+  The first version of this fix (same behaviour, callback written inline in `wiring.tsx`) was also
+  built into `dist-webapp` (sourceHash `9abba08a…`).
+- **Still not true**: the move into the hook file was checked by those tests and the typecheck, not by
+  clicking through the app; the running desktop window needs a reload to fetch a rebuilt `dist-webapp`,
+  and a packaged app bundle keeps its own copy until repackaged.
+
+
 ### 2026-12-10 — Gemini rejected every request: seedguard rewrote digits inside a thought signature
 
 - **Symptom**: a desktop chat on `google-ai-ultra` / `gemini-4-hydrogen` died with `Gemini rejected the
@@ -87,6 +112,7 @@ what is still not true.
   "code", variable names such as `keys`), and it had caused two outages. The overlay stays in the
   repo for a reinstall, so the fix is dormant until then, and the gateway keeps the plugin's
   chat-inbound hook in memory until its next restart.
+
 
 ### 2026-12-09 — delegation routes were all unroutable after the cutover
 

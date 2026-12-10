@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -6,6 +10,7 @@ import { useSessionActions } from '@/app/session/hooks/use-session-actions'
 import type { ClientSessionState } from '@/app/types'
 import * as model from '@/components/pane-shell/tree/model'
 import * as tree from '@/components/pane-shell/tree/store'
+import { setWorkspaceScope } from '@/components/pane-shell/workspace-scope'
 import { registry } from '@/contrib/registry'
 import type { DesktopProfileRoute } from '@/global'
 import { createClientSessionState } from '@/lib/chat-runtime'
@@ -20,6 +25,7 @@ import * as states from '@/store/session-states'
 import { $workspaceIsPage } from '../routes'
 
 import { openNewSessionTab } from './new-session-tab'
+import { useShortcutSessionTab } from './use-shortcut-session-tab'
 
 vi.mock('@/store/profile', async original => ({
   ...(await original<Record<string, unknown>>()),
@@ -60,8 +66,10 @@ beforeAll(() => {
 const OLD = { connectionId: 'old-host', profile: 'old-profile' }
 const NEW = { connectionId: 'new-host', profile: 'new-profile' }
 
-/** The real hook, with the window's runtime cache backed by the real store. */
-function mountPlus() {
+type OpenNewSessionTile = ReturnType<typeof useSessionActions>['openNewSessionTile']
+
+/** The real session hook, with the window's runtime cache backed by the real store; `render` wraps it. */
+function mountActions<T>(render: (openNewSessionTile: OpenNewSessionTile) => T) {
   const ref = <T,>(current: T) => ({ current })
 
   const updateSessionState = (id: string, updater: (state: ClientSessionState) => ClientSessionState) => {
@@ -72,28 +80,44 @@ function mountPlus() {
   }
 
   const { result } = renderHook(() =>
-    useSessionActions({
-      activeSessionId: 'existing-runtime',
-      activeSessionIdRef: ref<string | null>('existing-runtime'),
-      busyRef: ref(false),
-      creatingSessionRef: ref(false),
-      ensureSessionState: () => createClientSessionState(),
-      getRouteToken: () => 'route',
-      getRoutedStoredSessionId: () => null,
-      navigate: vi.fn(),
-      requestGateway: vi.fn(async () => ({}) as never),
-      resetViewSync: vi.fn(),
-      routedSessionId: null,
-      runtimeIdByStoredSessionIdRef: ref(new Map()),
-      selectedStoredSessionId: null,
-      selectedStoredSessionIdRef: ref<string | null>(null),
-      sessionStateByRuntimeIdRef: ref(new Map()),
-      syncSessionStateToView: vi.fn(),
-      updateSessionState
-    })
+    render(
+      useSessionActions({
+        activeSessionId: 'existing-runtime',
+        activeSessionIdRef: ref<string | null>('existing-runtime'),
+        busyRef: ref(false),
+        creatingSessionRef: ref(false),
+        ensureSessionState: () => createClientSessionState(),
+        getRouteToken: () => 'route',
+        getRoutedStoredSessionId: () => null,
+        navigate: vi.fn(),
+        requestGateway: vi.fn(async () => ({}) as never),
+        resetViewSync: vi.fn(),
+        routedSessionId: null,
+        runtimeIdByStoredSessionIdRef: ref(new Map()),
+        selectedStoredSessionId: null,
+        selectedStoredSessionIdRef: ref<string | null>(null),
+        sessionStateByRuntimeIdRef: ref(new Map()),
+        syncSessionStateToView: vi.fn(),
+        updateSessionState
+      }).openNewSessionTile
+    )
   )
 
-  return () => openNewSessionTab(result.current.openNewSessionTile)
+  return result
+}
+
+/** The tab-strip "+": the upstream opener, called with no target. */
+function mountPlus(options?: { target?: 'agent' | 'workspace' }) {
+  const result = mountActions(openNewSessionTile => openNewSessionTile)
+
+  return () => openNewSessionTab(result.current, options)
+}
+
+/** The ⌘T path: the real `useShortcutSessionTab` hook, exactly what ContribWiring hands to useKeybinds. */
+function mountShortcut() {
+  const result = mountActions(openNewSessionTile => useShortcutSessionTab(openNewSessionTile))
+
+  return () => result.current()
 }
 
 /** Each session.create answers only when the test releases it. */
@@ -128,6 +152,7 @@ function reset() {
   session.setConnection(null)
   clearSessionDraft(freshDraftScope())
   $workspaceIsPage.set(false)
+  setWorkspaceScope('sessions')
   $defaultProfileRoute.set(null)
   $newChatRoute.set(null)
   $newChatProfile.set(null)
@@ -233,5 +258,64 @@ describe('the registered New session "+" action (#145594)', () => {
     plus()
     await flush()
     expect(creates()).toHaveLength(2)
+  })
+})
+
+describe('FORK: ⌘T always opens a Hermes-agent session tab', () => {
+  /** Bot Mode viewing the NEW bot: the strip "+" would aim at that route. */
+  const enterBotMode = () =>
+    setWorkspaceScope('bots', 'bot:new-profile', {
+      kind: 'route',
+      route: { ...NEW, targetProfile: NEW.profile }
+    })
+
+  it('ignores the selected bot and creates on the window default owner', async () => {
+    enterBotMode()
+    vi.mocked(requestGatewayForAgent).mockResolvedValueOnce({
+      session_id: 'rt-agent',
+      stored_session_id: 'agent-draft',
+      info: {}
+    })
+    const shortcut = mountShortcut()
+
+    shortcut()
+    await flush()
+
+    expect(creates()).toHaveLength(1)
+    // The Hermes default (OLD), not the bot the workspace points at.
+    expect(creates()[0].slice(0, 2)).toEqual([OLD.connectionId, OLD.profile])
+
+    const tile = states.$sessionTiles.get().find(candidate => candidate.storedSessionId === 'agent-draft')
+    // A Sessions tab, not a bot-workspace tab, and owned by the default route.
+    expect(tile?.workspaceMode).toBe('sessions')
+    expect(tile?.ownerRoute).toEqual(OLD)
+  })
+
+  it('leaves the tab-strip "+" aimed at the selected bot', async () => {
+    enterBotMode()
+    vi.mocked(requestGatewayForAgent).mockResolvedValueOnce({
+      session_id: 'rt-bot',
+      stored_session_id: 'bot-draft',
+      info: {}
+    })
+    const plus = mountPlus()
+
+    plus()
+    await flush()
+
+    expect(creates()).toHaveLength(1)
+    expect(creates()[0].slice(0, 2)).toEqual([NEW.connectionId, NEW.profile])
+  })
+
+  // The two calls below are the seam the hook tests cannot see: which opener reaches the ⌘T keybind, and
+  // which one the strip's "+" registers. Wiring is a 1,500-line component, so pin the two lines by text.
+  it('wiring hands the keybind the shortcut hook and keeps the strip "+" on the upstream opener', () => {
+    const wiring = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../contrib/wiring.tsx'), 'utf8')
+
+    expect(wiring).toMatch(/useKeybinds\(\{[^}]*\bopenNewSessionTab: useShortcutSessionTab\(openNewSessionTile\)/)
+    expect(wiring).toMatch(/\$newSessionTabAction\.set\(openNewSessionTab\)/)
+    expect(wiring).toMatch(
+      /const openNewSessionTab = useCallback\(\(\) => openNewSessionTabAction\(openNewSessionTile\)/
+    )
   })
 })

@@ -95,6 +95,7 @@ import { requestComposerInsert } from '../chat/composer/focus'
 import { useComposerActions } from '../chat/hooks/use-composer-actions'
 import { openNewSessionTab as openNewSessionTabAction } from '../chat/new-session-tab'
 import { useSessionsScopeAfterBots } from '../chat/sidebar/use-sessions-scope-after-bots'
+import { useShortcutSessionTab } from '../chat/use-shortcut-session-tab'
 import { CommandPalette } from '../command-palette'
 import { triggerAndRefreshCronJobs } from '../cron/cron-actions'
 import { useHeldPromptRun } from '../discovery/held-prompt-run'
@@ -1131,7 +1132,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   // keybind editor's capture mode (same as DesktopController).
   useKeybinds({
     archiveSelectedSession,
-    openNewSessionTab,
+    openNewSessionTab: useShortcutSessionTab(openNewSessionTile), // FORK: ⌘T opens a Hermes-agent tab (see FORK.md)
     requestGateway,
     startFreshSession: startFreshSessionDraft,
     toggleCommandCenter,

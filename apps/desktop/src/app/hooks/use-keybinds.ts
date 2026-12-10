@@ -169,7 +169,9 @@ export interface KeybindRuntimeDeps {
   toggleCommandCenter: () => void
   /** Drop to a fresh new-session draft. */
   startFreshSession: () => void
-  /** Open a fresh session as a tab in the main zone (⌘T), leaving the primary. */
+  /** Open a fresh session as a tab in the main zone (⌘T), leaving the primary.
+   *  FORK: wired to the agent-target variant — always a Hermes session tab,
+   *  never the bot Bot Mode currently points at. */
   openNewSessionTab: () => void
   /** Pin/unpin the active session. */
   toggleSelectedPin: () => void

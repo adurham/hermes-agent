@@ -5,6 +5,17 @@ import { frontUntouchedDraftTab } from './reuse-draft-tab'
 
 type OpenNewSessionTile = ReturnType<typeof useSessionActions>['openNewSessionTile']
 
+/**
+ * `workspace` (default): the historical behavior — Bot Mode aims the new tab
+ * at the selected bot's own profile. `agent`: ignore the Bot Mode workspace
+ * target and always open the ambient Hermes-agent session. The keyboard
+ * shortcut (session.newTab, ⌘T) passes `agent` in this fork: a new TAB is
+ * always a Hermes session, whatever agent the workspace currently points at.
+ * The tab-strip "+" keeps `workspace` so it stays a contextual "new chat with
+ * this bot" inside Bot Mode.
+ */
+export type NewSessionTabTarget = 'agent' | 'workspace'
+
 // The draft tab only exists once session.create answers, so until then the
 // reuse check cannot see it. Clicks meanwhile belong to that pending draft
 // (the create fronts it when it lands) rather than each starting a twin. The
@@ -25,12 +36,26 @@ let pendingDraftCreate: null | Promise<void> = null
  * falls THROUGH to the ordinary session rather than refusing: the main strip
  * carries plain session tabs alongside bot chats, so a "+" there must never
  * be dead just because the sidebar's current selection has nowhere to route.
+ *
+ * FORK: with `target: 'agent'` (the ⌘T keybind) the Bot Mode branch is
+ * skipped entirely, so the shortcut always opens a Hermes-agent session tab
+ * instead of another agent's chat. The "+" passes no target and therefore
+ * keeps the contextual behavior above.
  */
-export function openNewSessionTab(openNewSessionTile: OpenNewSessionTile): void {
+export function openNewSessionTab(
+  openNewSessionTile: OpenNewSessionTile,
+  options?: { target?: NewSessionTabTarget }
+): void {
+  const target = options?.target ?? 'workspace'
   const workspaceOwnerKey = $workspaceOwnerKey.get()
   const workspaceNewSessionTarget = $workspaceNewSessionTarget.get()
 
-  if ($workspaceMode.get() === 'bots' && workspaceNewSessionTarget?.kind === 'route' && workspaceOwnerKey) {
+  if (
+    target !== 'agent' &&
+    $workspaceMode.get() === 'bots' &&
+    workspaceNewSessionTarget?.kind === 'route' &&
+    workspaceOwnerKey
+  ) {
     void openNewSessionTile('center', {
       listed: false,
       route: workspaceNewSessionTarget.route,
