@@ -1,0 +1,98 @@
+diff --git a/redact.py b/redact.py
+index 084f1d0..6755a79 100644
+--- a/redact.py
++++ b/redact.py
+@@ -27,6 +27,10 @@ SKIP_KEYS = frozenset({
+     "max_output_tokens", "max_completion_tokens", "extra_headers", "headers", "extra_body",
+     "api_key", "base_url", "timeout", "reasoning", "reasoning_effort", "parallel_tool_calls",
+     "store", "seed_value", "n", "stop", "logprobs", "top_logprobs", "service_tier", "prompt_cache_key",
++    # Opaque provider-signed blobs (Gemini thought signatures, Anthropic thinking signatures, encrypted reasoning
++    # items).  The provider verifies them byte-for-byte, so a placeholder spliced into one (an OTP-looking digit
++    # run beside "otp"/"2fa" inside the base64) makes it invalid and the whole conversation 400s.  Never rewrite.
++    "signature", "thought_signature", "thoughtSignature", "encrypted_content",
+ })
+ MAX_SCAN_CHARS = 2_000_000
+ 
+diff --git a/tests/test_signature_passthrough.py b/tests/test_signature_passthrough.py
+new file mode 100644
+index 0000000..b7ec750
+--- /dev/null
++++ b/tests/test_signature_passthrough.py
+@@ -0,0 +1,77 @@
++"""Opaque provider signatures must pass through the redactor byte-for-byte.
++
++Gemini thought signatures (``extra_content.google.thought_signature``), Google-interactions ``thought`` steps and
++Anthropic thinking blocks all carry a base64 blob the provider verifies.  A 4-8 digit run next to "otp" / "2fa" in
++that blob looks like a one-time code to the OTP detector; splicing a ``[[sg:OTP_xxxxxx]]`` placeholder in makes the
++blob invalid base64 and the provider rejects the whole conversation (HTTP 400, "corrupt base64").
++"""
++import re
++
++B64 = re.compile(r"^[A-Za-z0-9+/_\-]+={0,2}$")
++
++# long, valid base64, with an OTP-looking digit run directly after an "otp" context word
++SIG = ("QUJDRA" * 60) + "otp1234" + ("ZXRj" * 30) + "=="
++
++
++def gemini_request(sig):
++    return {"model": "gemini-x", "input": [
++        {"role": "user", "content": "hello"},
++        {"role": "assistant", "content": None, "tool_calls": [
++            {"id": "c1", "type": "function", "function": {"name": "t", "arguments": "{}"},
++             "extra_content": {"google": {"thought_signature": sig}}}]},
++    ]}
++
++
++def interactions_request(sig):
++    return {"model": "gemini-x", "steps": [
++        {"type": "thought", "signature": sig},
++        {"type": "function_call", "id": "c1", "name": "t", "arguments": {}},
++    ]}
++
++
++def anthropic_request(sig):
++    return {"model": "claude-x", "messages": [
++        {"role": "assistant", "content": [
++            {"type": "thinking", "thinking": "plan", "signature": sig},
++            {"type": "text", "text": "done"}]},
++    ]}
++
++
++def test_detector_still_bites_outside_signature_fields(rt):
++    """Control: the same blob under an ordinary key IS rewritten, so the passthrough tests below can fail."""
++    out, findings = rt.redactor.redact_obj({"note": SIG}, where="llm_request")
++    assert any(f.kind == "OTP" for f in findings)
++    assert out["note"] != SIG and "[[sg:OTP_" in out["note"]
++
++
++def test_gemini_thought_signature_untouched(rt):
++    req = gemini_request(SIG)
++    out, findings = rt.redactor.redact_obj(req, where="llm_request")
++    assert out == req and not findings
++    sent = out["input"][1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"]
++    assert sent == SIG and B64.match(sent)
++
++
++def test_interactions_thought_step_signature_untouched(rt):
++    req = interactions_request(SIG)
++    out, findings = rt.redactor.redact_obj(req, where="llm_request")
++    assert out == req and not findings
++
++
++def test_anthropic_thinking_signature_untouched(rt):
++    req = anthropic_request(SIG)
++    out, findings = rt.redactor.redact_obj(req, where="llm_request")
++    assert out == req and not findings
++
++
++def test_contains_secret_ignores_signatures(rt):
++    """llm_execution re-checks the exact request; a signature must not make it look dirty."""
++    for req in (gemini_request(SIG), interactions_request(SIG), anthropic_request(SIG)):
++        assert rt.redactor.contains_secret(req) is False
++
++
++def test_real_otp_in_message_text_is_still_redacted(rt):
++    req = {"messages": [{"role": "user", "content": "your verification code is 482913"}]}
++    out, findings = rt.redactor.redact_obj(req, where="llm_request")
++    assert any(f.kind == "OTP" for f in findings)
++    assert "482913" not in str(out)

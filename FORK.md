@@ -19,6 +19,31 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-10 — Gemini rejected every request: seedguard rewrote digits inside a thought signature
+
+- **Symptom**: a desktop chat on `google-ai-ultra` / `gemini-4-hydrogen` died with `Gemini rejected the
+  request parameters (HTTP 400): The value is invalid for 'input[285].signature'. Expected string,
+  corrupt base64` and could not continue.
+- **Cause**: seedguard's `llm_request` middleware walks the whole provider request and runs its
+  detectors over every string. The one-time-code detector (a 4-8 digit run near words like `otp` or
+  `2fa`) matched 3 digits inside the base64 of a replayed `extra_content.google.thought_signature`,
+  and the splice put a `[[sg:OTP_…]]` placeholder into it. Gemini checks that blob byte for byte.
+  (A literal `...` inside another signature exists only in `request_dump_*.json`: the dump writer's own
+  masking, not the wire.)
+- **Fix**: seedguard is a catalog plugin, so the fix is the repo overlay
+  `scripts/fork/seedguard_overlay/` (patch 0001 is an earlier live edit, now captured; patch 0002 adds
+  `signature`, `thought_signature`, `thoughtSignature` and `encrypted_content` to the redactor's skip
+  keys, with `tests/test_signature_passthrough.py`), applied with `apply.sh` and loaded into the
+  running gateway with its `reload-plugins` verb.
+- **Evidence**: that chat's stored history replayed through the live plugin rewrote 7 signatures (one
+  Gemini, six Claude thinking signatures, all no longer base64) before the patch and 0 after; the new
+  tests fail without the fix (4 failing, the 2 controls pass) and pass with it; the plugin's own suite
+  shows the same 7 failures as the pristine pin and no new ones.
+- **Still not true**: no live Gemini turn was run after the fix, only the replay on stored data;
+  callbacks the plugin already wired into platform adapters (inbound chat redaction, which never sees
+  signatures) keep the old module until a gateway restart; seedguard's own suite has 7 failures at
+  its pinned commit.
+
 ### 2026-12-09 — delegation routes were all unroutable after the cutover
 
 - **Symptom**: every `role` on the delegation tool rejected; the gateway log carried 36 model_map

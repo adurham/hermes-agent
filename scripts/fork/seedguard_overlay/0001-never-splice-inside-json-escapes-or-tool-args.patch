@@ -1,0 +1,115 @@
+diff --git a/redact.py b/redact.py
+index 31ed58b..084f1d0 100644
+--- a/redact.py
++++ b/redact.py
+@@ -10,6 +10,7 @@ from __future__ import annotations
+ 
+ import copy
+ import json
++import re
+ import threading
+ from collections import OrderedDict
+ from typing import Any, Dict, Iterable, List, Optional, Tuple
+@@ -36,6 +37,28 @@ STUB_TEXT = (
+ )
+ 
+ 
++# A match that lands inside a backslash escape must never be spliced: replacing the
++# hex digits of an escape (an em dash, say) with a placeholder yields an invalid
++# escape, and a provider that re-parses stored tool-call arguments then rejects the
++# entire conversation with a 400.
++_ESC_TAIL = re.compile(r'(?<!\\)(?:\\\\)*\\(?:u[0-9a-fA-F]{0,3}|U[0-9a-fA-F]{0,7}|x[0-9a-fA-F]{0,1})$')
++_WITHHELD_ARGS = '{"__seedguard__":"arguments withheld: redaction would have made them invalid"}'
++
++
++def _inside_escape(text: str, pos: int) -> bool:
++    """True when ``pos`` sits inside a backslash escape sequence of ``text``."""
++    return bool(_ESC_TAIL.search(text[max(0, pos - 8):pos]))
++
++
++def _json_ok(text: str) -> bool:
++    try:
++        json.loads(text)
++        return True
++    except Exception:
++        return False
++
++
++
+ class Redactor:
+     def __init__(self, vault: Vault, cfg: Dict[str, Any]) -> None:
+         self.vault = vault
+@@ -64,6 +87,13 @@ class Redactor:
+             return new_text, list(findings)
+ 
+         findings = detect_all(text, self._enabled)
++        # A detector can match raw digits/hex that sit *inside* an escape sequence
++        # ("\u2014" holds "2014", and a nearby "code is" makes the OTP detector bite).
++        # Splicing a placeholder there yields "\u[[sg:OTP_xxxx]]" — invalid JSON, so
++        # every provider that re-parses stored tool-call arguments rejects the whole
++        # conversation from then on. Never redact inside an escape.
++        findings = [f for f in findings
++                    if not (f.action == REDACT and _inside_escape(text, f.start))]
+         if not findings:
+             self._remember(cache_key, text, ())
+             return text, []
+@@ -97,6 +127,48 @@ class Redactor:
+         with self._cache_lock:
+             self._cache.clear()
+ 
++    def redact_json_text(self, text: str, where: str = "unknown",
++                         session: str = DEFAULT_SESSION) -> Tuple[str, List[Finding]]:
++        """Redact a JSON-encoded string (tool-call arguments) without breaking it.
++
++        Providers re-parse stored tool-call arguments on every request, so a splice
++        that leaves the string unparsable breaks the whole conversation from then on.
++        Splices that do that are rolled back one at a time; if no combination keeps
++        the string valid, the arguments are replaced with a valid stub object.
++        """
++        if not isinstance(text, str) or not text:
++            return text, []
++        original_valid = _json_ok(text)
++        new, findings = self.redact_text(text, where, session=session)
++        if new == text:
++            return text, []
++        redacted = [f for f in findings if f.action == REDACT]
++        if not original_valid or _json_ok(new):
++            return new, findings
++        for keep in range(len(redacted) - 1, -1, -1):
++            trial = self._splice(text, redacted[:keep], session)
++            if _json_ok(trial):
++                self.vault.log(where, "JSON_ARGS", None, WARN,
++                               "rolled back %d splice(s) to keep arguments valid"
++                               % (len(redacted) - keep))
++                return trial, redacted[:keep]
++        self.vault.log(where, "JSON_ARGS", None, WARN, "arguments withheld: no valid splice")
++        return _WITHHELD_ARGS, redacted
++
++    def _splice(self, text: str, findings: List[Finding], session: str) -> str:
++        parts: List[str] = []
++        cursor = 0
++        for f in findings:
++            if f.action != REDACT:
++                continue
++            sid = self.vault.register(f.kind, f.value, f.detail, session)
++            parts.append(text[cursor:f.start])
++            parts.append(placeholder(sid))
++            cursor = f.end
++        parts.append(text[cursor:])
++        return "".join(parts)
++
++
+     # -- nested objects (provider requests, tool args) -----------------------
+ 
+     def redact_obj(self, obj: Any, where: str = "unknown", skip_keys: Iterable[str] = SKIP_KEYS,
+@@ -110,6 +182,10 @@ class Redactor:
+             if isinstance(node, str):
+                 if node.startswith("data:") and len(node) > 256:
+                     return node  # inline image / file payload
++                if key == "arguments":
++                    new, fs = self.redact_json_text(node, where, session=session)
++                    found.extend(fs)
++                    return new
+                 new, fs = self.redact_text(node, where, session=session)
+                 found.extend(fs)
+                 return new
