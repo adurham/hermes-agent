@@ -76,10 +76,17 @@ what is still not true.
   Gemini, six Claude thinking signatures, all no longer base64) before the patch and 0 after; the new
   tests fail without the fix (4 failing, the 2 controls pass) and pass with it; the plugin's own suite
   shows the same 7 failures as the pristine pin and no new ones.
-- **Still not true**: no live Gemini turn was run after the fix, only the replay on stored data;
-  callbacks the plugin already wired into platform adapters (inbound chat redaction, which never sees
-  signatures) keep the old module until a gateway restart; seedguard's own suite has 7 failures at
-  its pinned commit.
+- **Still not true**: the original long chat itself has not been re-sent (replaying it is ~450K
+  tokens). Since the first write-up a fresh Gemini turn with a tool step completed on
+  `gemini-4-hydrogen` (3 calls, no new seedguard events), and the gateway, whose process hosts the
+  desktop chat sessions (the Claude SDK helper of a desktop session is its child), restarted at 02:17
+  after the patch was written at 22:43, so it imports the patched module. Reinstalling the plugin
+  drops the fix until `apply.sh` is run again, and seedguard's own suite has 7 failures at its pinned
+  commit. Later the same day (2026-12-11) the owner had seedguard removed from this install: its event
+  log held ~94,000 detections in three weeks, almost all false positives (digits near words like
+  "code", variable names such as `keys`), and it had caused two outages. The overlay stays in the
+  repo for a reinstall, so the fix is dormant until then, and the gateway keeps the plugin's
+  chat-inbound hook in memory until its next restart.
 
 ### 2026-12-09 — delegation routes were all unroutable after the cutover
 
