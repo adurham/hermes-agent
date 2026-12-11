@@ -1000,7 +1000,15 @@ export interface UsageStats {
   input: number
   output: number
   /** Window plans only (tui_gateway `_get_usage`): today's allowance (else the binding one), for the status bar. */
-  plan_gauge?: { id: string; label: string; resets_at_ms?: null | number; used_bp: number }
+  plan_gauge?: {
+    estimated?: boolean | null
+    id: string
+    label: string
+    note?: null | string
+    resets_at_ms?: null | number
+    text?: null | string
+    used_bp: number
+  }
   total: number
 }
 

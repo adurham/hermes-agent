@@ -616,6 +616,9 @@ export interface PlanGauge {
   label: string
   used_bp: number
   resets_at_ms?: number | null
+  text?: string | null
+  estimated?: boolean | null
+  note?: string | null
 }
 export interface McpServerStatus {
   name?: string

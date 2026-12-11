@@ -36,6 +36,7 @@ import {
   Terminal,
   Zap
 } from '@/lib/icons'
+import { planGaugeReadout } from '@/lib/plan-gauge-readout'
 import { type RuntimeReadinessResult } from '@/lib/runtime-readiness'
 import { resolveSessionTimerSince } from '@/lib/session-timer-since'
 import { cacheHitLabel, contextBarLabel, LiveDuration, tokensPerSecondLabel, usageContextLabel } from '@/lib/statusbar'
@@ -453,7 +454,8 @@ export function useStatusbarItems({
   // ticks mid-turn, message.complete after) — no extra RPC, no polling.
   const cacheHit = cacheHitLabel(currentUsage)
   const planGauge = currentUsage.plan_gauge
-  const planUsed = planGauge ? Math.min(1, Math.max(0, planGauge.used_bp / 10_000)) : 0
+  const planReadout = planGauge ? planGaugeReadout(planGauge) : null
+  const planUsed = planReadout?.used ?? 0
   const tokensPerSecond = tokensPerSecondLabel(currentUsage)
 
   // Dial the viewed route directly: the ambient `requestGateway` is the
@@ -820,10 +822,10 @@ export function useStatusbarItems({
         icon: <Activity className="size-3" />,
         id: 'plan-usage',
         label: planGauge
-          ? `${gaugeTitle({ label: planGauge.id, title: planGauge.label }, { day: t.modelPicker.today, month: t.modelPicker.month, top_tier: t.modelPicker.topTier, week: t.modelPicker.week })} ${formatPercentUsed(planUsed)}`
+          ? `${gaugeTitle({ label: planGauge.id, title: planGauge.label }, { day: t.modelPicker.today, month: t.modelPicker.month, top_tier: t.modelPicker.topTier, week: t.modelPicker.week })} ${planReadout?.value ?? ''}`
           : undefined,
         title: planGauge
-          ? copy.planUsageTitle(formatPercentUsed(planUsed), formatResetsIn(planGauge.resets_at_ms) ?? '')
+          ? (planReadout?.title ?? copy.planUsageTitle(formatPercentUsed(planUsed), formatResetsIn(planGauge.resets_at_ms) ?? ''))
           : undefined,
         to: `${SETTINGS_ROUTE}?tab=billing`,
         // Listed in the bar's show/hide menu only for window plans; everyone else never sees the entry.
@@ -868,6 +870,7 @@ export function useStatusbarItems({
       sessionStartedAt,
       gatewayState,
       planGauge,
+      planReadout,
       planUsed,
       promptCacheItem,
       systemResourcesItem,

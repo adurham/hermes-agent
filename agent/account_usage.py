@@ -33,6 +33,13 @@ class AccountUsageWindow:
     # ``model``: the window caps only one model family (Anthropic Opus/Sonnet weekly) and can
     # never imply the account itself is out of quota.
     scope: str = "account"
+    # A reading that is a count, not a percent (``used_percent`` None): the status bar prints this text
+    # instead of "N%". Only providers that set it get a text-only gauge; every other window without a
+    # percent stays invisible there.
+    gauge_text: Optional[str] = None
+    # The figure is computed here from local data (Google AI Ultra publishes no meter), not read from the
+    # provider: the bar prints "~N%" and the tooltip carries ``detail``.
+    estimated: bool = False
 
 
 @dataclass(frozen=True)
@@ -122,10 +129,11 @@ def render_account_usage_lines(snapshot: Optional[AccountUsageSnapshot], *, mark
     lines = [f"📈 {bold}{snapshot.title}{bold}", f"Provider: {snapshot.provider}{plan}"]
     for window in snapshot.windows:
         if window.used_percent is None:
-            base = f"{window.label}: unavailable"
+            base = f"{window.label}: {window.gauge_text or 'unavailable'}"
         else:
             used = float(window.used_percent)
-            base = f"{window.label}: {max(0, round(100 - used))}% remaining ({max(0, round(used))}% used)"
+            tilde = "~" if window.estimated else ""
+            base = f"{window.label}: {tilde}{max(0, round(100 - used))}% remaining ({tilde}{max(0, round(used))}% used)"
         if window.reset_at:
             base += f" • resets {_format_reset(window.reset_at)}"
         elif window.detail:
@@ -158,7 +166,7 @@ def _render_usage_window_lines(snapshot: AccountUsageSnapshot) -> list[str]:
     for window in snapshot.windows:
         label = f"{window.label:<{label_w}}" if label_w else window.label
         if window.used_percent is None:
-            base = f"{label}  unavailable"
+            base = f"{label}  {window.gauge_text or 'unavailable'}"
         else:
             used = max(0.0, min(100.0, float(window.used_percent))) / 100.0
             try:
@@ -629,9 +637,15 @@ def _fetch_openrouter_account_usage(base_url: Optional[str], api_key: Optional[s
     return _snapshot("openrouter", "credits_api", windows, details)
 
 
+def _fetch_google_ai_ultra_account_usage(base_url: Optional[str], api_key: Optional[str]) -> Optional[AccountUsageSnapshot]:
+    from agent.account_usage_google import fetch_google_ai_ultra_usage
+
+    return fetch_google_ai_ultra_usage(base_url, api_key)
+
+
 _USAGE_FETCHERS: dict[str, Callable[[Optional[str], Optional[str]], Optional[AccountUsageSnapshot]]] = {
     "openai-codex": _fetch_codex_account_usage, "anthropic": _fetch_anthropic_account_usage,
-    "openrouter": _fetch_openrouter_account_usage,
+    "openrouter": _fetch_openrouter_account_usage, "google-ai-ultra": _fetch_google_ai_ultra_account_usage,
 }
 
 # Picker per-credential variants: same parsers/fetch shape, but a failure is never repaired by

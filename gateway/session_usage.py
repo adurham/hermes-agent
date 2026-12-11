@@ -153,9 +153,16 @@ def _account_window_gauge(provider: str) -> dict | None:
     now_ms = int(time.time() * 1000)
     live: list[tuple[object, int | None, float]] = []
     rolled_session: object | None = None
+    counter: object | None = None
     for window in snapshot.windows:
         used = getattr(window, "used_percent", None)
-        if getattr(window, "scope", "account") != "account" or used is None:
+        if getattr(window, "scope", "account") != "account":
+            continue
+        if used is None:
+            # A provider that can only count (Google AI Ultra: no usage meter) hands a text window; any
+            # other window without a percent stays off the bar.
+            if counter is None and getattr(window, "gauge_text", None):
+                counter = window
             continue
         reset = getattr(window, "reset_at", None)
         reset_ms = int(reset.timestamp() * 1000) if reset is not None else None
@@ -171,7 +178,7 @@ def _account_window_gauge(provider: str) -> dict | None:
     if rolled_session is not None:
         refresh_account_usage_async([provider])
     if not live and rolled_session is None:
-        return None
+        return _gauge_dict(counter, None, 0.0) if counter is not None else None
     full = [row for row in live if row[2] >= 100.0]
     session = [row for row in live if _window_gauge_id(getattr(row[0], "label", "")) == "session"]
     # A full window is what blocks, and of several the one that frees up last (same rule as
@@ -193,8 +200,25 @@ def _account_window_gauge(provider: str) -> dict | None:
         return None
     else:
         window, reset_ms, used = max(live, key=lambda row: row[2])
-    return {"id": _window_gauge_id(getattr(window, "label", "")), "label": getattr(window, "label", ""),
-            "used_bp": max(0, min(10_000, round(used * 100))), "resets_at_ms": reset_ms}
+    return _gauge_dict(window, reset_ms, used)
+
+
+def _gauge_dict(window: object, reset_ms: int | None, used: float) -> dict:
+    """The status-bar dict for one window. A figure the host computed itself (``estimated``) or a bare count
+    (``gauge_text``) adds ``estimated`` / ``text`` / ``note``; every other provider's dict keeps its exact shape."""
+    label = getattr(window, "label", "")
+    gauge = {"id": _window_gauge_id(label), "label": label,
+             "used_bp": max(0, min(10_000, round(used * 100))), "resets_at_ms": reset_ms}
+    text = getattr(window, "gauge_text", None)
+    estimated = getattr(window, "estimated", False) is True
+    if text or estimated:
+        if text:
+            gauge["text"] = str(text)
+        if estimated:
+            gauge["estimated"] = True
+        if note := getattr(window, "detail", None):
+            gauge["note"] = str(note)
+    return gauge
 
 
 def plan_gauge(agent) -> dict | None:

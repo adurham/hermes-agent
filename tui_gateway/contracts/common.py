@@ -23,6 +23,11 @@ class PlanGauge(Result):
     label: str
     used_bp: int
     resets_at_ms: int | None = None
+    # Google AI Ultra publishes no usage meter: ``text`` replaces the percent with a count ("3.1M tok · 30d"),
+    # ``estimated`` marks a percent computed from local data ("~9%"), ``note`` is the bar's tooltip.
+    text: str | None = None
+    estimated: bool | None = None
+    note: str | None = None
 
 
 class Usage(OpenModel):

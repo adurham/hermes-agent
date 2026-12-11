@@ -19,6 +19,43 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-11 — Google AI Ultra gets a status-bar usage pill like Claude's
+
+- **Symptom**: a chat on `google-ai-ultra` showed no usage pill at all, while Claude's showed "Week 9%".
+  `gateway/session_usage.py::_account_window_gauge` only ever read a provider's own percent windows, and the
+  Google plugin has no `fetch_account_usage`, so nothing reached the bar.
+- **Cause**: Google publishes no usable meter for the Ultra plan's third-party allowance. Probed live on the
+  signed-in account: a successful call carries no quota headers, guessed usage routes 404,
+  `cloudcode-pa…:retrieveUserQuota` is 403 (needs the cloud-platform scope the plan token lacks), and
+  `GET /v1alpha/models/<model>:getUsagePerUserQuota` — the route Google's docs point at — answers
+  `200 {}` for all four models, with or without the `User-Agent`/`x-goog-api-client` the contract asks for
+  (the same empty reply is reported against oh-my-pi#22437). The plugin docs' "no quota fuel gauge" was right
+  for today; the cap is not published either.
+- **Fix**: `agent/account_usage_google.py` (new, registered in `_USAGE_FETCHERS` as `google-ai-ultra`). Source 1,
+  Google's own `quotaItems` (`remainingPercentage` 0..100, a typed item with none is 0% remaining, `resetTime`)
+  from the four models: when present it is a plain "Monthly N%" window with the real reset, never marked
+  estimated. Source 2, when the reply is empty: tokens this install sent to the plan over 30 days from
+  `session_model_usage` in the root home and every profile (read-only, `model like 'gemini%'` — the `sessions`
+  table can keep the plan's billing provider on a switched Claude chat). With no cap that is a bare count
+  ("3.1M tok · 30d", cached tokens not counted, no percent); with `google_ai_ultra.allowance_tokens` set it is an
+  estimated "~N%" (`cached_token_weight` defaults to 1.0, an upper bound; neither key has a
+  `config_defaults.py` entry — that file is at its code-health line cap — so set the cap with
+  `hermes config set google_ai_ultra.allowance_tokens <N> --force`). `AccountUsageWindow` gains
+  `gauge_text` + `estimated`; `PlanGauge` gains optional `text` / `estimated` / `note` (contract files
+  regenerated with the test's interpreter, `run-in-hermes-env`); the bar's label comes from
+  `apps/desktop/src/lib/plan-gauge-readout.ts`. Every other provider's gauge dict keeps its exact old shape.
+- **Evidence**: `tests/agent/test_account_usage_google.py` (24), `apps/desktop/src/lib/plan-gauge-readout.test.ts`
+  (4); the real fetcher on this workstation returns `Gemini 3.1M tok · 30d` (3.1M fresh + 8.2M cached over 47
+  calls, 7 ledgers) and the gateway gauge dict carries `text`/`estimated`/`note`; `tsc` shows only the four
+  known bootstrap-installer errors, and the 8 `tests/tui_gateway` profile/plugin failures are identical on
+  a clean checkout.
+- **Still not true**: there is no real percent yet — Google's endpoint answers empty, so the pill is this
+  machine's count and not the plan's. Other devices on the plan (MacBook, other clients) are not counted, the
+  30-day window is a trailing one rather than Google's rolling-per-account reset, and the cap is whatever the
+  owner configures. The first 429 states the real cap in its message (`limit: N tokens per month`) but this change
+  does not learn it: that parse lives in the catalog plugin (`error_policy.py`) and would need an overlay.
+  Python-side, so a backend restart is needed before the pill appears; the renderer needs the webapp rebuilt.
+
 ### 2026-12-10 — Gemini rejected every request: seedguard rewrote digits inside a thought signature
 
 - **Symptom**: a desktop chat on `google-ai-ultra` / `gemini-4-hydrogen` died with `Gemini rejected the
