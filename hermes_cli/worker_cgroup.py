@@ -96,17 +96,19 @@ def _bus_env() -> dict:
     its ``systemd-run`` spawns. ``os.environ`` is left untouched.
     """
     env = dict(os.environ)
+    # Linux-only: adopt_worker_cgroup() returns at `sys.platform != "linux"` before it reaches here, so the
+    # os.getuid() calls below never run on Windows (hence the windows-footgun markers).
     configured = env.get("XDG_RUNTIME_DIR")
-    runtime_dir = Path(configured) if configured else Path(f"/run/user/{os.getuid()}")
+    runtime_dir = Path(configured) if configured else Path(f"/run/user/{os.getuid()}")  # windows-footgun: ok
     try:
         metadata = runtime_dir.lstat()
         bus = runtime_dir / "bus"
         bus_metadata = bus.lstat()
     except OSError:
         return env
-    if not (stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.getuid()
+    if not (stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.getuid()  # windows-footgun: ok
             and metadata.st_mode & 0o022 == 0 and stat.S_ISSOCK(bus_metadata.st_mode)
-            and bus_metadata.st_uid == os.getuid()):
+            and bus_metadata.st_uid == os.getuid()):  # windows-footgun: ok
         return env
     env["XDG_RUNTIME_DIR"] = str(runtime_dir)
     env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
