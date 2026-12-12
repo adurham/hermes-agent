@@ -25,6 +25,9 @@ overrides:
   vitest: 4.1.12
   '@vitest/mocker': 4.1.12
 
+patchedDependencies:
+  '@assistant-ui/tap@0.9.8': c7576b1638294a32c036fefe5193a0ead18e8ab09341edf6433d98054a458507
+
 importers:
 
   .:
@@ -147,7 +150,7 @@ importers:
     dependencies:
       '@assistant-ui/core':
         specifier: 0.2.23
-        version: 0.2.23(@assistant-ui/store@0.2.22(@assistant-ui/tap@0.9.8(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(react@19.3.0))(@assistant-ui/tap@0.9.8(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(assistant-cloud@0.1.37)(react@19.3.0)(zustand@5.0.15(@types/react@19.3.0)(react@19.3.0)(use-sync-external-store@1.7.0(react@19.3.0)))
+        version: 0.2.23(@assistant-ui/store@0.2.22(@assistant-ui/tap@0.9.8(patch_hash=c7576b1638294a32c036fefe5193a0ead18e8ab09341edf6433d98054a458507)(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(react@19.3.0))(@assistant-ui/tap@0.9.8(patch_hash=c7576b1638294a32c036fefe5193a0ead18e8ab09341edf6433d98054a458507)(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(assistant-cloud@0.1.37)(react@19.3.0)(zustand@5.0.15(@types/react@19.3.0)(react@19.3.0)(use-sync-external-store@1.7.0(react@19.3.0)))
       '@assistant-ui/react':
         specifier: 0.14.29
         version: 0.14.29(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(use-sync-external-store@1.7.0(react@19.3.0))
@@ -6792,10 +6795,10 @@ snapshots:
 
   '@asamuzakjp/nwsapi@2.3.9': {}
 
-  '@assistant-ui/core@0.2.23(@assistant-ui/store@0.2.22(@assistant-ui/tap@0.9.8(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(react@19.3.0))(@assistant-ui/tap@0.9.8(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(assistant-cloud@0.1.37)(react@19.3.0)(zustand@5.0.15(@types/react@19.3.0)(react@19.3.0)(use-sync-external-store@1.7.0(react@19.3.0)))':
+  '@assistant-ui/core@0.2.23(@assistant-ui/store@0.2.22(@assistant-ui/tap@0.9.8(patch_hash=c7576b1638294a32c036fefe5193a0ead18e8ab09341edf6433d98054a458507)(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(react@19.3.0))(@assistant-ui/tap@0.9.8(patch_hash=c7576b1638294a32c036fefe5193a0ead18e8ab09341edf6433d98054a458507)(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(assistant-cloud@0.1.37)(react@19.3.0)(zustand@5.0.15(@types/react@19.3.0)(react@19.3.0)(use-sync-external-store@1.7.0(react@19.3.0)))':
     dependencies:
-      '@assistant-ui/store': 0.2.22(@assistant-ui/tap@0.9.8(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(react@19.3.0)
-      '@assistant-ui/tap': 0.9.8(@types/react@19.3.0)(react@19.3.0)
+      '@assistant-ui/store': 0.2.22(@assistant-ui/tap@0.9.8(patch_hash=c7576b1638294a32c036fefe5193a0ead18e8ab09341edf6433d98054a458507)(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(react@19.3.0)
+      '@assistant-ui/tap': 0.9.8(patch_hash=c7576b1638294a32c036fefe5193a0ead18e8ab09341edf6433d98054a458507)(@types/react@19.3.0)(react@19.3.0)
       assistant-stream: 0.3.31
       nanoid: 6.0.2
     optionalDependencies:
@@ -6826,9 +6829,9 @@ snapshots:
 
   '@assistant-ui/react@0.14.29(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)(use-sync-external-store@1.7.0(react@19.3.0))':
     dependencies:
-      '@assistant-ui/core': 0.2.23(@assistant-ui/store@0.2.22(@assistant-ui/tap@0.9.8(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(react@19.3.0))(@assistant-ui/tap@0.9.8(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(assistant-cloud@0.1.37)(react@19.3.0)(zustand@5.0.15(@types/react@19.3.0)(react@19.3.0)(use-sync-external-store@1.7.0(react@19.3.0)))
-      '@assistant-ui/store': 0.2.22(@assistant-ui/tap@0.9.8(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(react@19.3.0)
-      '@assistant-ui/tap': 0.9.8(@types/react@19.3.0)(react@19.3.0)
+      '@assistant-ui/core': 0.2.23(@assistant-ui/store@0.2.22(@assistant-ui/tap@0.9.8(patch_hash=c7576b1638294a32c036fefe5193a0ead18e8ab09341edf6433d98054a458507)(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(react@19.3.0))(@assistant-ui/tap@0.9.8(patch_hash=c7576b1638294a32c036fefe5193a0ead18e8ab09341edf6433d98054a458507)(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(assistant-cloud@0.1.37)(react@19.3.0)(zustand@5.0.15(@types/react@19.3.0)(react@19.3.0)(use-sync-external-store@1.7.0(react@19.3.0)))
+      '@assistant-ui/store': 0.2.22(@assistant-ui/tap@0.9.8(patch_hash=c7576b1638294a32c036fefe5193a0ead18e8ab09341edf6433d98054a458507)(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(react@19.3.0)
+      '@assistant-ui/tap': 0.9.8(patch_hash=c7576b1638294a32c036fefe5193a0ead18e8ab09341edf6433d98054a458507)(@types/react@19.3.0)(react@19.3.0)
       '@radix-ui/primitive': 1.1.7
       '@radix-ui/react-collection': 1.1.16(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@radix-ui/react-compose-refs': 1.1.5(@types/react@19.3.0)(react@19.3.0)
@@ -6856,15 +6859,15 @@ snapshots:
       - redis
       - use-sync-external-store
 
-  '@assistant-ui/store@0.2.22(@assistant-ui/tap@0.9.8(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(react@19.3.0)':
+  '@assistant-ui/store@0.2.22(@assistant-ui/tap@0.9.8(patch_hash=c7576b1638294a32c036fefe5193a0ead18e8ab09341edf6433d98054a458507)(@types/react@19.3.0)(react@19.3.0))(@types/react@19.3.0)(react@19.3.0)':
     dependencies:
-      '@assistant-ui/tap': 0.9.8(@types/react@19.3.0)(react@19.3.0)
+      '@assistant-ui/tap': 0.9.8(patch_hash=c7576b1638294a32c036fefe5193a0ead18e8ab09341edf6433d98054a458507)(@types/react@19.3.0)(react@19.3.0)
       react: 19.3.0
       use-effect-event: 2.0.4(react@19.3.0)
     optionalDependencies:
       '@types/react': 19.3.0
 
-  '@assistant-ui/tap@0.9.8(@types/react@19.3.0)(react@19.3.0)':
+  '@assistant-ui/tap@0.9.8(patch_hash=c7576b1638294a32c036fefe5193a0ead18e8ab09341edf6433d98054a458507)(@types/react@19.3.0)(react@19.3.0)':
     dependencies:
       react: 19.3.0
     optionalDependencies:

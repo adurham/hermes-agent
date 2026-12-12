@@ -9,6 +9,7 @@ import { isSecondaryWindow } from '@/store/windows'
 
 import { $floatingComposerOwner } from './floating-state'
 import { registerFloatingComposer } from './floating-target'
+import { auditComposerHosts } from './host-audit'
 import { useComposerScope, useComposerSurfaceId } from './scope'
 import { ComposerVisibleContext } from './visibility'
 
@@ -70,6 +71,8 @@ export function FloatingComposerSurface({ children }: ComposerSurfaceProps) {
     if (parent && host.parentElement !== parent) {
       parent.appendChild(host)
     }
+
+    auditComposerHosts(id, floating)
   }, [floating, groupId, host, id, target, visible])
 
   useLayoutEffect(() => () => host.remove(), [host])

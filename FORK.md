@@ -19,6 +19,39 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-12 — a message row changing its id no longer takes the whole pane down
+
+- **Symptom**: the MacBook app "refreshed" by itself: the open chat jumped back up its history and a second
+  text entry box showed up. `desktop.log` carries the same pair from 2026-12-04 to 2026-12-11, 15-25 ms apart:
+  `Error: useClientLookup: Key "<id>-assistant" not found`, then `[error-boundary:contrib:workspace]` (or
+  `contrib:session-tile:<id>`) `Error: Tried to unmount a fiber that is already unmounted` at `MessageByIdProvider`.
+- **Cause**: `@assistant-ui/tap` builds a fiber for each new keyed resource during render and only marks it mounted
+  in a later commit effect, yet `useResources`' unmount cleanup walks every fiber in the host's map and
+  `unmountResourceFiber` threw for any that never mounted. `TurnRow`'s standalone `Unstable_MessageById` had no
+  key, and its row key is deliberately stable across id changes (`row-keys.ts`), so a changed message id re-rendered
+  the provider in place. A descendant's lookup then missed, `MessageRenderBoundary` swapped the row for null, and the
+  discarded render's never-mounted fiber made the provider's teardown throw. That error is not a lookup race, so the
+  row boundary re-threw it to the pane's `ErrorBoundary`, which treats it as transient and remounts the whole
+  workspace subtree (scroll state reset, composers rebuilt). The throw also aborted the rest of the host's cleanup
+  loop, leaking the subscriptions behind it.
+- **Fix**: `patches/@assistant-ui__tap@0.9.8.patch` (pnpm `patchedDependencies`) makes `unmountResourceFiber` a
+  no-op for a fiber that never mounted; `TurnRow` keys the standalone message by the id it shows; `MessageRenderBoundary`
+  also treats the tap unmount error as a row-local transient; `app/chat/composer/host-audit.ts` writes
+  `[composer] duplicate host: ...` to `desktop.log` when one owner has two composer hosts or two visible floating
+  hosts exist (diagnostic only, it changes nothing mounted).
+- **Evidence**: `thread/message-id-swap.test.tsx` fails on the unpatched tree with the production line
+  (`[error-boundary:contrib:workspace] Error: Tried to unmount a fiber that is already unmounted ... at MessageByIdProvider`)
+  and passes with the tap patch alone, no key and no boundary change; `thread/message-by-id-keys.test.ts` pins the key
+  on every `Unstable_MessageById`; `message-render-boundary.test.tsx` (+1) and `composer/host-audit.test.ts` (3). Over
+  `src/components/assistant-ui`, `components/error-boundary`, `app/chat` and `contrib`: 4,190 tests pass, `typecheck` is clean.
+- **Still not true**: the duplicate composer was never reproduced. A clean teardown and remount leaves one host in
+  tests, so tying it to this loop is a hypothesis until a `[composer] duplicate host` line appears. Which transcript
+  change swapped the id on the MacBook was not observed, only that an in-place swap reproduces the logged pair. The
+  MacBook also re-ran its boot in the page at 21:10, 21:11, 23:17 (after `ERR_NETWORK_CHANGED` on the 401 re-login)
+  and 23:57, which re-hydrates sessions and can move scroll on its own. `list-restore-composer-resize.test.tsx > a
+  settled bottom target ignores a composer-only resize...` fails the same way on the unmodified tree (4560 vs 1000)
+  and is untouched here. The app on the MacBook changes only after a rebuild and relaunch.
+
 ### 2026-12-11 — Google AI Ultra gets a status-bar usage pill like Claude's
 
 - **Symptom**: a chat on `google-ai-ultra` showed no usage pill at all, while Claude's showed "Week 9%".

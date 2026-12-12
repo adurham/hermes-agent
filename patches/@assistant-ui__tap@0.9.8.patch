@@ -1,0 +1,33 @@
+diff --git a/dist/core/ResourceFiber.js b/dist/core/ResourceFiber.js
+index 83bda029d53414200f7022ae1af0b4b72a4b86af..126bedda2997e2fc318f2314ec85760f183042b3 100644
+--- a/dist/core/ResourceFiber.js
++++ b/dist/core/ResourceFiber.js
+@@ -29,7 +29,10 @@ function createResourceFiber(hook, root, markDirty = void 0, strictMode) {
+ 	};
+ }
+ function unmountResourceFiber(fiber) {
+-	if (!fiber.isMounted) throw new Error("Tried to unmount a fiber that is already unmounted");
++	// A fiber whose render was discarded (a boundary swapped the subtree out before it committed) never
++	// mounted, so there is nothing to clean up. Throwing here aborted the host's whole cleanup loop and
++	// surfaced as an app-wide crash.
++	if (!fiber.isMounted) return;
+ 	fiber.isMounted = false;
+ 	cleanupAllEffects(fiber);
+ }
+diff --git a/src/core/ResourceFiber.ts b/src/core/ResourceFiber.ts
+index b5f56b71cae0c6b665c03c340e903e8146a595bb..d5b5c4826a65c6f2bc3170bdd8676007bd2359cf 100644
+--- a/src/core/ResourceFiber.ts
++++ b/src/core/ResourceFiber.ts
+@@ -36,8 +36,10 @@ export function createResourceFiber<R>(
+ }
+ 
+ export function unmountResourceFiber<R>(fiber: ResourceFiber<R>): void {
+-  if (!fiber.isMounted)
+-    throw new Error("Tried to unmount a fiber that is already unmounted");
++  // A fiber whose render was discarded (a boundary swapped the subtree out before it committed) never
++  // mounted, so there is nothing to clean up. Throwing here aborted the host's whole cleanup loop and
++  // surfaced as an app-wide crash.
++  if (!fiber.isMounted) return;
+ 
+   fiber.isMounted = false;
+   cleanupAllEffects(fiber);

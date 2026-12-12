@@ -280,6 +280,39 @@ describe('MessageRenderBoundary', () => {
     spy.mockRestore()
   })
 
+  it('absorbs the tap fiber-unmount race and recovers instead of unwinding to the pane', () => {
+    // A discarded render leaves a never-mounted tap fiber that its host's cleanup then trips over.
+    vi.useFakeTimers()
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+    let failing = true
+
+    function MaybeBoom() {
+      if (failing) {
+        throw new Error('Tried to unmount a fiber that is already unmounted')
+      }
+
+      return <div>turn content</div>
+    }
+
+    render(
+      <MessageRenderBoundary resetKey="a">
+        <MaybeBoom />
+      </MessageRenderBoundary>
+    )
+
+    expect(screen.queryByText('turn content')).toBeNull()
+
+    failing = false
+
+    act(() => {
+      vi.advanceTimersByTime(0)
+    })
+
+    expect(screen.getByText('turn content')).toBeTruthy()
+    spy.mockRestore()
+  })
+
   it('does not schedule a retry for non-transient errors', () => {
     vi.useFakeTimers()
     const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
