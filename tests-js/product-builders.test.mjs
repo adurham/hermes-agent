@@ -431,6 +431,8 @@ test('the Webapp receipt certifies its checkout inputs, not the workspace it com
     ['pnpm-workspace.yaml', "packages:\n  - apps/*\n  - web\nengineStrict: false\n"],
     ['.npmrc', 'registry=https://mirror.invalid/\n'],
     ['pm/lock.json', '{}'],
+    // pnpm applies these inside the private workspace's frozen install, so they are inputs of its receipt.
+    ['patches/dep@1.0.0.patch', 'diff --git a/index.js b/index.js\n'],
     ['scripts/build/webapp.mjs', '// compiler changed'],
   ]) {
     put(source, input, content)
@@ -589,3 +591,19 @@ test('a Webapp checkout without its preload plugin fails the build, whatever its
   await expect(buildWebapp({ source, workspace, out })).rejects.toThrow(/preload-main-bundle\.mjs/)
   expect(existsSync(path.join(out, 'index.html'))).toBe(false)
 }, 60_000)
+
+test('the private Webapp workspace carries the patches its frozen install applies', async () => {
+  const { mirrorWebappInputs } = await import('../apps/desktop/scripts/build-webapp.mjs')
+  const base = fixture()
+  const source = path.join(base, 'source')
+  const workspace = path.join(base, 'workspace')
+  webappSource(source)
+  put(source, 'patches/dep@1.0.0.patch', 'diff --git a/index.js b/index.js\n')
+  mirrorWebappInputs(source, workspace)
+  // pnpm-workspace.yaml names the patch; a workspace without the file fails ERR_PNPM_PATCH_NOT_FOUND.
+  expect(readFileSync(path.join(workspace, 'patches/dep@1.0.0.patch'), 'utf8')).toBe('diff --git a/index.js b/index.js\n')
+  // A patch dropped from the checkout leaves the workspace with it.
+  rmSync(path.join(source, 'patches'), { recursive: true })
+  mirrorWebappInputs(source, workspace)
+  expect(existsSync(path.join(workspace, 'patches'))).toBe(false)
+})

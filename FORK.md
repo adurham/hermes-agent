@@ -19,6 +19,30 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-12 — the tap patch no longer breaks the private Webapp build
+
+- **Symptom**: the `hermes update` that pulled the tap patch finished (`Update complete`) but its Webapp step
+  failed: `Update follow-up 'build' did not finish: Webapp build ... ERR_PNPM_PATCH_NOT_FOUND ... Patch file not
+  found: .build/webapp-workspace/patches/@assistant-ui__tap@0.9.8.patch`, then `The Webapp stays unavailable until
+  hermes webapp rebuilds it`. `pnpm run build:webapp` failed the same way by hand. The TUI, web UI and Desktop
+  bundle steps of that update, and the MacBook's bundle build, all passed.
+- **Cause**: `patches/@assistant-ui__tap@0.9.8.patch` is named in `pnpm-workspace.yaml` and pinned in the lockfile, so
+  every frozen install needs the file. The Webapp builds in a private workspace (`.build/webapp-workspace`) that
+  mirrors only the inputs its receipt covers (`webappInputs` in `scripts/build/freshness.mjs`), and `patches/` was
+  not one of them. The installs that run in the checkout itself saw the file, which is why only this step failed.
+- **Fix**: `patches` joins the Webapp inputs, so it is mirrored into the private workspace and is part of the
+  receipt (a patch edit rebuilds). The Dockerfile's two frozen-install stages copy `patches/` too.
+- **Evidence**: `node apps/desktop/scripts/build-webapp.mjs --deps-only` fails with `ERR_PNPM_PATCH_NOT_FOUND` on the
+  tip that carried the patch and prepares the workspace with this change; a full `build-webapp.mjs` then exits 0 and
+  its bundle has no `Tried to unmount a fiber that is already unmounted` (the patched tap) and has the composer host
+  audit. In `tests-js/product-builders.test.mjs` the receipt row for `patches/` and the new mirror test both fail
+  without the change and pass with it (18 tests).
+- **Still not true**: the workstation's served Webapp stays the previous build, marked stale, until the next
+  `hermes update` rebuilds it with this change; the auth log shows no browser client using it (only the MacBook
+  app, which carries its own bundle). `nix/lib.nix` stages lockfile inputs by an explicit list and its
+  `nix/pnpm-deps-hash` was not recomputed, so a Nix build still lacks the patch. The Docker change is by
+  inspection only; no image was built here.
+
 ### 2026-12-12 — a message row changing its id no longer takes the whole pane down
 
 - **Symptom**: the MacBook app "refreshed" by itself: the open chat jumped back up its history and a second
