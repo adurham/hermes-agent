@@ -852,7 +852,6 @@ class TestFinishTextResponseWiring:
         """Cut the collaborators that need a live turn: only the contract block is under test."""
         import types as _types
 
-        from agent import empty_fallback_restore
         from agent import turn_final_response as tfr
         from agent import turn_finalizer as tf
 
@@ -867,7 +866,6 @@ class TestFinishTextResponseWiring:
             ),
         )
         monkeypatch.setattr(tf, "apply_llm_output_transform", lambda agent, text, **k: (text, False, None))
-        monkeypatch.setattr(empty_fallback_restore, "note_primary_response_ok", lambda agent: None)
 
     @staticmethod
     def _rows():

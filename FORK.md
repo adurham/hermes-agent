@@ -1,10 +1,10 @@
 # This tree
 
-Hermes Agent **v1.0.0** (upstream `1d771997`'s tag) plus a small, audited surface of local
-changes. Every local change was re-applied onto the pure tag from the previous fork, one unit per
+Hermes Agent **v1.0.3** (upstream `0d1146454c1`, merged `--no-ff` from `v1.0.0`) plus a small, audited surface
+of local changes. Every local change was re-applied onto the pure tag from the previous fork, one unit per
 commit, with its tests; nothing was carried over merely because it existed.
 
-- **Upstream**: `NousResearch/hermes-agent` at `v1.0.0`. `git log v1.0.0..main` is the local surface.
+- **Upstream**: `NousResearch/hermes-agent` at `v1.0.3` (`0d1146454c1`). `git log v1.0.3..main` is the local surface.
 - **Previous fork**: `git tag pre-v1.0-main` (`734e764abad`). It is an ancestor of `main` via
   `git merge -s ours`, so `hermes update` fast-forwards and future upstream merges get `v1.0.0` as
   their merge base. The tag exists for rollback and for `git log v1.0.0..pre-v1.0-main`, which is
@@ -18,6 +18,32 @@ commit, with its tests; nothing was carried over merely because it existed.
 
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
+
+### 2026-12-13 — synced fork onto upstream v1.0.3
+
+- **Symptom**: the fork was anchored on `v1.0.0` (`2e0157dd930`), 3,289 commits behind `v1.0.3`
+  (`0d1146454c1`, tag `be3ead9c1f2`), with `upstream-release-merge` (`8a14aaa66679`) paused since the Dec 8
+  cutover.
+- **Cause**: a clean two-parent `--no-ff` merge of `0d1146454c1` onto `origin/main` (`dcd9c845cb2`) touched
+  94 overlapping files (81 auto-merged, 13 conflicts), plus downstream drift: upstream's refactored
+  `response-group.tsx` added an unkeyed `Unstable_MessageById`, `cron/script_reader.py` moved script
+  reads out-of-process to protect SQLite POSIX locks, `gateway/session_usage.py` / `use-statusbar-items.tsx`
+  added an idle Nous account gauge fallback, and `apps/desktop/src/i18n` added locale-overlay completeness
+  ratchets that tripped on the fork-only `updates.backendStaleBody` key.
+- **Fix**: resolved all 13 conflicts and downstream interactions in one merge commit:
+  - `agent/turn_context.py`: kept both fork turn-contract and upstream `_finite_completion_*` per-turn reset tuples.
+  - `agent/turn_finalizer.py`: recorded `result["interrupt_reason"]` before `_settle_leftover_steer(agent, result)` clears interrupt state.
+  - `cron/lifecycle_guard.py` + `cron/script_reader.py`: moved the unexecutable binary data-file prefix check (`is_unexecutable_data_prefix` -> `REASON_SIZE_DATA` / `_DataSizeRefusal`) into `script_reader.py` so no in-process `open()` breaks upstream's SQLite POSIX lock protection; updated `tests/cron/test_lifecycle_guard_datafiles.py` to match v1.0.3's `"larger than the scan can read"` message.
+  - `gateway/session_usage.py` + `apps/desktop/src/app/shell/hooks/use-statusbar-items.tsx`: kept `_gauge_owner`, `_account_window_gauge`, and `planGaugeReadout`, and gated upstream's `account_plan_gauge()` / `accountPlanGauge` fallback to Nous/unset providers so Claude/Google AI Ultra sessions never inherit Nous's gauge (with regression tests in `test_local_viewer_usage.py` and `use-statusbar-items.test.tsx`).
+  - `persistence/sqlite/authority/_admission_store.py`: kept `QUEUED_HEAD_CLASS_SQL` / `QUEUED_HEAD_ORDER_SQL` / `order=` alongside upstream's `logger = logging.getLogger("hermes_state")`.
+  - `tools/browser_use_cli.py`: cleared `_daemon_last_used` / `_daemon_cdp` inside `forget_driven_daemons` and adopted `stop_driven_daemons([daemon_identity(env)])` in `_reload_if_republished`.
+  - `portal-session-filter.ts`, `portal-sidebar.tsx`, `settings-manifest.ts`, `updates-overlay-idle.tsx`, `version-details.tsx`: merged imports, ordered `Bot Chat` -> provisional drafts -> ordered chats, kept `backendCommit` alongside upstream's `backendChannel` row and `target` channel wiring.
+  - `thread/list.tsx` + `thread/response-group.tsx`: composed `HADESK-620`'s `metrics` / `SCROLL_TARGET_EPSILON_PX` fast path with `ownHeight` + `isOwnThreadScroll`, cleared `applyRestoreRef` when bottom-follow disarms/cancels so delayed `FIRST_PAINT_BUDGET = 8` backfill cannot re-pin a scrolled-up reader, and keyed `response-group.tsx`'s `Unstable_MessageById` with `key={section.ids[0]!}` (drop this key and `patches/@assistant-ui__tap@0.9.8.patch` once upstream updates `@assistant-ui/tap` past the unmount-fiber bug).
+  - `apps/desktop/src/i18n/{ar_boot,de,es,fr,ja,ru,zh,zh-hant_boot}.ts` + `locales/_keys.desktop.json`: added translated `updates.backendStaleBody` to all 8 overlays and regenerated `_keys.desktop.json`.
+  - `tests/agent/test_turn_contract.py`: removed dead `empty_fallback_restore` mock from `_isolate` (module already absent since v1.0.0).
+  - Checked SQLite `SCHEMA_VERSION` (35 on both sides, no migration collision) and `.github/workflows` (`deploy-site`, `desktop-deps-warm`, `docs-search-monitor`, `skills-index` all guard on `NousResearch/hermes-agent`).
+- **Evidence**: non-overlap check showed 0 unexpected diffs outside `cron/script_reader.py` and `test_lifecycle_guard_datafiles.py`; `run_contract_gate('.')` -> `(True, '3 path(s) green', '')`; `compileall`, `gen_gateway_contracts.py --check`, `dump_slash_exec_verdicts.py --check`, `dump_desktop_slash_registry.py --check`, `just ruff` (0), `tsc` renderer & electron (0), and `oxlint` all clean; Python suites passed across all contract/cron/usage/turn/browser/config batches (53 files / 1,158 tests with `test_turn_contract` 72/72 & `test_local_viewer_usage` 22/22 green, 25 files / 344 tests, 61 config files / 798 tests); `apps/shared` 30/30 (272 tests), `tests-js` 60/60 (`GIT_CONFIG_GLOBAL=/dev/null` for signing fixtures), `apps/desktop` `build-webapp.mjs --deps-only` & `build:webapp` exit `0`, `electron` 519/519 (with `$__HERMES_TEST_PYTHON` + clean `HOME` for git-signing/downgrade-guard fixtures), `ui`+`ui-node` 2,313/2,315 (`i18n` 33/33 green).
+- **Still not true**: `list-restore-composer-resize.test.tsx` and `use-message-stream/delta-flush.test.tsx` fail identically on `origin/main` and are untouched here. Non-English `updates.backendStaleBody` strings are agent translations, not native-reviewed. Live `hermes-desktop-serve`, `hermes-gateway`, and the MacBook `Hermes.app` continue running pre-merge code until landed, `hermes update` finishes, and the MacBook rebuilds.
 
 ### 2026-12-12 — the tap patch no longer breaks the private Webapp build
 

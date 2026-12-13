@@ -6,6 +6,8 @@ import type { TranslationOverrides } from './define-locale'
 export const arBoot = {
   boot: {
     ready: 'Hermes Desktop جاهز',
+    loadingDesktopHeadline: 'جارٍ تحميل تطبيق سطح المكتب...',
+    loadingSubtitle: 'سيُفتح هنا بمجرد أن يصبح وكيلك جاهزًا. قد يستغرق هذا لحظة.',
     desktopBootFailedWithMessage: message => `فشل تشغيل سطح المكتب: ${message}`,
     steps: {
       connectingGateway: 'جار الاتصال ببوابة سطح المكتب',
@@ -18,6 +20,7 @@ export const arBoot = {
     // نصوص تشغيل Webapp: تبويب المتصفح لا يسمّي تطبيق سطح المكتب (lib/boot-copy).
     webapp: {
       ready: 'Hermes جاهز',
+      loadingHeadline: 'جارٍ تحميل تطبيق الويب...',
       steps: {
         startingConnection: 'جار بدء الاتصال',
         startingHermes: 'جار بدء Hermes...'
@@ -172,6 +175,8 @@ export const arBoot = {
     gitUnusable: 'لم يتمكن Hermes من تشغيل Git على هذا الجهاز، لذا لم يتمكن من التحقق من التحديثات.',
     latestBody: 'أنت تستخدم أحدث إصدار.',
     latestBodyBackend: 'الواجهة الخلفية تعمل بأحدث إصدار.',
+    backendStaleBody:
+      'تشغّل الواجهة الخلفية شيفرة أقدم من نسختها المحلية — حدّثها (أو أعد تشغيل البوابة) لتحميلها.',
     latestBodyBackendTrack: (track: string) => `الواجهة الخلفية تعمل بأحدث إصدار (${track}).`,
     latestBodyBackendAhead: (track: string) => `الواجهة الخلفية متقدمة على أحدث إصدار (${track}).`,
     allSetTitle: 'كل شيء جاهز',

@@ -56,14 +56,14 @@ def test_oversized_data_input_with_lifecycle_command_in_command_text_still_block
 def test_oversized_shell_script_still_fails_closed(tmp_path, form):
     script = _write(tmp_path / "big.sh", b"#!/bin/sh", executable=form == "{p}")
     unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(form.format(p=script), cwd=str(tmp_path))
-    assert unsafe is True and "scan cap" in refusal
+    assert unsafe is True and "larger than the scan can read" in refusal
 
 
 def test_shell_read_of_nul_prefixed_data_still_fails_closed(tmp_path):
     """A shell READS its operand whatever the mode/prefix: never exempt `bash file`."""
     blob = _write(tmp_path / "rlog.zst", _ZSTD_PREFIX)
     unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(f"bash {blob}", cwd=str(tmp_path))
-    assert unsafe is True and "scan cap" in refusal
+    assert unsafe is True and "larger than the scan can read" in refusal
 
 
 @pytest.mark.parametrize(
@@ -80,7 +80,7 @@ def test_oversized_python_script_referenced_as_argument_still_fails_closed(tmp_p
         f"import runpy\nrunpy.run_path('{script}')\nEOF"
     )
     unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(command, cwd=str(tmp_path))
-    assert unsafe is True and "scan cap" in refusal
+    assert unsafe is True and "larger than the scan can read" in refusal
 
 
 @pytest.mark.parametrize(
@@ -95,4 +95,4 @@ def test_unusual_extension_that_could_execute_still_fails_closed(tmp_path, prefi
     tool = _write(tmp_path / "payload.dat", prefix, executable=executable)
     for command in (f"{tool}", f"chmod +x {tool}; {tool}", _analysis_command(tool)):
         unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(command, cwd=str(tmp_path))
-        assert unsafe is True and "scan cap" in refusal, command
+        assert unsafe is True and "larger than the scan can read" in refusal, command

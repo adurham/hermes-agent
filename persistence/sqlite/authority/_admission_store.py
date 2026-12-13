@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import logging
 import uuid
 from collections.abc import Mapping
 from typing import Any, Literal
@@ -70,6 +71,8 @@ __all__ = [
 ]
 
 
+logger = logging.getLogger("hermes_state")
+
 #: The class key of a queued admission: 0 for a person's input, 1 for an internal producer wake
 #: (``automation:<route>``: a background-process completion, watch match, heartbeat, async-delegation
 #: result). Wakes share the session's FIFO with people's input, but a person waiting must never sit
@@ -88,8 +91,6 @@ QUEUED_HEAD_ORDER_SQL = QUEUED_HEAD_CLASS_SQL + ", seq"
 #: The ordering ``list_session_admissions`` offers: the ledger's own ``seq`` order, and the claim's
 #: ``head`` order so a caller's preclaim read names the row the claim takes.
 _ADMISSION_ORDERS = {"seq": "seq", "head": QUEUED_HEAD_ORDER_SQL}
-
-
 def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: str,
                         request_id: str, payload: Mapping[str, Any], intent: str = 'queue',
                         gate=None, replaces=None, supersedes=None, api_target=None, rewrite=None,
@@ -124,6 +125,10 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         # Main's cap holds in both states: a FIFO paused behind an unknown turn runs every accepted
         # input after Discard, so it must not grow without bound while nobody resolves it.
         if queued >= ADMISSION_QUEUE_MAX:
+            logger.warning(
+                'Admission refused (queue_full) for session %s: %d/%d queued (principal=%s)',
+                session_id, queued, ADMISSION_QUEUE_MAX, principal_id,
+            )
             raise AuthorityRefusal('queue_full')
         raise_gate(gate)
         authorize_admission(holder, conn, epoch=epoch, principal_id=principal_id, session_id=session_id,

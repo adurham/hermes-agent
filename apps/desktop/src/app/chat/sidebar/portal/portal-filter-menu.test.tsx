@@ -13,6 +13,7 @@ import {
 } from '@/store/layout'
 import { $sessions } from '@/store/session'
 import type { SessionDotState } from '@/store/session-dot-state'
+import { resetSidebarMessagingStateForTests } from '@/store/sidebar-messaging'
 import { stubMenuDomApis } from '@/test/jsdom'
 import { makeSessionInfo } from '@/test/session-info'
 
@@ -22,11 +23,13 @@ import { filterPortalSessions, sortPortalSessions } from './portal-session-filte
 beforeEach(() => {
   stubMenuDomApis()
   $sessions.set([])
+  resetSidebarMessagingStateForTests()
   resetPortalSidebarFilters()
 })
 
 afterEach(() => {
   cleanup()
+  resetSidebarMessagingStateForTests()
   resetPortalSidebarFilters()
 })
 
@@ -83,14 +86,17 @@ describe('portal-session-filter (HADESK-247)', () => {
     ).toEqual(['s3', 's1', 's2'])
   })
 
-  it('leads the agent fold with its main chat, whatever the sort', () => {
+  it('leads the agent fold with its main chat, whatever the sort, ahead of drafts', () => {
     // The canonical "Bot Chat" is the agent's forever-chat: it is not one of
-    // its side threads, so no sort key may sink it below them.
+    // its side threads, so no sort key may sink it below them or below drafts.
     const mainChat = makeSessionInfo({ id: 'main', last_active: 1, started_at: 1, title: 'Bot Chat' })
-    const rows = [s1, mainChat, s2, s3]
+    const draft = makeSessionInfo({ id: 'draft', last_active: 500, provisional: true, started_at: 500, title: 'Untitled chat' })
+    const rows = [s1, draft, mainChat, s2, s3]
 
     for (const ordering of ['created', 'status', 'tokens', 'cost', 'updated'] as const) {
-      expect(sortPortalSessions(rows, ordering, dots, { at: 500_000, ids: ['s3', 's1', 's2'] })[0].id).toBe('main')
+      const sorted = sortPortalSessions(rows, ordering, dots, { at: 500_000, ids: ['s3', 's1', 's2'] })
+      expect(sorted.map(row => row.id).slice(0, 2)).toEqual(['main', 'draft'])
+      expect(sorted).toHaveLength(rows.length)
     }
   })
 })

@@ -64,10 +64,9 @@ def _rate_limit(agent):
 
 
 def _gauge_payload(gauges) -> dict | None:
-    """The one allowance to show: a full one first (it is what blocks), else today's, else the binding one.
-
-    A gauge whose reset already passed is no longer current — the same rule the preflight applies.
-    """
+    """The status bar's one allowance from a window plan's gauge list (reply headers or the cached
+    account snapshot): a full allowance is what blocks, so it wins over today's; a passed reset is no
+    longer current."""
     from agent.usage_gauges import binding_gauge
 
     gauges = tuple(gauges or ())
@@ -219,8 +218,6 @@ def _gauge_dict(window: object, reset_ms: int | None, used: float) -> dict:
         if note := getattr(window, "detail", None):
             gauge["note"] = str(note)
     return gauge
-
-
 def plan_gauge(agent) -> dict | None:
     """The allowance the status bar shows at a glance, from the route the chat is actually on.
 
@@ -244,6 +241,21 @@ def plan_gauge(agent) -> dict | None:
                     return payload
             return None
         return _account_window_gauge(owner)
+    return None
+
+
+def account_plan_gauge() -> dict | None:
+    """Window plans only, cache-only: the allowance from the signed-in account's last usage-window
+    snapshot, which the model pickers already fetched. A resumed chat has no reply headers in this
+    process yet, so this keeps the status bar's allowance (and its show/hide row) on screen without a
+    new round trip; signed-out accounts and non-window plans have no snapshot and answer None."""
+    with contextlib.suppress(Exception):
+        from agent.credits_tracker import _window_seed_fields
+        from hermes_cli.nous_account import cached_nous_portal_account_info
+        window = getattr(cached_nous_portal_account_info(any_age=True), "usage_window", None)
+        fields = _window_seed_fields(window)
+        if fields is not None:
+            return _gauge_payload(fields["gauges"])
     return None
 
 
@@ -539,8 +551,22 @@ def snapshot_usage(authority, ref, agent) -> dict | None:
     if row is None:
         return None
     live = authority.sessions.get(ref.session_id)
-    usage = tui_usage({**_stored_stats(row.as_session_row()), **compacted_context(authority, ref, live, agent),
-                       "compression_count": carried_compression_count(live, agent)})
+    row_dict = row.as_session_row()
+    stats = {**_stored_stats(row_dict), **compacted_context(authority, ref, live, agent),
+             "compression_count": carried_compression_count(live, agent)}
+    # The stored row has no allowance, but this process may already know one: the session's own reply
+    # headers or provider windows on a still-built agent, else the Nous account snapshot when the
+    # session is on Nous (or has no provider pinned yet). Never leak Nous's gauge onto a non-Nous
+    # provider session (Claude, Codex, Google AI Ultra, etc.).
+    owner = _gauge_owner(agent) if agent is not None else ""
+    stored_provider = str(row_dict.get("billing_provider") or row_dict.get("provider") or "").strip().lower()
+    effective_provider = owner or stored_provider
+    gauge = plan_gauge(agent)
+    if gauge is None and effective_provider in ("", GAUGE_PROVIDER):
+        gauge = account_plan_gauge()
+    if gauge is not None:
+        stats["plan_gauge"] = gauge
+    usage = tui_usage(stats)
     # An agent built but not used yet restores the saved clock itself; with none, the store answers.
     warm_until = safe_warm_until(agent) if agent is not None else stored_warm_until(authority, ref)
     if warm_until is not None:
