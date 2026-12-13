@@ -6,18 +6,75 @@ made there is invisible to this repository and is lost when the plugin is reinst
 fixes live here as patches against that pin and are re-applied with `apply.sh`.
 
 ```bash
-scripts/fork/foreman_overlay/apply.sh --dry-run   # test each patch against the installed plugin
+scripts/fork/foreman_overlay/apply.sh --dry-run   # apply the series to a scratch copy; the plugin is not touched
 scripts/fork/foreman_overlay/apply.sh             # apply; skips patches already in place
 ```
 
 `FOREMAN_PLUGIN=/path/to/foreman` overrides the target (default `~/.hermes/plugins/foreman`).
+
+The patches are a series: each is a `diff -u` made with the ones before it applied, in name order,
+so a later patch may rewrite lines an earlier one added. `apply.sh` therefore finds how much of the
+series is in place by unwinding it last patch first on a scratch copy (asking each patch alone would
+call 0002 missing once 0003 is in), applies the rest with no fuzz (`-F0`: a hunk lands exactly or the
+patch is reported as not applying) and leaves no `.orig` files.
 
 ## Patches
 
 | Patch | Fix |
 |---|---|
 | `0001-compact-notes-handle-plain-strings.patch` | `detector.compact_notes()` formatted every SARIF note as a finding object; the list also carries plain error strings ("could not read the SARIF report …"), so the first string raised `AttributeError: 'str' object has no attribute 'location'` inside `gate_command` — logged as `foreman: pre_tool_call failed`, degrading the commit gate to an approval prompt instead of reporting its findings. Now formats by shape. |
+| `0002-verified-upstream-release-exclusion.patch` | The push-gate overlay of the v0.23.6 merge, which the installed plugin has carried since 2026-12-07 but which lived only in that merge's worktree (`~/repos/hermes-v0236-merge/scripts/fork/foreman_overlay/foreman-overlay.patch`); its hunks unchanged, rebased onto 0001. A push leaves out of the per-commit secret scan the history of an upstream release tag that the pinned `https://github.com/NousResearch/hermes-agent.git` lists at the same commit (`gate._verified_upstream_release_commits`; offline, a moved tag or a tag upstream does not list excludes nothing); merge commits are not history-scanned (`--no-merges`: every line a merge puts in the tree is in the final diff); a working directory that still carries an unexpanded `$VAR` is named as such instead of "does not exist". |
+| `0003-release-merge-gate-within-budget.patch` | `git commit` and `git push` of an upstream release merge decide inside the hook's 18 s budget, and running out of budget is an error, never a partial verdict. Below. |
+
+## 0003
+
+Measured on the staged v1.0.3 merge (4,951 changed files):
+
+- **`detector._makefile_changes`** read both sides of every changed file, and probed every folder
+  for a Makefile with `git show`, before knowing whether any Makefile was there:
+  `_check_findings` alone made 15,071 `git` calls in 43.3 s. It now lists the base once
+  (`git ls-tree -r -t`) and reads a file only when it is a Makefile or a Makefile around it exists:
+  14 calls, 0.09 s, the same finding. A check-file read that ends past the deadline now raises
+  instead of reading as "no such file" (the old code answered 4 of 8 findings, no error, when the
+  budget ran out mid-read).
+- **`gate._merge_conclusion`** read the whole commit against HEAD before looking for a merge. That
+  read spent the budget, the `rev-list <theirs> --not --remotes` check timed out inside `try_git`,
+  the merge was taken for none, and the gate blocked on 164 findings in the release's own files
+  (80 `test-skipped`, 7 `secret`, 77 `test-deleted`) with no error. The merge is now looked at
+  first (a timeout there is raised), and the read against HEAD leaves out each file only the other
+  side changed that the commit records exactly as the other side has it: the existing two-sided rule
+  dropped every finding in such a file anyway, so the verdict is unchanged — the unpatched code,
+  given unlimited time, also ends at 0 findings on v1.0.3 (after 56 s), and both give identical
+  findings on a synthetic merge with resolution edits, deletions, renames and Makefile includes.
+- **`detector.scan_range`** with a verified release (`exclude`) left only the per-commit scan out;
+  the final diff still read every file the release brought and blocked on 165 findings (the 164
+  plus the release's deletion of `website/package.json`, as `check-changed`). The final diff and
+  the default checks now skip each path the release changed since it parted from the push's base
+  **and** that the pushed commit keeps exactly as the release published it
+  (`_published_unchanged`; gone on both sides counts). Still
+  read in full: a file the resolution or the fork changed on top of the release, a fork-only file (a
+  fork test the merge deletes stays `test-deleted`), a file the merge turned back to the common past
+  (a fork's un-skip undone stays `test-skipped`), a rename unless both of its sides qualify, the
+  history of every commit outside the release, the commit messages and the configured check. The
+  same exclusion now also covers a push of a branch that follows the base branch
+  (`_follows_the_base_report`), which 0002 had left out.
+
+Result, `gate_command` on the v1.0.3 merge with the series applied to a copy of the installed
+plugin: `git commit` (also `-F`, `-a`) about 5 s, 0 blockers; `git push origin HEAD:main` (also
+`<branch>:main`, `--dry-run`, bare) about 7.5 s, 0 blockers — against 18.0 s and 164 blockers before.
+Foreman's own suite at the pin (`test_detector`, `test_gate`, `test_sarif_gate`, `test_sarif`,
+`test_pipeline`, `test_board`, `test_review`: 431 tests) fails the same two `test_board.Use` tests
+with and without the series.
+
+## Still not true
+
+- The push exclusion needs `git ls-remote` of the pinned upstream. Offline nothing is excluded: the
+  v1.0.3 push then blocks on 167 findings of the release's own (about 15 s, close to the budget, so a
+  loaded machine may report "could not inspect" instead). Push it once the network is back.
+- An upstream marker inside a file the fork also changed still blocks the push: the push reads such a
+  file whole, and only the commit gate applies the two-sided rule. None in v1.0.3.
+- Applying changes nothing in a running process: the gateway and `hermes-desktop-serve` keep the old
+  module until they restart.
 
 A patch stops applying when the catalog pin moves; at that point re-check the upstream file and
-either rebase the patch or drop it if the fix landed upstream. After applying, the running gateway
-keeps the old module until it restarts (`hermes update` or the next boot).
+either rebase the patch or drop it if the fix landed upstream.

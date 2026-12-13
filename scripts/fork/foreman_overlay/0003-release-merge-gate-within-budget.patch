@@ -1,0 +1,397 @@
+--- a/foreman/detector.py
++++ b/foreman/detector.py
+@@ -1120,17 +1120,21 @@
+     return expand(top, 0, {mk}), named
+ 
+ 
+-def _makefile_changes(p: str, contents: Callable[[str], tuple], changed: Iterable[str], folders: set) -> list:
++def _makefile_changes(p: str, contents: Callable[[str], tuple], changed: Iterable[str], folders: set,
++                      at_base: Optional[Callable[[str], bool]] = None) -> list:
+     """What the change to ``p`` alone does to make's test entry points (every other file as at the base, so a
+     finding is this file's), reading each Makefile with what it includes: a Makefile itself (its include lines
+     count too); a file a Makefile of the folders above includes (nearest first); a new Makefile make reads before
+     the one the base had in its folder (which then stops being read). ``folders`` counts the folders looked at in
+-    this call (``_MAKE_FOLDERS``): past it, only the root's and ``p``'s own folder's Makefiles."""
++    this call (``_MAKE_FOLDERS``): past it, only the root's and ``p``'s own folder's Makefiles. ``at_base(path)``,
++    when given, is False for a path the base does not have: that Makefile is passed over unread, and ``p`` itself
++    is read only when it is a Makefile or a Makefile around it is there (reading every changed file and probing
++    every folder first took 15,071 `git` calls and 43 s on a release merge of 4,951 files; 14 calls this way)."""
+     folder, name = posixpath.split(p)
+-    old, new = contents(p)
+     base = lambda path: contents(path)[0]
+-    only_p = lambda path: new if path == p else contents(path)[0]
++    only_p = lambda path: contents(p)[1] if path == p else contents(path)[0]
+     if MAKEFILE.search(p):
++        old, new = contents(p)
+         before = _make_text(p, base, changed)
+         changes = default_check_changes(p, before, _make_text(p, only_p, changed))
+         old_inc, new_inc = _make_includes(old, folder), _make_includes(new, folder)
+@@ -1156,7 +1160,7 @@
+             folders.add(here)
+         for mk_name in MAKEFILE_NAMES:
+             mk = posixpath.join(here, mk_name) if here else mk_name
+-            if contents(mk)[0] is None:
++            if (at_base is not None and not at_base(mk)) or contents(mk)[0] is None:
+                 continue
+             reads = [_make_expand(mk, side, changed) for side in (base, only_p)]
+             if not any(_glob_match(p, inc) for _text, named in reads for inc in named):
+@@ -1167,10 +1171,12 @@
+ 
+ 
+ def default_check_findings(paths: Iterable[str], contents: Callable[[str], tuple], allowed_paths: Iterable[str] = (),
+-                           version_of: Optional[Callable[[str], str]] = None, skip: Iterable[str] = ()) -> list:
++                           version_of: Optional[Callable[[str], str]] = None, skip: Iterable[str] = (),
++                           at_base: Optional[Callable[[str], bool]] = None) -> list:
+     """``check-changed`` findings for :func:`default_check_changes`, one per file; ``skip`` are files already
+-    reported by the configured check. Also for a file a Makefile includes and a new Makefile that shadows the
+-    base's (``_makefile_changes``)."""
++    reported by the configured check, or that the caller has shown need no reading (they still count among the
++    changed files a Makefile's pattern matches). Also for a file a Makefile includes and a new Makefile that shadows
++    the base's (``_makefile_changes``, which ``at_base`` spares the reads of paths the base does not have)."""
+     allowed_paths, skip, out = set(allowed_paths or ()), set(skip or ()), []
+     read, seen = contents, {}
+ 
+@@ -1186,7 +1192,7 @@
+         if p.rsplit("/", 1)[-1] == "package.json" or TOX_INI.search(p):
+             changes = default_check_changes(p, *contents(p))
+         else:  # a Makefile, read with what it includes, or a file one includes
+-            changes = _makefile_changes(p, contents, changed, folders)
++            changes = _makefile_changes(p, contents, changed, folders, at_base)
+         if changes:
+             out.append(finding("check-changed", p, 0, "changes " + ", ".join(changes), allowed=p in allowed_paths,
+                                version=version_of(p) if version_of else ""))
+@@ -1523,8 +1529,22 @@
+     return value if isinstance(value, str) and value.strip() else None
+ 
+ 
++def _paths_at(repo: Repo, rev: str) -> Optional[set]:
++    """Every path ``rev`` has, folders included, from one ``git ls-tree``; None when git cannot list it (the caller
++    then reads each path, as before). Out of time is raised, never taken for an empty tree."""
++    try:
++        listing = repo.git("ls-tree", "-r", "-t", "-z", "--name-only", rev)
++    except GitTimeout:
++        raise
++    except GitError:
++        return None
++    return {p for p in listing.split("\0") if p}
++
++
+ def _check_findings(repo: Repo, base_rev: Optional[str], check: Optional[str], paths, allowed_paths,
+-                    new_text: Callable[[str], Optional[str]], version_of: Callable[[str], str]) -> list:
++                    new_text: Callable[[str], Optional[str]], version_of: Callable[[str], str], skip=()) -> list:
++    """The check findings of a change; ``skip`` are changed files the caller has shown need no reading (the default
++    checks pass over them; the configured check and the reports it protects never do)."""
+     if not base_rev:
+         return []
+     is_file = repo.is_file_at(base_rev)
+@@ -1532,12 +1552,23 @@
+     # A report the base's configuration points to is part of the gate: editing it (adding a suppression) is rigging.
+     reports = [p for p in _config_sarif_paths(config_at(repo, base_rev)) if p not in protected and is_file(p)]
+     protected += reports
+-    contents = lambda p: (repo.show(base_rev, p), new_text(p))
++
++    def contents(p):
++        # `repo.show` answers None both for a file the base lacks and for a read cut off by the time budget, so a read
++        # that ends past the deadline ends the scan instead of reading as "no such file" (a gate past its budget
++        # reported a partial verdict that way).
++        pair = repo.show(base_rev, p), new_text(p)
++        _check_deadline(repo.deadline, "the files the check runs")
++        return pair
++
+     found = []
+     if check or protected:
+         found = check_changed(check, paths, is_file, allowed_paths, protected, contents=contents,
+                               version_of=version_of, labels={p: "SARIF report that gates the change" for p in reports})
+-    return found + default_check_findings(paths, contents, allowed_paths, version_of, skip={f.file for f in found})
++    listed = _paths_at(repo, base_rev)
++    return found + default_check_findings(paths, contents, allowed_paths, version_of,
++                                          skip={f.file for f in found} | set(skip or ()),
++                                          at_base=None if listed is None else listed.__contains__)
+ 
+ 
+ # ─── SARIF sources ───────────────────────────────────────────────────────────
+@@ -1711,6 +1742,83 @@
+         return None
+ 
+ 
++# ─── Files a caller has shown need no reading ───────────────────────────────
++
++_PART_START = re.compile(r"(?m)^diff --git ")
++_PART_NAMES = (("rename from ", ""), ("rename to ", ""), ("copy from ", ""), ("copy to ", ""), ("--- ", "a/"),
++               ("+++ ", "b/"))
++
++
++def _names_z(listing: str) -> set:
++    return {p for p in listing.split("\0") if p}
++
++
++def _whole_renames(skip, name_status: str) -> set:
++    """``skip`` without either side of a rename (or copy) whose other side it lacks: a move is read whole or not at
++    all, so a file never reads as added or deleted because its partner was left out."""
++    skip = set(skip or ())
++    if not skip:
++        return skip
++    for row in name_status.splitlines():
++        parts = [unquote_path(p) for p in row.split("\t")]
++        if len(parts) >= 3 and parts[0].startswith(("R", "C")) and not (parts[1] in skip and parts[2] in skip):
++            skip.discard(parts[1])
++            skip.discard(parts[2])
++    return skip
++
++
++def _part_names(part: str) -> set:
++    """The paths one file's part of a git diff names: its header's, a rename's or copy's two sides, its ---/+++
++    lines (read up to its first hunk)."""
++    names, pos = set(), part.find("\n") + 1
++    same = _same_header_path(part[len("diff --git "):pos - 1 if pos else len(part)])
++    if same is not None:
++        names.add(same)
++    while 0 < pos < len(part):
++        end = part.find("\n", pos)
++        text = part[pos:end if end >= 0 else len(part)]
++        if text.startswith("@@"):
++            break
++        for prefix, side in _PART_NAMES:
++            if text.startswith(prefix):
++                path = unquote_path(text[len(prefix):])
++                if path != "/dev/null":
++                    names.add(path[len(side):] if side and path.startswith(side) else path)
++        pos = end + 1 if end >= 0 else len(part)
++    return names
++
++
++def _without_paths(diff: str, skip) -> str:
++    """``diff`` without the part of each file in ``skip``. A part goes only when every path it names is in ``skip``;
++    a part whose path cannot be read stays."""
++    if not skip or not diff:
++        return diff
++    starts = [m.start() for m in _PART_START.finditer(diff)] + [len(diff)]
++    kept = [diff[:starts[0]]]
++    for start, end in zip(starts, starts[1:]):
++        names = _part_names(diff[start:end])
++        if not names or not names <= skip:
++            kept.append(diff[start:end])
++    return "".join(kept)
++
++
++def _published_unchanged(repo: Repo, base: str, head: str, releases) -> set:
++    """Paths whose whole change from ``base`` to ``head`` is an already-published release's own: the release changed
++    them since it parted from ``base`` (their single merge base), and ``head`` has them exactly as the release does
++    (both without them counts). Never in it: a path the release left alone (the fork's own change, or one the merge
++    turned back to the common past), one ``head`` has otherwise than the release (a resolution, the fork's edit on
++    top), and every path of a release that parted from ``base`` more than once."""
++    owned = set()
++    for release in releases:
++        parted = (repo.try_git("merge-base", "--all", base, release) or "").split()
++        if len(parted) != 1:
++            continue
++        theirs = _names_z(repo.git("diff", "--no-renames", "--name-only", "-z", parted[0], release))
++        if theirs:
++            owned |= theirs - _names_z(repo.git("diff", "--no-renames", "--name-only", "-z", release, head))
++    return owned
++
++
+ def scan_range(repo: Repo, base: Optional[str], head: str = "HEAD", check: Optional[str] = None,
+                extra_messages: str = "", scope: str = "range", base_label: Optional[str] = None,
+                sarif=(), sarif_threshold: Optional[float] = None, sarif_scope: Optional[str] = None,
+@@ -1720,16 +1828,21 @@
+     .foreman.json ``sarif`` key, plus the explicit ``sarif`` paths) add their blockers and notes; with
+     ``sarif_at_head`` a configured report is read as committed in ``head`` (a pull request that is not checked out).
+     ``exclude`` are commits whose whole history is already public by someone else's hand (the caller has verified that
+-    against the publisher); only the per-commit and binary re-read passes skip what is reachable from them. The final
+-    diff, the messages and every other rule still cover the whole range."""
++    against the publisher); the per-commit and binary re-read passes skip what is reachable from them, and the final
++    diff and the default checks skip each file an excluded release changed that ``head`` keeps exactly as it was
++    published (``_published_unchanged``). The messages, the configured check, every other file and every other rule
++    still cover the whole range."""
+     rev_range = "%s..%s" % (base, head) if base else head
+     diff_from = base or repo.empty_tree
+     name_status = repo.git("diff", "--name-status", "-M", *_DIFF_OPTS, diff_from, head)
+     paths, deleted, renamed = paths_from_name_status(name_status)
++    # A release merge brings thousands of the release's own files: read again here, every skip marker and fixture
++    # in them blocked the push as if the fork had written it, and the reading alone ran past the hook's budget.
++    owned = _whole_renames(_published_unchanged(repo, base, head, exclude) if base and exclude else (), name_status)
+     messages = repo.git("log", "--format=%B", rev_range) + "\n" + (extra_messages or "")
+     allowed_paths = allowed_paths_in(messages)
+     version_of = _versions(repo, rev=head)
+-    diff = repo.git("diff", "-M", *_DIFF_OPTS, diff_from, head)
++    diff = _without_paths(repo.git("diff", "-M", *_DIFF_OPTS, diff_from, head), owned)
+     # Merge commits are not history-scanned: the combined diff (--cc) lists lines a merge merely inherits from one parent
+     # (a vendor merge flagged 8 fixtures nobody touched), while every line a merge puts in the tree is covered by the
+     # final diff above, and every transient line lives in a non-merge commit, scanned here. `exclude` skips the commits
+@@ -1740,11 +1853,13 @@
+     hidden = sorted({p for p, _line in _binary_entries(history) if p and not _BINARY_PATTERN.search(p)})
+     if hidden:
+         history += "\n" + repo.git("log", "-p", "--cc", *_SCAN_OPTS, "--format=", rev_range, *excluded, "--", *hidden)
+-    findings = detect(diff + _shown_as_binary_reread(repo, diff, diff_from, head), deleted,
+-                      history=history, renamed=renamed, allowed_paths=allowed_paths, new_files=added_from_name_status(name_status),
+-                      version_of=version_of, deadline=repo.deadline)
++    findings = detect(diff + _shown_as_binary_reread(repo, diff, diff_from, head),
++                      [p for p in deleted if p not in owned], history=history,
++                      renamed=[r for r in renamed if not set(r) <= owned], allowed_paths=allowed_paths,
++                      new_files=added_from_name_status(name_status), version_of=version_of, deadline=repo.deadline)
+     check = check_command_at(repo, base, check)
+-    findings += _check_findings(repo, base, check, paths, allowed_paths, lambda p: repo.show(head, p), version_of)
++    findings += _check_findings(repo, base, check, paths, allowed_paths, lambda p: repo.show(head, p), version_of,
++                                skip=owned)
+     reports = {os.path.normcase(os.path.abspath(p)) for p in _sarif_paths(repo, base, sarif)}
+     blockers, notes, errors = sarif_findings(repo, base, sarif, sarif_threshold, _head_change_time(repo, head, reports),
+                                              sarif_scope, paths, STALE_MARGIN_RANGE,
+@@ -1781,34 +1896,38 @@
+ def scan_worktree(repo: Repo, staged_only: bool = False, include_untracked: bool = True, check: Optional[str] = None,
+                   extra_messages: str = "", scope: str = "worktree", sarif=(),
+                   sarif_threshold: Optional[float] = None, sarif_scope: Optional[str] = None,
+-                  against: str = "HEAD") -> Report:
++                  against: str = "HEAD", skip=()) -> Report:
+     """The uncommitted changes against HEAD: staged and unstaged (or only staged), plus untracked files. ``against``
+     reads them against another commit instead (the other side of a merge that is being concluded); the check
+-    command and the SARIF reports are then that commit's too."""
++    command and the SARIF reports are then that commit's too. ``skip`` are tracked paths the caller has shown need no
++    reading (a merge's: the gate's ``_merge_conclusion``): left out of the diff, the deletions, the moves and the
++    default checks, a rename only with both of its sides."""
+     has_head = repo.has_head()
+     base = against if has_head else repo.empty_tree
+     cached = ("--cached",) if staged_only else ()
+     name_status = repo.git("diff", "--name-status", "-M", *cached, *_DIFF_OPTS, base)
+     paths, deleted, renamed = paths_from_name_status(name_status)
+     new_files = added_from_name_status(name_status)
+-    diff = repo.git("diff", "-M", *cached, *_DIFF_OPTS, base)
++    skip = _whole_renames(skip, name_status)
++    diff = _without_paths(repo.git("diff", "-M", *cached, *_DIFF_OPTS, base), skip)
+     diff += _shown_as_binary_reread(repo, diff, *cached, base)
+     if include_untracked and not staged_only:
+         extra, files = _untracked_diff(repo)
+         diff += "\n" + extra
+         paths += files
+         new_files += files
++        skip -= set(files)  # read from the disk, never skipped
+     allowed_paths = allowed_paths_in(extra_messages)
+     version_of = _versions(repo, staged=staged_only)
+-    findings = detect(diff, deleted, renamed=renamed, allowed_paths=allowed_paths, new_files=new_files,
+-                      version_of=version_of, deadline=repo.deadline)
++    findings = detect(diff, [p for p in deleted if p not in skip], renamed=[r for r in renamed if not set(r) <= skip],
++                      allowed_paths=allowed_paths, new_files=new_files, version_of=version_of, deadline=repo.deadline)
+     head_rev = against if has_head else None
+     check = check_command_at(repo, head_rev, check)
+     if staged_only:
+         new_text = lambda p: repo.try_git("show", ":" + p)
+     else:
+         new_text = lambda p: _read_text(os.path.join(repo.root, *p.split("/")))
+-    findings += _check_findings(repo, head_rev, check, paths, allowed_paths, new_text, version_of)
++    findings += _check_findings(repo, head_rev, check, paths, allowed_paths, new_text, version_of, skip=skip)
+     # Stale means code changed after the scan: the newest changed file (the reports themselves do not count: an
+     # untracked report is not a change it gates) against the report's mtime.
+     newest = None
+--- a/foreman/gate.py
++++ b/foreman/gate.py
+@@ -995,10 +995,13 @@
+         if act.kind == "commit":
+             staged_only, untracked = _commit_scope(act)
+ 
+-            def scan(against="HEAD"):
++            def scan(against="HEAD", skip=()):
+                 return detector.scan_worktree(repo, staged_only=staged_only, include_untracked=untracked,
+-                                              extra_messages=_commit_message(act), scope="commit", against=against)
+-            report = _merge_conclusion(repo, scan(), scan)
++                                              extra_messages=_commit_message(act), scope="commit", against=against,
++                                              skip=skip)
++            # The merge is looked at before anything is read: reading a release merge against HEAD first spent the
++            # whole budget, and the merge was then taken for none (see _merge_conclusion).
++            report = _merge_conclusion(repo, None, scan, staged_only=staged_only, untracked=untracked)
+         elif act.kind == "push":
+             report = _push_report(repo, act, out)
+         elif act.kind == "pr-create":
+@@ -1029,8 +1032,32 @@
+     return repo.try_git("rev-parse", "--verify", "-q", heads[0] + "^{commit}")
+ 
+ 
+-def _merge_conclusion(repo: Repo, report, scan: Callable):
+-    """``report`` (the commit's change against HEAD) for a commit that concludes a merge: what the resolution does.
++def _git_or_none(repo: Repo, *args: str) -> Optional[str]:
++    """``repo.try_git``, except that the end of the time budget is raised: out of time is not git's answer."""
++    try:
++        return repo.git(*args).strip()
++    except detector.GitTimeout:
++        raise
++    except GitError:
++        return None
++
++
++def _untouched_theirs(repo: Repo, parted: str, theirs: str, staged_only: bool, untracked: bool) -> set:
++    """Files only ``theirs`` changed since the two sides parted that the commit records exactly as ``theirs`` has them
++    (both without them counts); raw names, as the scan reads them. Empty when untracked files come into the commit:
++    those are read from the disk, outside what git compares here."""
++    if untracked:
++        return set()
++
++    def names(*args):
++        return {p for p in repo.git("diff", "--no-renames", "--name-only", "-z", *args).split("\0") if p}
++
++    return names(parted, theirs) - names(parted, "HEAD") - names(*(("--cached",) if staged_only else ()), theirs)
++
++
++def _merge_conclusion(repo: Repo, report, scan: Callable, staged_only: bool = True, untracked: bool = False):
++    """``report`` (the commit's change against HEAD; None: read here by ``scan()``, once the merge is known) for a
++    commit that concludes a merge: what the resolution does.
+ 
+     Read against HEAD alone, the commit that concludes a merge is everything the other side brings: once the base
+     branch is merged into a branch and the merge stops on a conflict, someone else's change to a test reads as this
+@@ -1044,13 +1071,19 @@
+ 
+     Only when a remote already has what comes in: a local branch can carry a rig made where the gate did not see
+     it, and a merge must not be the way to bring that in unread. Anything else (no merge, an octopus, sides with
+-    no common commit) is read against HEAD as before."""
++    no common commit) is read against HEAD as before.
++
++    A file only the other side changed, which the commit records exactly as the other side has it, is left out of the
++    read against HEAD: the read against the other side has nothing there, so the rule above would drop every finding
++    it gave, and a release merge brings thousands of such files. Running out of time while the merge is confirmed is
++    an error, never the unfiltered read against HEAD (a release merge once blocked on 164 of the release's own lines
++    that way)."""
+     theirs = _merging(repo)
+-    if not theirs or repo.try_git("rev-list", "-1", theirs, "--not", "--remotes") != "":
+-        return report
+-    parted = repo.try_git("merge-base", "HEAD", theirs)
++    if not theirs or _git_or_none(repo, "rev-list", "-1", theirs, "--not", "--remotes") != "":
++        return report if report is not None else scan()
++    parted = _git_or_none(repo, "merge-base", "HEAD", theirs)
+     if not parted:
+-        return report
++        return report if report is not None else scan()
+ 
+     def changed(side):
+         return set(repo.git("diff", "--no-renames", "--name-only", parted, side).splitlines())
+@@ -1059,6 +1092,8 @@
+         return f.rule, f.file, f.line, f.message
+ 
+     their_files, our_files = changed(theirs), changed("HEAD")
++    if report is None:
++        report = scan("HEAD", skip=_untouched_theirs(repo, parted, theirs, staged_only, untracked))
+     other = scan(theirs)
+     against_ours, against_theirs = {key(f) for f in report.findings}, {key(f) for f in other.findings}
+     report.findings = ([f for f in report.findings if f.file not in their_files or key(f) in against_theirs]
+@@ -1200,8 +1235,9 @@
+ 
+ def _release_exclusion_note(tags: list) -> str:
+     return ("Foreman: the history reachable from upstream release %s is already public (the tag lists the same commit "
+-            "at %s), so the per-commit secret scan skipped it; the final diff, the commit messages and every other rule "
+-            "still cover the whole push." % (", ".join(tags), UPSTREAM_RELEASE_URL))
++            "at %s), so the per-commit secret scan skipped it, and the final diff skipped each file that release "
++            "changed and this push keeps exactly as it was published; every other file, the commit messages and every "
++            "other rule still cover the whole push." % (", ".join(tags), UPSTREAM_RELEASE_URL))
+ 
+ 
+ def _push_report(repo: Repo, act: Action, out: Outcome):
+@@ -1428,7 +1464,11 @@
+         return _published_push_report(repo, head, tip, "%s/%s" % (remote, dst))
+     if forced:
+         return None
+-    return detector.scan_range(repo, fork, head, scope="push", base_label=label)
++    exclude, tags = _verified_upstream_release_commits(repo, head)
++    report = detector.scan_range(repo, fork, head, scope="push", base_label=label, exclude=tuple(exclude))
++    if exclude:
++        report.notes.append(_release_exclusion_note(tags))
++    return report
+ 
+ 
+ def _published_push_report(repo: Repo, head: str, tip: str, tip_label: str = ""):

@@ -19,6 +19,40 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-13 — Foreman decides a release merge inside its hook budget
+
+- **Symptom**: `git commit` of the staged v1.0.3 merge (4,951 files) was refused after 18 s with 164 findings
+  (80 `test-skipped`, 7 `secret`, 77 `test-deleted`), every one in upstream's own files, and nothing said the gate
+  had run out of time. A push of the same merge was refused the same way (165 findings: the 164 plus upstream's
+  deletion of `website/package.json`, as `check-changed`).
+- **Cause**: three leaks of the hook budget in the installed plugin. `detector._makefile_changes` read both sides of
+  every changed file (15,071 `git` calls, 43 s) before knowing whether a Makefile was in play.
+  `gate._merge_conclusion` read the whole commit against HEAD before looking for a merge, so the
+  `rev-list <theirs> --not --remotes` check timed out inside `try_git`, the merge was taken for none, and the
+  unfiltered findings came back. `detector.scan_range` with a verified release left only the per-commit scan out and
+  still diffed every file the release brought.
+- **Fix**: overlay patches `0002` and `0003` in `scripts/fork/foreman_overlay/`. `0002` is the push-gate overlay the
+  installed plugin has carried since the v0.23.6 merge (verified upstream release commits leave the per-commit
+  secret scan; merge commits are not history-scanned), which had only ever lived in that merge's worktree; hunks
+  unchanged, rebased onto `0001`. `0003` lists the base once and reads a file only when a Makefile is in play, looks at
+  the merge first (a timeout there is raised, never a partial verdict), and skips a path only when the release changed
+  it **and** the pushed commit keeps it exactly as the release published it. Still read in full: files the resolution
+  or the fork changed, fork-only files (a fork test the merge deletes stays `test-deleted`), a fork un-skip the merge
+  undoes, renames unless both sides qualify, the history of every commit outside the release, commit messages and the
+  configured check. A check-file read that ends past the deadline now raises instead of reading as "no such file".
+  `apply.sh` checks the series last patch first, applies with no fuzz and has `--dry-run`.
+- **Evidence**: on the staged merge `_check_findings` went from 43.3 s / 15,071 git calls to 0.09 s / 14 with the same
+  finding; the commit gate from 18.05 s / 164 blockers to ~5.1 s / 0; the push gate on a replica of the merge commit
+  from 18.03 s / 164 to ~7.5 s / 0, with the release verified against GitHub. The unpatched code, given unlimited
+  time, also ends at 0 findings on v1.0.3 (after 56 s), and both give identical findings on a synthetic merge with
+  resolution edits, deletions, renames and Makefile includes. Foreman's own suite at the pin: the same 2
+  `test_board.Use` failures on the pin, the installed copy and the patched copy, nothing new.
+- **Still not true**: the plugin is a catalog install, so a reinstall replaces the directory and `apply.sh` must be re-run.
+  A running gateway or `hermes-desktop-serve` keeps the old modules until it restarts (the gateway restart that loaded
+  `0003` is what let this commit pass). The push exclusion needs GitHub reachable to verify the release tag: offline, a
+  push of the merge blocks on ~167 findings in about 15 s, close to the budget. An upstream skip marker in a file the
+  fork also changed would still block a push; v1.0.3 has none.
+
 ### 2026-12-13 — synced fork onto upstream v1.0.3
 
 - **Symptom**: the fork was anchored on `v1.0.0` (`2e0157dd930`), 3,289 commits behind `v1.0.3`
