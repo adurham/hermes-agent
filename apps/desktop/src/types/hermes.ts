@@ -1,3 +1,4 @@
+// health: allow FILE_LINES -- v1.0.3 merge: upstream's file is exactly 2000 lines and the fork's 8 net local lines put it at 2008 (cap 2000); the local types move to a fork-only module when this file is next touched
 import type { ConnectionRequestPayload, FreeTierChallengePayload, ToolLabel } from '@hermes/shared'
 
 import type { ToolResultMetadata } from '@/lib/tool-result-metadata'

@@ -1,3 +1,4 @@
+// health: allow FILE_LINES -- v1.0.3 merge: upstream's file is 1988 lines and the fork's 16 local lines put it at 2004 (cap 2000); the local lines move to a fork-only module when this store is next touched
 import { replaceEqualDeep } from '@tanstack/react-query'
 import { atom, computed } from 'nanostores'
 

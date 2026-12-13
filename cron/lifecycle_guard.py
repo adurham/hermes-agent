@@ -1454,6 +1454,7 @@ def _scan_written_bodies(
     return len(bodies) > 1 and recurse("".join(bodies), cwd, executed)
 
 
+# health: allow CC -- v1.0.3 merge: the union of the fork's branches and upstream's changes is CC 23 (22 on main); split into phases when this guard next changes
 def _contains_unsafe_gateway_action(
     command: str, *, cwd: Optional[str], depth: int, visited: set[Path], budget: _LifecycleScanBudget,
     read_remote_script: Optional[_ReadRemoteScriptFn] = None, executed: bool = True,

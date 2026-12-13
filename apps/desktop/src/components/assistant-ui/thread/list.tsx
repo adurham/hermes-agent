@@ -1,3 +1,4 @@
+// health: allow FILE_LINES -- v1.0.3 merge: upstream's settle rework (HADESK-620) plus the fork's 149 local lines put this at 2147 (2084 on main); the local lines move out when the thread list is next split
 import { ThreadPrimitive, useAuiEvent, useAuiState } from '@assistant-ui/react'
 import { useStore } from '@nanostores/react'
 import { atom } from 'nanostores'

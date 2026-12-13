@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- v1.0.3 merge: upstream's file is exactly 2000 lines and the fork's 14 local lines put it at 2014 (cap 2000); the local lines move to a fork-only module when this file is next touched
 """Process/completion/update notifications, media delivery and async-delegation delivery for GatewayRunner.
 
 Split out of ``gateway/run.py``; bound onto ``GatewayRunner`` via the MRO.
