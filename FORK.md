@@ -45,6 +45,10 @@ what is still not true.
   `src/app/chat/sidebar` suite (118 files, 1159 tests) still green; renderer + electron `tsc --noEmit` clean on the
   touched files (the four `bootstrap-installer` TS2307s are pre-existing on a tree without that package's deps);
   oxlint clean; `python scripts/check --only health` 0 blocking.
+- **Plugin pills**: the plugin destinations' rows carried their own size and a flex-start pin
+  (`inline-size: max(rail, native) - 2.5rem`), so once the rail painted wider than the configured number
+  they sat left of the core pills. They now inherit the core rule (40px pill, centred), which lands them on
+  the same axis at 74 and 80.
 - **Traffic-light ink**: macOS draws each button's circle 0.75pt inside its 12pt frame, so symmetric
   *frames* still read lopsided (8.75 left / 7.25 right on the live window). Seat and reserve both compensate
   for the inset; the visible cluster now measures 7.75pt from the window edge and 8.25pt from the divider,
