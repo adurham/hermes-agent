@@ -15,8 +15,10 @@
 import { Codecs, persistentAtom } from '@/lib/persisted'
 import { setChatFontFamilyFromConfig } from '@/themes/chat-font'
 
-/** Upstream's 80px strip: what the rail keeps when the config says nothing usable. */
-export const NAV_RAIL_DEFAULT_WIDTH = 80
+/** The fork's 64px strip (config_defaults.py ships the same number): what the rail keeps when the
+ *  config says nothing. Upstream's 80px, centred on the lights with 20px either side, is one
+ *  `hermes config set desktop.nav_rail_width 80` away. */
+export const NAV_RAIL_DEFAULT_WIDTH = 64
 /** 58px of macOS traffic lights plus a 2px margin either side; below this the lights spill off
  *  the rail and onto the panel beside it. */
 export const NAV_RAIL_MIN_WIDTH = 62

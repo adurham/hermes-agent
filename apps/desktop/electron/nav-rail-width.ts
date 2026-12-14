@@ -7,8 +7,9 @@
 // shape as desktop-ssh-budgets.ts: two-space-indented under a top-level `desktop:`), because a
 // packaged app opened from the Dock never sees `hermes desktop`'s argv or its env bridge.
 
-/** Upstream's 80px strip, centred on a 58px traffic-light cluster seated at x = 11. */
-export const NAV_RAIL_DEFAULT_WIDTH = 80
+/** The fork's 64px strip (config_defaults.py ships the same number). Upstream's 80px keeps the
+ *  58px cluster at x = 11; a fork install with no key must seat the lights for 64 instead. */
+export const NAV_RAIL_DEFAULT_WIDTH = 64
 /** 58px of lights plus 2px either side; narrower than this and a light hangs over the panel. */
 export const NAV_RAIL_MIN_WIDTH = 62
 /** Past this the strip stops being an icon rail; the expanded sidebar is the wide form. */

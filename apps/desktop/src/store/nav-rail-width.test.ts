@@ -19,13 +19,13 @@ beforeEach(() => {
 })
 
 describe('clampNavRailWidth', () => {
-  it('keeps an unset or unusable value at upstream’s 80px strip', () => {
-    expect(clampNavRailWidth(undefined)).toBe(80)
-    expect(clampNavRailWidth(null)).toBe(80)
-    expect(clampNavRailWidth('')).toBe(80)
-    expect(clampNavRailWidth('wide')).toBe(80)
-    expect(clampNavRailWidth(Number.NaN)).toBe(80)
-    expect(clampNavRailWidth({ px: 64 })).toBe(80)
+  it('keeps an unset or unusable value at the fork’s 64px strip', () => {
+    expect(clampNavRailWidth(undefined)).toBe(64)
+    expect(clampNavRailWidth(null)).toBe(64)
+    expect(clampNavRailWidth('')).toBe(64)
+    expect(clampNavRailWidth('wide')).toBe(64)
+    expect(clampNavRailWidth(Number.NaN)).toBe(64)
+    expect(clampNavRailWidth({ px: 64 })).toBe(64)
   })
 
   it('takes a whole pixel width from the config, number or string', () => {

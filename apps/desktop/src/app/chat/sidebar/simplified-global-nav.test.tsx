@@ -22,6 +22,7 @@ import {
 } from '@/store/global-nav'
 import { $inboxAvailable, $inboxUnreadCount } from '@/store/inbox'
 import { $sidebarOpen, setSidebarOpen } from '@/store/layout'
+import { NAV_RAIL_DEFAULT_WIDTH } from '@/store/nav-rail-width'
 import { $selectedStoredSessionId } from '@/store/session'
 import {
   $updateApply,
@@ -179,7 +180,7 @@ it('keeps the Settings rail row a plain navigation control, never a popover (HAD
   expect(screen.queryByRole('menu')).toBeNull()
 })
 
-it('collapses to 80px and expands back to remembered width via `[` shortcut (HADESK-265)', () => {
+it('collapses to the icon strip and expands back to remembered width via `[` shortcut (HADESK-265)', () => {
   document.documentElement.setAttribute('data-renderer-animations-paused', 'true')
   mount('/')
   const nav = screen.getByRole('navigation')
@@ -188,7 +189,7 @@ it('collapses to 80px and expands back to remembered width via `[` shortcut (HAD
 
   fireEvent.keyDown(window, { key: '[' })
   expect(nav.getAttribute('data-collapsed')).toBe('true')
-  expect(nav.style.width).toBe('80px')
+  expect(nav.style.width).toBe(`${NAV_RAIL_DEFAULT_WIDTH}px`)
 
   fireEvent.keyDown(window, { key: '[' })
   expect(nav.getAttribute('data-collapsed')).toBe('false')
@@ -206,7 +207,7 @@ it('toggles the rail from the wing badge, which names and announces its state', 
 
   fireEvent.click(badge)
   expect(nav.getAttribute('data-collapsed')).toBe('true')
-  expect(nav.style.width).toBe('80px')
+  expect(nav.style.width).toBe(`${NAV_RAIL_DEFAULT_WIDTH}px`)
   expect(screen.getByRole('button', { name: 'Expand sidebar' }).getAttribute('aria-expanded')).toBe('false')
 
   fireEvent.click(screen.getByRole('button', { name: 'Expand sidebar' }))
@@ -220,7 +221,7 @@ it('collapses and expands in one layout pass instead of animating the painted wi
   const nav = screen.getByRole('navigation')
 
   fireEvent.click(screen.getByRole('button', { name: 'Collapse sidebar' }))
-  expect(nav.style.width).toBe('80px')
+  expect(nav.style.width).toBe(`${NAV_RAIL_DEFAULT_WIDTH}px`)
   expect($globalNavDragWidth.get()).toBeNull()
 
   fireEvent.click(screen.getByRole('button', { name: 'Expand sidebar' }))
@@ -703,7 +704,7 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
 
     fireEvent.focus(handle)
     expect(handle.getAttribute('aria-valuetext')).toBe('Expanded, 200 pixels wide')
-    expect(handle.getAttribute('aria-valuemin')).toBe('80')
+    expect(handle.getAttribute('aria-valuemin')).toBe(String(NAV_RAIL_DEFAULT_WIDTH))
     expect(handle.getAttribute('aria-valuemax')).toBe('240')
     expect(handle.getAttribute('aria-controls')).toBe(nav.id)
     expect(handle.getAttribute('aria-orientation')).toBe('vertical')
@@ -716,7 +717,7 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
     expect(nav.style.width).toBe('200px')
 
     fireEvent.keyDown(handle, { key: 'ArrowLeft' })
-    expect(nav.style.width).toBe('80px')
+    expect(nav.style.width).toBe(`${NAV_RAIL_DEFAULT_WIDTH}px`)
     expect(handle.getAttribute('aria-label')).toBe('Expand sidebar')
     expect(handle.getAttribute('aria-valuetext')).toBe('Collapsed')
 
@@ -724,7 +725,7 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
     expect(nav.style.width).toBe('200px')
 
     fireEvent.keyDown(handle, { key: ' ' })
-    expect(nav.style.width).toBe('80px')
+    expect(nav.style.width).toBe(`${NAV_RAIL_DEFAULT_WIDTH}px`)
 
     fireEvent.keyDown(handle, { key: 'ArrowRight' })
     expect(nav.style.width).toBe('200px')
@@ -736,7 +737,7 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
     const nav = screen.getByRole('navigation')
     const handle = startDrag()
     fireEvent.pointerUp(handle)
-    expect(nav.style.width).toBe('80px')
+    expect(nav.style.width).toBe(`${NAV_RAIL_DEFAULT_WIDTH}px`)
     expect(nav.getAttribute('data-collapsed')).toBe('true')
     expect(screen.getByText('Sidebar collapsed')).toBeTruthy()
   })

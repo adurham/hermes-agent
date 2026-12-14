@@ -1,5 +1,5 @@
 import type { HermesConnection } from '@/global'
-import { $navRailWidth } from '@/store/nav-rail-width'
+import { $navRailWidth, NAV_RAIL_DEFAULT_WIDTH } from '@/store/nav-rail-width'
 
 export const TITLEBAR_HEIGHT = 34
 /** Browser touch chrome: the band (and the controls flush in it) are 44px
@@ -206,8 +206,9 @@ export function titlebarControlsPosition(
 /** Rebind panel measurements after titlebar nodes or their positions change. */
 export const TITLEBAR_CHROME_CHANGED_EVENT = 'hermes:titlebar-chrome-changed'
 
-/** Width of the redesign's left rail column: `--portal-rail-width` (tokens/space.css) in px. */
-export const PORTAL_RAIL_WIDTH = 80
+/** Width of the redesign's left rail column: `--portal-rail-width` (tokens/space.css) in px, at the
+ *  fork's configured default. The live width is `$navRailWidth`; this mirrors the constant. */
+export const PORTAL_RAIL_WIDTH = NAV_RAIL_DEFAULT_WIDTH
 /** Band controls clear macOS traffic lights, which Electron seats from x 23 whatever the rail's
  *  width: Figma's breadcrumb starts its Back/Forward group at x = 150 (navigation 16292:15284). */
 export const PORTAL_BAND_LEAD_MAC = 150

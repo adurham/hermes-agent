@@ -56,9 +56,9 @@ describe('the configured rail width on the painted column', () => {
 
     expect(paintedRailWidth()).toBe('64px')
 
-    act(() => setNavRailWidthFromConfig(80))
+    act(() => setNavRailWidthFromConfig(72))
 
-    expect(paintedRailWidth()).toBe('80px')
+    expect(paintedRailWidth()).toBe('72px')
   })
 
   it('announces the lights-safe minimum rather than a value that would clip them', () => {
