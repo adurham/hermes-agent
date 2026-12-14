@@ -73,13 +73,14 @@ describe('applyNavRailWidthFromConfig', () => {
 
 describe('trafficLightX', () => {
   test('leaves the same bare space on both sides of the 58px cluster', () => {
-    assert.equal(trafficLightX(80), 11) // upstream: 11 + 58 + 11
-    assert.equal(trafficLightX(64), 8) // fork: the margin is the floor, so the rail renders 74
-    assert.equal(trafficLightX(96), 19)
+    assert.equal(trafficLightX(80), 10.25) // upstream 80: 10.25 + 58 + 0.75 inset either side = 11/11
+    assert.equal(trafficLightX(96), 18.25)
   })
 
   test('never squeezes the cluster closer than the minimum margin', () => {
-    assert.equal(trafficLightX(62), 8)
-    assert.equal(trafficLightX(40), 8)
+    // Fork: the margin is the floor, so a 64px config renders a 74px rail with 8pt either side.
+    assert.equal(trafficLightX(64), 7.25)
+    assert.equal(trafficLightX(62), 7.25)
+    assert.equal(trafficLightX(40), 7.25)
   })
 })

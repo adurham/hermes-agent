@@ -15,6 +15,8 @@ import { OVERLAY_FALLBACK_WIDTH } from './titlebar-overlay-width'
 
 export const MAC_LIGHTS_WIDTH = 58
 export const MAC_LIGHTS_HEIGHT = 14
+/** macOS draws each button's circle this far inside its frame (mirrors nav-rail-width.ts). */
+export const MAC_LIGHTS_INK_INSET = 0.75
 /** Minimum physical breathing room between native OS controls and renderer chrome. */
 export const NATIVE_CHROME_GAP = 8
 /** Self-drawn caption cluster height in CSS px. */
@@ -62,8 +64,9 @@ export function nativeChromeGeometry({
     return {
       end: 0,
       // Symmetric: the leading inset is also the trailing gap, so the cluster sits with equal bare
-      // space either side of the rail the renderer paints (80px upstream = 11 + 58 + 11).
-      start: Math.ceil((buttonPosition.x + MAC_LIGHTS_WIDTH + buttonPosition.x) / z),
+      // space either side of the rail the renderer paints (80px upstream = 11 + 58 + 11). The button
+      // frames sit 0.75pt outboard of the circles they draw, hence the inset compensation.
+      start: Math.ceil((buttonPosition.x + MAC_LIGHTS_WIDTH + buttonPosition.x + 2 * MAC_LIGHTS_INK_INSET) / z),
       top: Math.ceil((buttonPosition.y + MAC_LIGHTS_HEIGHT + NATIVE_CHROME_GAP) / z)
     }
   }

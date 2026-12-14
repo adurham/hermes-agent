@@ -28,6 +28,11 @@ export function navRailWidthPx(): number {
  *  at 11, i.e. 58 + 2 x 11; the fork keeps that symmetry rather than the old 3-left/8-right split. */
 export const TRAFFIC_LIGHT_MARGIN = 8
 
+/** macOS draws each button's circle 0.75pt inside its frame, so the visible cluster runs from
+ *  `seat + 0.75` to `seat + 58.75`. Seat and reserve both compensate for it, or the red light gains
+ *  1.5pt the green does not have and the owner reads the cluster as pushed to the right. */
+export const TRAFFIC_LIGHT_INK_INSET = 0.75
+
 /**
  * Where the native traffic lights start so the cluster has the SAME bare space on both sides of the
  * rail. The rail is then 58 + 2 * x wide (the renderer reserves exactly that via
@@ -35,7 +40,9 @@ export const TRAFFIC_LIGHT_MARGIN = 8
  * that width instead of clipping a light.
  */
 export function trafficLightX(width: number = navRailWidth): number {
-  return Math.max(TRAFFIC_LIGHT_MARGIN, Math.round((width - MACOS_TRAFFIC_LIGHTS_WIDTH) / 2))
+  const centred = (width - MACOS_TRAFFIC_LIGHTS_WIDTH) / 2
+
+  return Math.max(TRAFFIC_LIGHT_MARGIN, centred) - TRAFFIC_LIGHT_INK_INSET
 }
 
 /** The raw `desktop.nav_rail_width` value, or undefined when the file does not set it. */

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
   MAC_LIGHTS_HEIGHT,
+  MAC_LIGHTS_INK_INSET,
   MAC_LIGHTS_WIDTH,
   NATIVE_CHROME_GAP,
   nativeChromeGeometry,
@@ -28,14 +29,14 @@ describe('nativeChromeGeometry (HADESK-303)', () => {
     const at100 = nativeChromeGeometry({ buttonPosition: pos, platform: 'mac', zoomFactor: 1 })
     expect(at100).toEqual({
       end: 0,
-      // Symmetric reserve: the trailing gap repeats the leading inset.
-      start: pos.x + MAC_LIGHTS_WIDTH + pos.x,
+      // Symmetric reserve: the trailing gap repeats the leading inset, both measured from the ink.
+      start: Math.ceil(pos.x + MAC_LIGHTS_WIDTH + pos.x + 2 * MAC_LIGHTS_INK_INSET),
       top: pos.y + MAC_LIGHTS_HEIGHT + NATIVE_CHROME_GAP
     })
 
     // At 75% zoom, physical 77px right edge requires ceil(77 / 0.75) = 103 CSS px to keep 100% clear.
     const at75 = nativeChromeGeometry({ buttonPosition: pos, platform: 'mac', zoomFactor: 0.75 })
-    expect(at75.start).toBe(Math.ceil((pos.x + MAC_LIGHTS_WIDTH + pos.x) / 0.75))
+    expect(at75.start).toBe(Math.ceil((pos.x + MAC_LIGHTS_WIDTH + pos.x + 2 * MAC_LIGHTS_INK_INSET) / 0.75))
     expect(at75.top).toBe(Math.ceil((pos.y + MAC_LIGHTS_HEIGHT + NATIVE_CHROME_GAP) / 0.75))
     expect(at75.start * 0.75).toBeGreaterThanOrEqual(pos.x + MAC_LIGHTS_WIDTH + pos.x)
     expect(at75.top * 0.75).toBeGreaterThanOrEqual(pos.y + MAC_LIGHTS_HEIGHT + NATIVE_CHROME_GAP)
