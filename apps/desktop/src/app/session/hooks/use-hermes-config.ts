@@ -9,6 +9,7 @@ import { normalize } from '@/lib/text'
 import { noteLiveGrantConfig } from '@/lib/voice-live-grant'
 import { $busyInputConfig, busyInputOwnerKey, normalizeBusyInputMode } from '@/store/busy-input-mode'
 import { setDisplayTimestampsFromConfig } from '@/store/display-timestamps'
+import { applyDesktopChromeConfig } from '@/store/nav-rail-width'
 import { $activeGatewayProfile } from '@/store/profile'
 import { localShowReasoning, setShowReasoningFromConfig } from '@/store/reasoning-disclosure'
 import { $connection } from '@/store/session'
@@ -35,7 +36,6 @@ import {
   applyVoiceStopPhraseFromConfig,
   rememberVoiceMaxRecordingSeconds
 } from '@/store/voice-prefs'
-import { setChatFontFamilyFromConfig } from '@/themes/chat-font'
 
 /** config.yaml hands back whatever the user wrote — `reasoning_effort: false`
  *  (or `off`/`no`, which YAML also parses to boolean false) means thinking
@@ -163,7 +163,7 @@ export function useHermesConfig({ activeSessionIdRef }: HermesConfigOptions) {
         setShowReasoningFromConfig(localShowReasoning(config.display))
         setShowToolActivityFromConfig(config.display?.tool_progress)
         setTerminalFontFamilyFromConfig(config.terminal?.font_family)
-        setChatFontFamilyFromConfig(config.desktop?.font_family)
+        applyDesktopChromeConfig(config.desktop)
 
         if (!canPublish()) {
           return

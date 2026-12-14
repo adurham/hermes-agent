@@ -2578,6 +2578,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # of the active theme's own sans stack so missing glyphs still fall through. Empty = the
         # theme's face. The terminal pane is terminal.font_family.
         "font_family": "",
+        "nav_rail_width": 64,  # px of the collapsed sidebar icon rail; 62..112, the macOS lights follow it
         # Git repo discovery for the Projects sidebar. Empty roots are a safe
         # no-op; users must explicitly configure roots for filesystem scanning.
         # Session-derived projects remain available.
@@ -2620,7 +2621,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Windows only: explicit ssh client for SSH connections, the -G config probe and SSH
         # terminals, e.g. "C:\\Program Files\\Git\\usr\\bin\\ssh.exe" when the in-box OpenSSH is
         # missing or broken. Empty = System32 OpenSSH, then Git for Windows' ssh.exe, then PATH.
-        # Read by the app before its first window; restart to apply. Ignored off-Windows.
         "ssh_path": "",
         # Auto-continue a turn killed by a crash: resuming re-submits the interrupted prompt if
         # fresh; a stale one just shows the recovered partial transcript.

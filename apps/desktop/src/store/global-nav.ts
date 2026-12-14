@@ -1,13 +1,16 @@
 import { atom, computed } from 'nanostores'
 
 import { Codecs, persistentAtom } from '@/lib/persisted'
+import { $navRailWidth, NAV_RAIL_DEFAULT_WIDTH } from '@/store/nav-rail-width'
 
 /** Global nav sidebar geometry (HADESK-265 / Figma 2660:22050, HADESK-326). */
 export const GLOBAL_NAV_DEFAULT_WIDTH = 200
 export const GLOBAL_NAV_MIN_WIDTH = 200
 export const GLOBAL_NAV_MAX_WIDTH = 240
-/** 80px matches Electron window-chrome.ts macOS traffic-light cluster (11px + 58px + 11px) so icons centre at x=40. */
-export const GLOBAL_NAV_COLLAPSED_WIDTH = 80
+/** Upstream's 80px: Electron window-chrome.ts centres the macOS traffic-light cluster (11px + 58px
+ *  + 11px) in it. The live collapsed width is `$navRailWidth` — `desktop.nav_rail_width` narrows the
+ *  strip and window-chrome.ts keeps the lights inside it — so this stays as the default only. */
+export const GLOBAL_NAV_COLLAPSED_WIDTH = NAV_RAIL_DEFAULT_WIDTH
 export const GLOBAL_NAV_COLLAPSE_SNAP_PX = 160
 export const GLOBAL_NAV_EXPAND_SNAP_PX = 120
 /** Over-drag past the maximum gives this much resistance before it springs back. */
@@ -21,9 +24,9 @@ export function globalNavProgress(width: number): number {
     return 0
   }
 
-  const span = GLOBAL_NAV_MIN_WIDTH - GLOBAL_NAV_COLLAPSED_WIDTH
+  const span = GLOBAL_NAV_MIN_WIDTH - $navRailWidth.get()
 
-  return Math.min(1, Math.max(0, (width - GLOBAL_NAV_COLLAPSED_WIDTH) / span))
+  return Math.min(1, Math.max(0, (width - $navRailWidth.get()) / span))
 }
 
 /**
@@ -43,10 +46,10 @@ export function globalNavRubberWidth(width: number): number {
 /** Width of a live drag: the raw pointer delta, rubber-banded past the max, never narrower than collapsed. */
 export function clampGlobalNavDragWidth(width: number): number {
   if (!Number.isFinite(width)) {
-    return GLOBAL_NAV_COLLAPSED_WIDTH
+    return $navRailWidth.get()
   }
 
-  return Math.max(GLOBAL_NAV_COLLAPSED_WIDTH, globalNavRubberWidth(width))
+  return Math.max($navRailWidth.get(), globalNavRubberWidth(width))
 }
 
 export function clampGlobalNavWidth(width: number): number {
@@ -76,7 +79,7 @@ export const $globalNavDragWidth = atom<null | number>(null)
 
 /** Effective painted width of the sidebar right now. */
 export const $globalNavEffectiveWidth = computed(
-  [$globalNavWidth, $globalNavCollapsed, $globalNavDragWidth],
+  [$globalNavWidth, $globalNavCollapsed, $globalNavDragWidth, $navRailWidth],
   (width, collapsed, dragWidth) => {
     // A drag width is already rubber-banded once in onMove: only bound it linearly here so the
     // under-drag snap and the over-drag asymptote both survive the round trip to the painted width.
@@ -84,12 +87,12 @@ export const $globalNavEffectiveWidth = computed(
       return Math.round(
         Math.min(
           GLOBAL_NAV_MAX_WIDTH + GLOBAL_NAV_RUBBER_MAX_PX,
-          Math.max(GLOBAL_NAV_COLLAPSED_WIDTH, dragWidth)
+          Math.max($navRailWidth.get(), dragWidth)
         )
       )
     }
 
-    return collapsed ? GLOBAL_NAV_COLLAPSED_WIDTH : clampGlobalNavWidth(width)
+    return collapsed ? $navRailWidth.get() : clampGlobalNavWidth(width)
   }
 )
 

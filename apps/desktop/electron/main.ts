@@ -412,6 +412,7 @@ import { nativeLoginFailureResult, runNativeLogin } from './native-oauth-login'
 import { isThemeSource, readPersistedThemeSource, writePersistedThemeSource } from './native-theme-source'
 import { createNativeTokenCoordinatorDeps } from './native-token-coordinator-deps'
 import { createNativeTokenCache, type NativeTokenStoreIo } from './native-token-store'
+import { applyNavRailWidthFromConfig } from './nav-rail-width'
 import { execGit, killTimedGitChildren, setNoConsoleGitRoots } from './no-console-git'
 import { registerNativeNotifications } from './notification-ipc'
 import { nousAuthHostRequest } from './nous-auth-host'
@@ -1267,7 +1268,6 @@ let desktopSshBudgets: DesktopSshBudgets = {} // desktop.ssh_*_timeout (#132508)
 
 {
   let desktopLaunchYaml: string = ''
-
   try {
     desktopLaunchYaml = fs.readFileSync(path.join(HERMES_HOME, 'config.yaml'), 'utf8')
   } catch {
@@ -1277,6 +1277,7 @@ let desktopSshBudgets: DesktopSshBudgets = {} // desktop.ssh_*_timeout (#132508)
   const desktopLaunchConfig = readDesktopLaunchConfig(desktopLaunchYaml)
   desktopSshPathOverride = desktopLaunchConfig.sshPath || ''
   desktopSshBudgets = readDesktopSshBudgets(desktopLaunchYaml)
+  applyNavRailWidthFromConfig(desktopLaunchYaml)
 
   // `desktop.renderer_accessibility: false` must reach packaged launches too,
   // not only the `hermes desktop` launcher's env bridge (#118271).
@@ -1286,7 +1287,6 @@ let desktopSshBudgets: DesktopSshBudgets = {} // desktop.ssh_*_timeout (#132508)
   ) {
     process.env.HERMES_DESKTOP_RENDERER_ACCESSIBILITY = '0'
   }
-
   applyLaunchSwitches(app.commandLine, desktopLaunchConfig, process.argv.slice(1))
 }
 

@@ -8,6 +8,8 @@
 
 import { PORTAL_SHELL_RELEASE_ENABLED } from '../../shared/src/portal-shell-flag'
 
+import { trafficLightX } from './nav-rail-width'
+
 /** Shared-preferences key of the redesign opt-out (src/store/shell-variant.ts). */
 export const SHELL_CHOICE_KEY = 'hermes.desktop.agentShell.v1'
 /** Classic: Electron's compact band. */
@@ -34,11 +36,12 @@ export function windowTitlebarHeight({ kind, portal }: { kind: WindowChromeKind;
 }
 
 /** Traffic lights vertically centred in the band, and horizontally centred
- *  inside the 80px global rail (58px macOS cluster at x = 11 leaves 11px on
- *  both sides, aligned with the 48px rail buttons centred at x = 40). */
+ *  inside the global rail: 58px of lights centred in the rail's own column, so a
+ *  narrowed rail (`desktop.nav_rail_width`, electron/nav-rail-width.ts) keeps them
+ *  inside it — at the 80px default that is x = 11, upstream's number. */
 export function windowButtonPosition(titlebarHeight: number): { x: number; y: number } {
   return {
-    x: titlebarHeight === PORTAL_TITLEBAR_HEIGHT ? 11 : 12,
+    x: titlebarHeight === PORTAL_TITLEBAR_HEIGHT ? trafficLightX() : 12,
     y: Math.round(titlebarHeight / 2 - MACOS_TRAFFIC_LIGHTS_HEIGHT / 2)
   }
 }

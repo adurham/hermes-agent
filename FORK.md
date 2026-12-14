@@ -19,6 +19,36 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-14 — the sidebar's icon rail width is a config key
+
+- **Symptom**: the owner asked whether the collapsed left bar's spacing was configurable — 80px of rail around a
+  20px glyph (a 40px button, ~20px of bare strip either side) read as dead space. It was not: the collapsed width was
+  the module constant `GLOBAL_NAV_COLLAPSED_WIDTH = 80` in `store/global-nav.ts`, the CSS token `--portal-rail-width:
+  5rem`, and three more copies of the same number in `app/shell/titlebar.ts` and `electron/window-chrome.ts`.
+- **Why 80**: the native macOS traffic-light cluster (58px of ink) is centred in the rail column, so the strip could
+  never narrow without the lights hanging over the Chats panel. `window-chrome.ts::windowButtonPosition` now centres
+  the cluster in the live rail (`trafficLightX`), which is what lets the rail be narrower than the lights plus a margin.
+- **Fix**: `desktop.nav_rail_width` (whole px, 62..112, default **64**; upstream's 80 is one `hermes config set` away).
+  Renderer: `store/nav-rail-width.ts` holds `$navRailWidth` (a `persistentAtom`, so the first paint after a restart
+  already has the configured strip instead of snapping 80→64 when the config reply lands) and everything that used the
+  constant reads it at call time — `globalNavProgress`, `clampGlobalNavDragWidth`, `$globalNavEffectiveWidth`, the
+  `[` toggle, the collapse snap, `aria-valuemin/now`, `portalBandLeadingInset`, and the painted `--portal-rail-width`.
+  Electron: `electron/nav-rail-width.ts` scans the same `config.yaml` text the ssh budgets and launch keys come from
+  (`desktop:` at two spaces, no YAML parser in the main bundle) and seats the lights at `(width - 58) / 2`, never past
+  x = 2. `main.ts` reads it inside the existing pre-window config block: two lines in, two blank lines out, so the
+  file keeps its 17,470 lines and its FILE_LINES cap.
+- **Evidence**: `src/store/nav-rail-width.test.ts` (clamp/fallback/persistence, and that a collapsed nav paints 64 with
+  `globalNavProgress(64) === 0`) and `electron/nav-rail-width.test.ts` (YAML scan incl. a same-named key in another
+  section, whole-px validation with one warning, and traffic-light x at 80/64/62/40) — 17 tests green; the whole
+  `src/app/chat/sidebar` suite (118 files, 1159 tests) still green; renderer + electron `tsc --noEmit` clean on the
+  touched files (the four `bootstrap-installer` TS2307s are pre-existing on a tree without that package's deps);
+  oxlint clean; `python scripts/check --only health` 0 blocking.
+- **Still not true**: the *light* is seated from config at app start only — a live `hermes config set` of this key needs
+  the app relaunched (the rail itself follows the config reply, the native lights do not move mid-session). The Mac app
+  reads its own `~/.hermes/config.yaml` for the lights while the renderer paints from the connected gateway's config,
+  so a remote-gateway setup wants the same value in both files. The agent rows in the Chats panel keep their own gap
+  between name and chevron; this key sizes the icon rail only.
+
 ### 2026-12-13 — Foreman decides a release merge inside its hook budget
 
 - **Symptom**: `git commit` of the staged v1.0.3 merge (4,951 files) was refused after 18 s with 164 findings

@@ -1,4 +1,5 @@
 import type { HermesConnection } from '@/global'
+import { $navRailWidth } from '@/store/nav-rail-width'
 
 export const TITLEBAR_HEIGHT = 34
 /** Browser touch chrome: the band (and the controls flush in it) are 44px
@@ -246,5 +247,5 @@ export function portalBandLeadingInset(
     return compact ? PORTAL_BAND_LEAD_MAC_COMPACT : PORTAL_BAND_LEAD_MAC
   }
 
-  return PORTAL_BAND_LEAD_PLAIN - (compact ? PORTAL_RAIL_WIDTH : 0)
+  return $navRailWidth.get() + 20 - (compact ? $navRailWidth.get() : 0)
 }

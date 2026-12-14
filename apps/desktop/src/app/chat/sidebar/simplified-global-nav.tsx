@@ -35,7 +35,6 @@ import {
   clampGlobalNavDragWidth,
   clampGlobalNavWidth,
   GLOBAL_NAV_COLLAPSE_SNAP_PX,
-  GLOBAL_NAV_COLLAPSED_WIDTH,
   GLOBAL_NAV_EXPAND_SNAP_PX,
   GLOBAL_NAV_MAX_WIDTH,
   GLOBAL_NAV_MIN_WIDTH,
@@ -47,6 +46,7 @@ import { recordIaAction } from '@/store/ia-metrics'
 import type { IaAction } from '@/store/ia-metrics-contract'
 import { $inboxAvailable, $inboxUnreadCount } from '@/store/inbox'
 import { $sidebarOpen, toggleSidebarOpen } from '@/store/layout'
+import { $navRailWidth } from '@/store/nav-rail-width'
 import { $selectedStoredSessionId } from '@/store/session'
 import { $focusedSessionIsTile } from '@/store/session-focus'
 import { applySidebarNavPrefs, SIDEBAR_NAV_PREFS_AREA } from '@/store/sidebar-nav'
@@ -352,7 +352,7 @@ function useGlobalNavResize() {
   const collapsed = compact || storedCollapsed
   const dragWidth = useStore($globalNavDragWidth)
   const storedEffectiveWidth = useStore($globalNavEffectiveWidth)
-  const effectiveWidth = compact ? GLOBAL_NAV_COLLAPSED_WIDTH : storedEffectiveWidth
+  const effectiveWidth = compact ? $navRailWidth.get() : storedEffectiveWidth
   const progress = globalNavProgress(effectiveWidth)
   const [dragging, setDragging] = useState(false)
   const [direction, setDirection] = useState<NavDirection>('expanding')
@@ -434,7 +434,7 @@ function useGlobalNavResize() {
    *  rail's own label/count fades ride the compositor (portal-shell.css) instead. */
   const settle = useCallback((nextCollapsed: boolean, width: number) => {
     const start = $globalNavEffectiveWidth.get()
-    const target = nextCollapsed ? GLOBAL_NAV_COLLAPSED_WIDTH : clampGlobalNavWidth(width)
+    const target = nextCollapsed ? $navRailWidth.get() : clampGlobalNavWidth(width)
 
     setDirection(target < start ? 'collapsing' : 'expanding')
     setAriaValueText(describeNavWidth(nextCollapsed, target))
@@ -464,7 +464,7 @@ function useGlobalNavResize() {
     if (globalNavProgress($globalNavEffectiveWidth.get()) === 0) {
       settle(false, $globalNavWidth.get())
     } else {
-      settle(true, GLOBAL_NAV_COLLAPSED_WIDTH)
+      settle(true, $navRailWidth.get())
     }
   }, [compact, settle])
 
@@ -557,7 +557,7 @@ function useGlobalNavResize() {
     const navHeight = navRect && navRect.height > 0 ? navRect.height / scale : 0
     const isRtl = getComputedStyle(document.documentElement).direction === 'rtl'
     const startWidth = $globalNavEffectiveWidth.get()
-    const wasCollapsed = startWidth <= GLOBAL_NAV_COLLAPSED_WIDTH
+    const wasCollapsed = startWidth <= $navRailWidth.get()
     let lastPillY: null | number = null
 
     const updateDragPillY = (clientY: number) => {
@@ -654,7 +654,7 @@ function useGlobalNavResize() {
         if (wasCollapsed) {
           settle(false, $globalNavWidth.get())
         } else {
-          settle(true, GLOBAL_NAV_COLLAPSED_WIDTH)
+          settle(true, $navRailWidth.get())
         }
 
         return
@@ -664,14 +664,14 @@ function useGlobalNavResize() {
         if (finalWidth > GLOBAL_NAV_EXPAND_SNAP_PX) {
           settle(false, Math.max(GLOBAL_NAV_MIN_WIDTH, finalWidth))
         } else {
-          settle(true, GLOBAL_NAV_COLLAPSED_WIDTH)
+          settle(true, $navRailWidth.get())
         }
 
         return
       }
 
       if (finalWidth < GLOBAL_NAV_COLLAPSE_SNAP_PX) {
-        settle(true, GLOBAL_NAV_COLLAPSED_WIDTH)
+        settle(true, $navRailWidth.get())
       } else {
         settle(false, finalWidth)
       }
@@ -709,7 +709,7 @@ function useGlobalNavResize() {
       event.stopPropagation()
 
       if (current <= GLOBAL_NAV_MIN_WIDTH) {
-        settle(true, GLOBAL_NAV_COLLAPSED_WIDTH)
+        settle(true, $navRailWidth.get())
       } else {
         settle(false, clampGlobalNavWidth(current - 8))
       }
@@ -1042,8 +1042,8 @@ export function SimplifiedGlobalNav({ onNavigate, footer }: SimplifiedGlobalNavP
           aria-label={collapsed ? 'Expand sidebar' : 'Resize or collapse sidebar'}
           aria-orientation="vertical"
           aria-valuemax={GLOBAL_NAV_MAX_WIDTH}
-          aria-valuemin={GLOBAL_NAV_COLLAPSED_WIDTH}
-          aria-valuenow={Math.min(GLOBAL_NAV_MAX_WIDTH, Math.max(GLOBAL_NAV_COLLAPSED_WIDTH, Math.round(effectiveWidth)))}
+          aria-valuemin={$navRailWidth.get()}
+          aria-valuenow={Math.min(GLOBAL_NAV_MAX_WIDTH, Math.max($navRailWidth.get(), Math.round(effectiveWidth)))}
           aria-valuetext={ariaValueText}
           className="portal-nav-resize-handle"
           data-slot="global-nav-resize-handle"
