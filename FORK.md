@@ -45,6 +45,12 @@ what is still not true.
   `src/app/chat/sidebar` suite (118 files, 1159 tests) still green; renderer + electron `tsc --noEmit` clean on the
   touched files (the four `bootstrap-installer` TS2307s are pre-existing on a tree without that package's deps);
   oxlint clean; `python scripts/check --only health` 0 blocking.
+- **Third follow-up (consulted)**: on macOS the rail is not the configured width — `min-inline-size:
+  var(--window-native-start)` clamps it to 69px to clear the traffic lights, so any margin derived from
+  `--portal-rail-width` is arithmetic on the wrong box. The pill is now a fixed 40px target sized and
+  centred against the real box (`width: calc(button + nav-p * (100% - button)); align-self: center`) and the
+  wing badge's lead is a percentage of it. Renderer check: rail 69 → pill 40 at 14.5/14.5, icon and badge
+  centres on 34.5; 62 → 11/11; 72 → 16/16; 80 → 20/20.
 - **Second follow-up**: the rail's insets were absolute (12px canvas + 8px row margin + 18px header), so
   only 80px left a 40px pill centred in it — at 64 the pill collapsed to 24px and its 20px glyph sat 8px right
   of the rail's axis. The row margin and the wing badge's lead now derive from `--portal-rail-width`, and the

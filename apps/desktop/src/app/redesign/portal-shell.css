@@ -349,7 +349,7 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
      the rail's 24px canvas (2 × 12px padding) and the 20px badge leave (width - 44) / 2 either side.
      Expanded keeps the historical 18px, fading in over --nav-p. */
   padding-inline-start: calc(
-    (1 - var(--nav-p)) * max(0px, (var(--portal-rail-width) - 2.75rem) / 2) +
+    (1 - var(--nav-p)) * max(0px, (100% - 1.25rem) / 2) +
       var(--nav-p) * (1.125rem - 0.75rem * var(--nav-p))
   );
   -webkit-app-region: no-drag;
@@ -473,16 +473,16 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
 
 /* Inside the global nav the same row interpolates from the one progress value. */
 :root[data-shell='portal'] [data-slot='global-nav'] .portal-nav-row {
-  width: auto;
   height: calc(2.5rem - 0.5rem * var(--nav-p));
-  align-self: stretch;
   gap: calc(1rem - 0.375rem * var(--nav-p));
   padding-inline: calc(0.625rem - 0.125rem * var(--nav-p));
-  /* The pill stays a 40px target centred in the rail at any configured width, then stretches to the
-     expanded sidebar over --nav-p. Fixed 8px margins squeezed it to 24px once the rail left 80px. */
-  margin-inline: calc(
-    (1 - var(--nav-p)) * max(0px, (var(--portal-rail-width) - var(--portal-rail-button) - 1.5rem) / 2)
-  );
+  /* The pill is a fixed 40px target centred in whatever the rail actually is, then stretches to the
+     expanded sidebar over --nav-p. Sizing it from the box, not from arithmetic on the configured
+     width, keeps it centred when macOS widens the rail to clear the traffic lights
+     (min-inline-size: --window-native-start) — at 64 configured the rail is 69 there, and a
+     width-derived margin left the pill 45px wide with its glyph 10/15 either side. */
+  width: calc(var(--portal-rail-button) + var(--nav-p) * (100% - var(--portal-rail-button)));
+  align-self: center;
   border-radius: var(--nav-row-radius);
 }
 
