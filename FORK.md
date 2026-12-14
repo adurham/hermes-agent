@@ -45,6 +45,9 @@ what is still not true.
   `src/app/chat/sidebar` suite (118 files, 1159 tests) still green; renderer + electron `tsc --noEmit` clean on the
   touched files (the four `bootstrap-installer` TS2307s are pre-existing on a tree without that package's deps);
   oxlint clean; `python scripts/check --only health` 0 blocking.
+- **Follow-up**: `776b4e524f9` makes the fork's 64 the fallback in both TypeScript modules too (renderer constant,
+  titlebar mirror, Electron seat). Until then a packaged launch whose config.yaml had no `nav_rail_width` key painted 64
+  while seating the lights for 80 — the Python default never reaches Electron's file scan.
 - **Still not true**: the *light* is seated from config at app start only — a live `hermes config set` of this key needs
   the app relaunched (the rail itself follows the config reply, the native lights do not move mid-session). The Mac app
   reads its own `~/.hermes/config.yaml` for the lights while the renderer paints from the connected gateway's config,
