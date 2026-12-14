@@ -61,7 +61,9 @@ export function nativeChromeGeometry({
 
     return {
       end: 0,
-      start: Math.ceil((buttonPosition.x + MAC_LIGHTS_WIDTH + NATIVE_CHROME_GAP) / z),
+      // Symmetric: the leading inset is also the trailing gap, so the cluster sits with equal bare
+      // space either side of the rail the renderer paints (80px upstream = 11 + 58 + 11).
+      start: Math.ceil((buttonPosition.x + MAC_LIGHTS_WIDTH + buttonPosition.x) / z),
       top: Math.ceil((buttonPosition.y + MAC_LIGHTS_HEIGHT + NATIVE_CHROME_GAP) / z)
     }
   }

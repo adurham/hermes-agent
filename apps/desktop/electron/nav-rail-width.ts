@@ -24,9 +24,18 @@ export function navRailWidthPx(): number {
   return navRailWidth
 }
 
-/** Where the native traffic lights start so the cluster stays centred in the rail. */
+/** Bare space the cluster keeps on each side of the rail. Upstream's 80px rail seated the 58px cluster
+ *  at 11, i.e. 58 + 2 x 11; the fork keeps that symmetry rather than the old 3-left/8-right split. */
+export const TRAFFIC_LIGHT_MARGIN = 8
+
+/**
+ * Where the native traffic lights start so the cluster has the SAME bare space on both sides of the
+ * rail. The rail is then 58 + 2 * x wide (the renderer reserves exactly that via
+ * `--window-native-start`), so a configured width narrower than the cluster + two margins renders at
+ * that width instead of clipping a light.
+ */
 export function trafficLightX(width: number = navRailWidth): number {
-  return Math.max(2, Math.round((width - MACOS_TRAFFIC_LIGHTS_WIDTH) / 2))
+  return Math.max(TRAFFIC_LIGHT_MARGIN, Math.round((width - MACOS_TRAFFIC_LIGHTS_WIDTH) / 2))
 }
 
 /** The raw `desktop.nav_rail_width` value, or undefined when the file does not set it. */

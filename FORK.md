@@ -45,6 +45,10 @@ what is still not true.
   `src/app/chat/sidebar` suite (118 files, 1159 tests) still green; renderer + electron `tsc --noEmit` clean on the
   touched files (the four `bootstrap-installer` TS2307s are pre-existing on a tree without that package's deps);
   oxlint clean; `python scripts/check --only health` 0 blocking.
+- **Traffic lights**: the macOS reserve was `x + 58 + 8`, so the cluster sat 3px from the left edge and 8px
+  from the divider. It is now symmetric — `start = x + 58 + x` with `trafficLightX = max(8, (width - 58)/2)`
+  — which is exactly how upstream's 80 was built (11 + 58 + 11). The fork's 64 therefore renders a 74px
+  rail with the lights 8px in from both sides.
 - **Third follow-up (consulted)**: on macOS the rail is not the configured width — `min-inline-size:
   var(--window-native-start)` clamps it to 69px to clear the traffic lights, so any margin derived from
   `--portal-rail-width` is arithmetic on the wrong box. The pill is now a fixed 40px target sized and

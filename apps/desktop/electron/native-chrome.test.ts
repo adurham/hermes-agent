@@ -28,20 +28,21 @@ describe('nativeChromeGeometry (HADESK-303)', () => {
     const at100 = nativeChromeGeometry({ buttonPosition: pos, platform: 'mac', zoomFactor: 1 })
     expect(at100).toEqual({
       end: 0,
-      start: pos.x + MAC_LIGHTS_WIDTH + NATIVE_CHROME_GAP,
+      // Symmetric reserve: the trailing gap repeats the leading inset.
+      start: pos.x + MAC_LIGHTS_WIDTH + pos.x,
       top: pos.y + MAC_LIGHTS_HEIGHT + NATIVE_CHROME_GAP
     })
 
     // At 75% zoom, physical 77px right edge requires ceil(77 / 0.75) = 103 CSS px to keep 100% clear.
     const at75 = nativeChromeGeometry({ buttonPosition: pos, platform: 'mac', zoomFactor: 0.75 })
-    expect(at75.start).toBe(Math.ceil((pos.x + MAC_LIGHTS_WIDTH + NATIVE_CHROME_GAP) / 0.75))
+    expect(at75.start).toBe(Math.ceil((pos.x + MAC_LIGHTS_WIDTH + pos.x) / 0.75))
     expect(at75.top).toBe(Math.ceil((pos.y + MAC_LIGHTS_HEIGHT + NATIVE_CHROME_GAP) / 0.75))
-    expect(at75.start * 0.75).toBeGreaterThanOrEqual(pos.x + MAC_LIGHTS_WIDTH + NATIVE_CHROME_GAP)
+    expect(at75.start * 0.75).toBeGreaterThanOrEqual(pos.x + MAC_LIGHTS_WIDTH + pos.x)
     expect(at75.top * 0.75).toBeGreaterThanOrEqual(pos.y + MAC_LIGHTS_HEIGHT + NATIVE_CHROME_GAP)
 
     // At 125% zoom, CSS reservation shrinks cleanly while preserving exact physical clearance.
     const at125 = nativeChromeGeometry({ buttonPosition: pos, platform: 'mac', zoomFactor: 1.25 })
-    expect(at125.start * 1.25).toBeGreaterThanOrEqual(pos.x + MAC_LIGHTS_WIDTH + NATIVE_CHROME_GAP)
+    expect(at125.start * 1.25).toBeGreaterThanOrEqual(pos.x + MAC_LIGHTS_WIDTH + pos.x)
   })
 
   it('reports the DOM cluster in CSS px on Windows, Linux and WSLg at every zoom', () => {
