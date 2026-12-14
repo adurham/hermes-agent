@@ -847,11 +847,19 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
 }
 
 :root[data-shell='portal'] [data-slot='global-nav'] .portal-rail-plugins .portal-nav-row {
-  /* Same pill as the core destinations. Sizing this one from the rail width and pinning it to the
-     flex-start edge put the plugin pills 3px left of the core ones as soon as the rail painted wider
-     than the configured number (macOS clamps it to the traffic-light reserve, 74 > 64). The group's
-     3px bleed margins and padding cancel, so centring in the scrollport lands on the core axis. */
+  /* Same pill as the core destinations, measured against the rail rather than this scrollport: the
+     scrollport reserves --portal-scrollbar-size in its trailing margin, so it is 8px wider than the
+     rail's content box and a plain `align-self: center` drifts the pill 4px right of the core axis.
+     The start edge is pinned and the offset derived, so a classic scrollbar taking that reservation
+     cannot move the icons either. */
   flex-shrink: 0;
+  align-self: flex-start;
+  inline-size: calc(
+    var(--portal-rail-button) + var(--nav-p) * (100% - var(--portal-scrollbar-size) - var(--portal-rail-button))
+  );
+  margin-inline-start: calc(
+    (1 - var(--nav-p)) * max(0px, (100% - var(--portal-scrollbar-size) - var(--portal-rail-button)) / 2)
+  );
 }
 @supports not selector(::-webkit-scrollbar) {
   :root[data-shell='portal'] [data-slot='global-nav'] .portal-rail-plugins {
