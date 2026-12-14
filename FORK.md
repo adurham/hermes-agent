@@ -45,6 +45,10 @@ what is still not true.
   `src/app/chat/sidebar` suite (118 files, 1159 tests) still green; renderer + electron `tsc --noEmit` clean on the
   touched files (the four `bootstrap-installer` TS2307s are pre-existing on a tree without that package's deps);
   oxlint clean; `python scripts/check --only health` 0 blocking.
+- **Traffic-light ink**: macOS draws each button's circle 0.75pt inside its 12pt frame, so symmetric
+  *frames* still read lopsided (8.75 left / 7.25 right on the live window). Seat and reserve both compensate
+  for the inset; the visible cluster now measures 7.75pt from the window edge and 8.25pt from the divider,
+  centres 13.75/36.75/59.75 against a rail centre of 37.0.
 - **Traffic lights**: the macOS reserve was `x + 58 + 8`, so the cluster sat 3px from the left edge and 8px
   from the divider. It is now symmetric — `start = x + 58 + x` with `trafficLightX = max(8, (width - 58)/2)`
   — which is exactly how upstream's 80 was built (11 + 58 + 11). The fork's 64 therefore renders a 74px
