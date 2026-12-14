@@ -38,8 +38,10 @@ what is still not true.
   x = 2. `main.ts` reads it inside the existing pre-window config block: two lines in, two blank lines out, so the
   file keeps its 17,470 lines and its FILE_LINES cap.
 - **Evidence**: `src/store/nav-rail-width.test.ts` (clamp/fallback/persistence, and that a collapsed nav paints 64 with
-  `globalNavProgress(64) === 0`) and `electron/nav-rail-width.test.ts` (YAML scan incl. a same-named key in another
-  section, whole-px validation with one warning, and traffic-light x at 80/64/62/40) — 17 tests green; the whole
+  `globalNavProgress(64) === 0`), `electron/nav-rail-width.test.ts` (YAML scan incl. a same-named key in another
+  section, whole-px validation with one warning, and traffic-light x at 80/64/62/40) and
+  `src/app/chat/sidebar/nav-rail-width-paint.test.tsx` (the mounted nav publishes `--portal-rail-width: 64px`,
+  follows a live change, and clamps at 62 with `aria-valuemin=62`) — 20 tests green; the whole
   `src/app/chat/sidebar` suite (118 files, 1159 tests) still green; renderer + electron `tsc --noEmit` clean on the
   touched files (the four `bootstrap-installer` TS2307s are pre-existing on a tree without that package's deps);
   oxlint clean; `python scripts/check --only health` 0 blocking.
