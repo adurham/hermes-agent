@@ -345,7 +345,13 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
   gap: calc(0.5rem * var(--nav-p));
   margin-bottom: 0.5rem;
   padding-inline: 0;
-  padding-inline-start: calc(1.125rem - 0.75rem * var(--nav-p));
+  /* Collapsed the badge centres on the rail's icon axis, which moves with `desktop.nav_rail_width`:
+     the rail's 24px canvas (2 × 12px padding) and the 20px badge leave (width - 44) / 2 either side.
+     Expanded keeps the historical 18px, fading in over --nav-p. */
+  padding-inline-start: calc(
+    (1 - var(--nav-p)) * max(0px, (var(--portal-rail-width) - 2.75rem) / 2) +
+      var(--nav-p) * (1.125rem - 0.75rem * var(--nav-p))
+  );
   -webkit-app-region: no-drag;
 }
 :root[data-shell='portal'] [data-collapsed='true'] .portal-nav-header {
@@ -472,7 +478,11 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
   align-self: stretch;
   gap: calc(1rem - 0.375rem * var(--nav-p));
   padding-inline: calc(0.625rem - 0.125rem * var(--nav-p));
-  margin-inline: calc(0.5rem - 0.5rem * var(--nav-p));
+  /* The pill stays a 40px target centred in the rail at any configured width, then stretches to the
+     expanded sidebar over --nav-p. Fixed 8px margins squeezed it to 24px once the rail left 80px. */
+  margin-inline: calc(
+    (1 - var(--nav-p)) * max(0px, (var(--portal-rail-width) - var(--portal-rail-button) - 1.5rem) / 2)
+  );
   border-radius: var(--nav-row-radius);
 }
 
@@ -643,7 +653,7 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
   background: var(--portal-surface-brand);
 }
 
-/* Keep the edge at exactly 80px: the outline hugs the 80px column, matching the collapsed rail. */
+/* Keep the edge on the rail's own column: the outline hugs `desktop.nav_rail_width`. */
 :root[data-shell='portal'] .portal-nav-resize-handle:focus-visible {
   outline: var(--portal-focus-ring-width) solid var(--portal-focus-ring-color);
   outline-offset: -1px;
@@ -660,7 +670,7 @@ html[data-hermes-desktop-host='browser']:root[data-shell='portal'] [data-slot='g
   position: absolute;
   inset-block: 0.375rem;
   inset-inline-start: 0;
-  width: 5rem;
+  width: var(--portal-rail-width);
   border-inline-end: 1px dashed var(--portal-nav-collapse-outline);
   background: var(--portal-nav-collapse-tint);
   pointer-events: none;

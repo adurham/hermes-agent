@@ -45,6 +45,11 @@ what is still not true.
   `src/app/chat/sidebar` suite (118 files, 1159 tests) still green; renderer + electron `tsc --noEmit` clean on the
   touched files (the four `bootstrap-installer` TS2307s are pre-existing on a tree without that package's deps);
   oxlint clean; `python scripts/check --only health` 0 blocking.
+- **Second follow-up**: the rail's insets were absolute (12px canvas + 8px row margin + 18px header), so
+  only 80px left a 40px pill centred in it — at 64 the pill collapsed to 24px and its 20px glyph sat 8px right
+  of the rail's axis. The row margin and the wing badge's lead now derive from `--portal-rail-width`, and the
+  drag outline reads the variable instead of 5rem. Verified in the live renderer (Chromium against the served
+  app): 64 → pill 40 at x=12, gaps 12/12, icon and badge centres on 32; 72/80/96 stay symmetric.
 - **Follow-up**: `776b4e524f9` makes the fork's 64 the fallback in both TypeScript modules too (renderer constant,
   titlebar mirror, Electron seat). Until then a packaged launch whose config.yaml had no `nav_rail_width` key painted 64
   while seating the lights for 80 — the Python default never reaches Electron's file scan.
