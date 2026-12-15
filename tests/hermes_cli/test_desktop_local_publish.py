@@ -5,6 +5,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from hermes_cli import desktop_local_publish as publish
 from hermes_cli import desktop_prebuilt
 
@@ -74,6 +76,7 @@ def test_publish_local_refuses_non_macos(monkeypatch):
     assert publish.publish_local_desktop() is False
 
 
+@pytest.mark.platforms("macos")
 def test_publish_local_pulls_the_release_artifact_after_uploading(tmp_path, monkeypatch):
     desktop_dir = tmp_path / "apps" / "desktop"
     desktop_dir.mkdir(parents=True)
