@@ -1642,16 +1642,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "cron_mode": "deny",
         "single_query_mode": "deny",
         "unattended_mode": "deny",
-        # Extra rules appended to the smart-approval guardian's SYSTEM prompt, e.g. "Always ESCALATE
-        # commands touching /etc".
+        # Extra rules appended to the smart-approval guardian's SYSTEM prompt (e.g. escalate /etc writes).
         "smart_policy": "",
-        # Detector classes the guardian LLM may judge although they are normally manual-only.
-        # Opt-in, default empty. Today the only accepted id is "osascript.literal_wrapped": an
-        # osascript program that is a visible -e argument behind one ssh hop. The risky and
-        # unreviewable osascript classes cannot be listed here. An unknown id voids the whole list.
+        # Guardian-judgeable detector classes (manual-only otherwise); only "osascript.literal_wrapped" today.
         "smart_judgeable_classes": [],
-        # After this many consecutive guardian DENYs in a session, the deny message escalates to a
-        # hard-stop (report to user / ask for /approve). Approval resets; 0 off.
+        # After this many consecutive guardian DENYs, the deny message escalates to a hard stop.
         "denial_breaker_threshold": 3,
         # Case-insensitive fnmatch globs against terminal commands; a match blocks even under --yolo / mode=off.
         # Quote in YAML when starting with * or containing {}/!/: e.g. "git push --force*".

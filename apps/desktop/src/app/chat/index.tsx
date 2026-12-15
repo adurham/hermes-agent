@@ -19,7 +19,6 @@ import { usePaneGroup, usePaneVisible } from '@/components/pane-shell/pane-visib
 import { $hoveredTreeGroup, $sessionTileDragging, $sessionTileEdgeHover } from '@/components/pane-shell/tree/store'
 import { PromptOverlays } from '@/components/prompt-overlays'
 import { type HermesGateway, type ResolvedOwner } from '@/hermes'
-import { useDelayedTrue } from '@/hooks/use-delayed-true'
 import { useI18n } from '@/i18n'
 import { type ChatMessage, retireSupersededErrorCards, transcriptTipSession } from '@/lib/chat-messages'
 import { useIncrementalExternalStoreRuntime } from '@/lib/incremental-external-store-runtime'
@@ -72,10 +71,11 @@ import { useHistoryWindow } from './history-window'
 import { type DroppedFile } from './hooks/use-composer-actions'
 import { useComposerScopeMigration } from './hooks/use-composer-scope-migration'
 import { useConversationFileDrop } from './hooks/use-conversation-file-drop'
+import { useRouteSessionSuppression } from './hooks/use-route-session-suppression'
 import { shouldShowIntro } from './intro-visibility'
 import { useChatLanding, useClassicIntro, useComposerLanding } from './landing'
 import { ResumeExhaustedOverlay } from './resume-exhausted-overlay'
-import { isRouteSessionMismatch, routeOwnerForPrimarySession } from './route-session-state'
+import { routeOwnerForPrimarySession } from './route-session-state'
 import { useRuntimeMessageRepository } from './runtime-repository'
 import { ScrollToBottomButton } from './scroll-to-bottom-button'
 import { useSessionView } from './session-view'
@@ -141,21 +141,6 @@ interface ChatRuntimeBoundaryProps {
 }
 
 const NO_MESSAGES: ChatMessage[] = []
-
-/**
- * How long the route/selection mismatch must hold before the transcript is
- * dropped for the loader.
- *
- * The mismatch is computed from live store state, and a session-list refresh
- * can leave the routed row momentarily unresolvable (or rebind the runtime
- * before its state entry lands) for two or three frames. Acting on that blip
- * blanks the whole transcript and disables the composer — measured live at
- * 2–4 frames a time, four times in ten seconds, every one of them landing on a
- * sidebar/session-list update. A genuine navigation still suppresses, one
- * paint later; nothing can leak into the other chat in the settle window
- * because the composer's scope is keyed to the ROUTE, not to the selection.
- */
-const ROUTE_SESSION_SUPPRESS_SETTLE_MS = 150
 
 /**
  * The view's $messages, live only while this surface is the VISIBLE tab.
@@ -613,19 +598,13 @@ const ChatViewContent = memo(function ChatViewContent({
   // direct nav). Derived in render so the swap reads instantly: the same frame
   // the id changes we drop the old transcript and show the loader, instead of
   // waiting for the resume effect (which paints a frame later) to clear them.
-  const routeSessionMismatch = isPrimary
-    ? isRouteSessionMismatch(routedSessionId, selectedSessionId, sessions, {
-        activeRuntimeId: activeSessionId,
-        contextSwitching: Boolean(gatewaySwapTarget),
-        messagesEmpty,
-        transcriptStoredSessionId
-      })
-    : false
-
-  // Settle the mismatch before acting on it: see
-  // ROUTE_SESSION_SUPPRESS_SETTLE_MS. A two-frame sidebar refresh must not blank
-  // the transcript or disable the composer.
-  const transcriptSuppressed = useDelayedTrue(routeSessionMismatch, ROUTE_SESSION_SUPPRESS_SETTLE_MS)
+  // A session-list refresh can flip the mismatch for two or three frames; the
+  // hook settles it so that blip cannot blank the chat. See
+  // useRouteSessionSuppression.
+  const transcriptSuppressed = useRouteSessionSuppression({
+    activeRuntimeId: activeSessionId, contextSwitching: Boolean(gatewaySwapTarget), isPrimary,
+    messagesEmpty, routedSessionId, selectedSessionId, sessions, transcriptStoredSessionId
+  })
 
   // The compact new-session pop-out skips the wordmark/tagline intro — it's a
   // scratch window, not the full-height empty state. The Appearance toggle

@@ -29,6 +29,9 @@ from approval.context import (
     _should_fall_through_to_cli_approval,
     get_current_session_key,
 )
+from approval.detection.applescript import (
+    _OSASCRIPT_CLASS_DESCRIPTIONS, OSASCRIPT_LITERAL_WRAPPED_DESCRIPTION,
+)
 from approval.detection.patterns import (
     _SCAN_INCOMPLETE_DESCRIPTION, _approval_key_aliases, _check_sudo_stdin_guard, detect_content_rule_keys,
     detect_dangerous_command, detect_hardline_command, hardline_scan_incomplete, SMART_MANUAL_ONLY_DESCRIPTIONS,
@@ -41,7 +44,7 @@ from approval.floors import (
 from approval.gateway_wait import _await_gateway_decision
 from approval.provenance import allowlisted_result, preapproved_result
 from approval.prompt import _present_with_selected_transport, _transport_choice, prompt_dangerous_approval
-from approval.smart import _smart_verdict
+from approval.smart import _smart_verdict, smart_judgeable_classes
 
 logger = logging.getLogger(__name__)
 
@@ -1070,9 +1073,6 @@ def _manual_only_keys(pattern_keys) -> list:
     visible behind one ssh hop joins them unless the operator opted it in with
     ``approvals.smart_judgeable_classes``; the risky and unreviewable osascript classes never do.
     """
-    from approval.detection.applescript import OSASCRIPT_LITERAL_WRAPPED_DESCRIPTION
-    from approval.smart import smart_judgeable_classes
-
     guardian_may_judge = "osascript.literal_wrapped" in smart_judgeable_classes()
     return [
         key for key in pattern_keys
@@ -1124,8 +1124,6 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     # Every osascript class is one run too — a manual-only one because its APPROVE is not the
     # owner's consent, and the guardian-judged one because the same ssh line can carry a
     # different program (or a different binary) next time.
-    from approval.detection.applescript import _OSASCRIPT_CLASS_DESCRIPTIONS
-
     one_shot = (smart_denied or manual_only
                 or bool(set(pattern_keys) & _OSASCRIPT_CLASS_DESCRIPTIONS)
                 or _SCAN_INCOMPLETE_DESCRIPTION in pattern_keys)
