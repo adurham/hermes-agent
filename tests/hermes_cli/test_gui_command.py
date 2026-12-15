@@ -733,9 +733,8 @@ def test_relaunchable_fixup_configured_identity_failure_never_falls_back_to_adho
     Replacing a Team-ID installation with an ad-hoc or locally signed build swaps
     the signature anchor the keychain ACLs and TCC grants are bound against,
     orphaning safeStorage credentials. The fixup refuses, keeps the existing
-    bundle, and names the remedy. (Over a locally-signed install the same
-    failure retries identifier-pinned ad-hoc instead — covered by
-    ``test_relaunchable_fixup_failed_identity_uses_pinned_adhoc_before_legacy``.)
+    bundle, and names the remedy. In this fork a configured identity is mandatory:
+    any failure refuses the ad-hoc fallback (see the ``*_refuses_adhoc`` tests).
 
     ``platforms("macos")``: the fixup no-ops on non-macOS (sys.platform guard), and
     the subject is codesign against a real ``.app`` bundle layout.
@@ -943,13 +942,12 @@ def test_relaunchable_fixup_legacy_adhoc_success_still_verifies_and_never_delete
     assert not any("delete-generic-password" in c for c in calls)
 
 
-def test_relaunchable_fixup_failed_identity_uses_pinned_adhoc_before_legacy(tmp_path, monkeypatch):
-    """A locked keychain must not skip identifier-pinned ad-hoc for cdhash-only.
+def test_relaunchable_fixup_configured_identity_failure_refuses_adhoc(tmp_path, monkeypatch, capsys):
+    """Fork rule: a configured signing identity is mandatory — never fall back to ad-hoc.
 
-    ``desktop.macos_signing_identity`` fails over SSH (login keychain locked).
-    The next try is the same inside-out signer with ``identity="-"``, which
-    keeps the identifier designated requirement and entitlements. Legacy
-    ``codesign --deep --sign -`` is only the last resort (#121857).
+    ``desktop.macos_signing_identity`` fails when the login keychain is locked (an SSH
+    update). Instead of degrading to identifier-pinned ad-hoc, the fixup refuses and
+    keeps the existing bundle, so every installed build carries the configured cert.
     """
     root = _make_desktop_tree(tmp_path)
     desktop_dir = root / "apps" / "desktop"
@@ -962,50 +960,12 @@ def test_relaunchable_fixup_failed_identity_uses_pinned_adhoc_before_legacy(tmp_
     monkeypatch.delenv("APPLE_SIGNING_IDENTITY", raising=False)
     monkeypatch.setattr(main_desktop, "_desktop_macos_has_valid_real_signature", lambda _app: False)
     monkeypatch.setattr(
-        main_desktop, "_desktop_macos_local_signing_identity", lambda: "Hermes Local Signing",
+        main_desktop, "_desktop_macos_local_signing_identity",
+        lambda: "Developer ID Application: ADAM MICHAEL DURHAM (486RRY789Y)",
     )
-
-    seen: list[str] = []
-
-    def fake_codesign(_app, *, desktop_dir, identity="-"):
-        seen.append(identity)
-        if identity != "-":
-            raise subprocess.CalledProcessError(1, ["codesign", "--sign", identity])
-        return True
-
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0)
-
-    monkeypatch.setattr(main_desktop, "_desktop_macos_local_codesign", fake_codesign)
     monkeypatch.setattr(
-        main_desktop.shutil, "which",
-        lambda name: "/usr/bin/codesign" if name == "codesign" else None,
-    )
-    monkeypatch.setattr(main_desktop.subprocess, "run", fake_run)
-
-    assert main_desktop._desktop_macos_relaunchable_fixup(desktop_dir) is True
-    assert seen == ["Hermes Local Signing", "-"]
-    assert not any(cmd[:5] == ["/usr/bin/codesign", "--force", "--deep", "--sign", "-"] for cmd in calls)
-
-
-def test_relaunchable_fixup_legacy_when_pinned_adhoc_also_fails(tmp_path, monkeypatch):
-    """Legacy deep ad-hoc still runs when identifier-pinned signing fails too."""
-    root = _make_desktop_tree(tmp_path)
-    desktop_dir = root / "apps" / "desktop"
-    exe = desktop_dir / "release" / "mac-arm64" / "Hermes.app" / "Contents" / "MacOS" / "Hermes"
-    exe.parent.mkdir(parents=True)
-    exe.write_text("", encoding="utf-8")
-    app = exe.parents[2]
-
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.delenv("CSC_LINK", raising=False)
-    monkeypatch.delenv("APPLE_SIGNING_IDENTITY", raising=False)
-    monkeypatch.setattr(main_desktop, "_desktop_macos_has_valid_real_signature", lambda _app: False)
-    monkeypatch.setattr(
-        main_desktop, "_desktop_macos_local_signing_identity", lambda: "Hermes Local Signing",
+        main_desktop, "_macos_signature_summary",
+        lambda codesign, app: {"team": None, "identifier": "com.nousresearch.hermes", "verified": True},
     )
 
     seen: list[str] = []
@@ -1027,8 +987,49 @@ def test_relaunchable_fixup_legacy_when_pinned_adhoc_also_fails(tmp_path, monkey
     )
     monkeypatch.setattr(main_desktop.subprocess, "run", fake_run)
 
+    assert main_desktop._desktop_macos_relaunchable_fixup(desktop_dir) is False
+    assert seen == ["Developer ID Application: ADAM MICHAEL DURHAM (486RRY789Y)"]
+    assert not any(cmd[:5] == ["/usr/bin/codesign", "--force", "--deep", "--sign", "-"] for cmd in calls)
+    out = capsys.readouterr().out
+    assert "no ad-hoc fallback" in out and "mandatory" in out
+
+
+def test_relaunchable_fixup_no_configured_identity_keeps_legacy_adhoc(tmp_path, monkeypatch):
+    """With NO configured identity (e.g. CI/local dev), the legacy ad-hoc path is unchanged."""
+    root = _make_desktop_tree(tmp_path)
+    desktop_dir = root / "apps" / "desktop"
+    exe = desktop_dir / "release" / "mac-arm64" / "Hermes.app" / "Contents" / "MacOS" / "Hermes"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("", encoding="utf-8")
+    app = exe.parents[2]
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delenv("CSC_LINK", raising=False)
+    monkeypatch.delenv("APPLE_SIGNING_IDENTITY", raising=False)
+    monkeypatch.setattr(main_desktop, "_desktop_macos_has_valid_real_signature", lambda _app: False)
+    monkeypatch.setattr(main_desktop, "_desktop_macos_local_signing_identity", lambda: None)
+
+    seen: list[str] = []
+
+    def fake_codesign(_app, *, desktop_dir, identity="-"):
+        seen.append(identity)
+        raise subprocess.CalledProcessError(1, ["codesign", "--sign", identity])
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(main_desktop, "_desktop_macos_local_codesign", fake_codesign)
+    monkeypatch.setattr(
+        main_desktop.shutil, "which",
+        lambda name: "/usr/bin/codesign" if name == "codesign" else None,
+    )
+    monkeypatch.setattr(main_desktop.subprocess, "run", fake_run)
+
     assert main_desktop._desktop_macos_relaunchable_fixup(desktop_dir) is True
-    assert seen == ["Hermes Local Signing", "-"]
+    assert seen == ["-"]
     assert ["/usr/bin/codesign", "--force", "--deep", "--sign", "-", str(app)] in calls
 
 

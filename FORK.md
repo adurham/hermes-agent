@@ -19,6 +19,28 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-15 — a configured macOS signing identity never degrades to ad-hoc
+
+- **Symptom**: macOS kept asking to record the screen for Hermes even though the System Settings toggle showed
+  ON. The stored grant was pinned (`cdhash H"d4480e0c…"`) to an older build, so every new `Hermes.app` fell
+  outside it.
+- **Cause**: an update run over SSH cannot use the Developer ID key — the login keychain is locked in that
+  session and `codesign` fails with `errSecInternalComponent` — so `_desktop_macos_relaunchable_fixup` fell back
+  to identifier-pinned ad-hoc (then legacy `--deep --sign -`), producing a differently signed app on rebuilds.
+- **Fix**: `hermes_cli/main_desktop.py::_desktop_macos_relaunchable_fixup` treats a configured
+  `desktop.macos_signing_identity` as mandatory: if signing with it fails, the existing bundle is kept and no
+  ad-hoc fallback runs (same refusal shape as the publisher-signed path, #123748, now for every replacement
+  target). With no identity configured (CI, local dev) the upstream identifier-pinned ad-hoc and legacy
+  fallbacks are unchanged. The Mac's `~/.hermes/scripts/desktop_install_on_quit.py` also refuses to swap an
+  ad-hoc staged bundle over a Team-ID-signed install.
+- **Evidence**: `tests/hermes_cli/test_gui_command.py` —
+  `test_relaunchable_fixup_configured_identity_failure_refuses_adhoc` (configured identity raises → False, only
+  the cert attempted, no `--deep --sign -`) and `test_relaunchable_fixup_no_configured_identity_keeps_legacy_adhoc`
+  (identity None → legacy path unchanged); publisher-signed refusal and success tests still pass.
+- **Still not true**: an SSH-run update that changes desktop inputs now fails its desktop build instead of
+  signing, so run those from the logged-in session (in-app Update or the Mac's own terminal).
+  `scripts/build-bundle.sh` local test artifacts stay deliberately unsigned.
+
 ### 2026-12-15 — synced fork onto upstream v1.0.4
 
 - **Symptom**: the fork was on v1.0.3 (`0d1146454c1`); upstream `v1.0.4` (`3158e0779ad`) was 481 commits

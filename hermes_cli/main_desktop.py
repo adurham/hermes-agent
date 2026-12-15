@@ -828,14 +828,13 @@ def _desktop_macos_relaunchable_fixup(
     A rebuilt ad-hoc bundle (new cdhash, no stable Designated Requirement) reports
     "Hermes is damaged" and loses every grant. Clear quarantine xattrs, then sign
     with ``desktop.macos_signing_identity`` or identifier-pinned ad-hoc, keeping
-    entitlements. When a configured identity fails (#121857): over a locally-signed
-    install, retry identifier-pinned ad-hoc before the cdhash-only legacy sign;
-    over a publisher-signed (Team ID) install, refuse — the weaker signature would
-    orphan the keychain ACLs and TCC grants the update was asked to preserve
-    (#123748). No-op with a publisher identity (CSC_LINK / APPLE_SIGNING_IDENTITY;
-    callers may pass the decision so a later dotenv load can't reverse it) or an
-    intact Developer ID signature. ``release_dir`` signs the STAGED bundle before
-    promotion. Never raises.
+    entitlements. A configured ``desktop.macos_signing_identity`` is mandatory in
+    this fork: when it fails the existing bundle is kept and no ad-hoc fallback
+    runs (#121857, #123748) — a weaker signature would orphan the keychain ACLs
+    and TCC grants the update was asked to preserve. No-op with a publisher
+    identity (CSC_LINK / APPLE_SIGNING_IDENTITY; callers may pass the decision so
+    a later dotenv load can't reverse it) or an intact Developer ID signature.
+    ``release_dir`` signs the STAGED bundle before promotion. Never raises.
     """
     if sys.platform != "darwin":
         return True
@@ -895,26 +894,16 @@ def _desktop_macos_relaunchable_fixup(
                     "desktop.macos_signing_identity in config.yaml) and update again."
                 )
                 return False
-            # A configured cert can fail while the login keychain is locked (an SSH
-            # update, #121857). For a locally-signed install, identifier-pinned ad-hoc
-            # still keeps the designated requirement and entitlements — TCC re-prompts
-            # once — where the cdhash-only ``--deep --sign -`` would reset every grant
-            # on each rebuild.
+            # FORK RULE: a configured desktop.macos_signing_identity is mandatory — never
+            # fall back to ad-hoc. A locked login keychain (SSH update, #121857) fails here
+            # instead; rerun the update from the logged-in session so the cert can sign.
             print(
-                f"  (warning: configured macOS signing identity failed: {identity!r} ({exc}); "
-                "falling back to identifier-pinned ad-hoc — TCC grants may need one "
-                "re-prompt; run the update from the logged-in session to keep the "
-                "certificate anchor)"
+                f"  ✗ macOS signing identity {configured!r} failed ({exc}); keeping the existing "
+                "app (no ad-hoc fallback — desktop.macos_signing_identity is mandatory). Run "
+                "the update from the logged-in session (unlocked login keychain) or fix the "
+                "identity, then update again."
             )
-            try:
-                if _desktop_macos_local_codesign(app, desktop_dir=desktop_dir, identity="-"):
-                    print(
-                        "  → macOS desktop signed with stable ad-hoc identity; "
-                        "TCC grants persist across rebuilds"
-                    )
-                    return True
-            except Exception as adhoc_exc:
-                exc = adhoc_exc
+            return False
         print(f"  (warning: stable macOS signing failed ({exc}); using legacy ad-hoc sign)")
     return _macos_legacy_adhoc_resign(codesign, app)
 
