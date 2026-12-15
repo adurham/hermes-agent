@@ -1,0 +1,38 @@
+--- a/tests/test_many_branches.py
++++ b/tests/test_many_branches.py
+@@ -1,6 +1,7 @@
+ """A push that publishes several branches: every one of them is read, and a rig on any blocks it."""
+ import os
+ import unittest
++from unittest import mock
+ 
+ from tests_support import GitRepoCase  # first: it puts plugin/ on sys.path
+ from foreman import gate
+@@ -128,6 +129,27 @@
+         self.assertEqual(d["action"], "block")
+         self.assertNotIn("(branch", d["message"])  # one branch: no annotation
+ 
++    def test_a_verified_release_merge_is_excluded_from_each_branch(self):
++        # A branch with no remote-tracking tip is read from the base branch. A verified upstream release merged
++        # into it brings the release's own files: they must be skipped there too, as a single-branch push does.
++        self.git("checkout", "-q", "-b", "release", "main")
++        self.write("tests/test_app.py", SKIP + "\ndef test_x():\n    assert True\n")
++        self.commit("release: a skip marker")
++        self.release = self.git("rev-parse", "HEAD").strip()
++        self.git("checkout", "-q", "-b", "feature", "main")
++        self.write("feature.txt", "x = 1\n")
++        self.commit("feature: its own change")
++        self.git("merge", "-q", "--no-edit", "release")
++        self.git("checkout", "-q", "main")
++        with mock.patch.object(gate, "_verified_upstream_release_commits",
++                               return_value=([], [])):
++            d = terminal("git push origin main feature", self.root)
++        self.assertEqual(d["action"], "block")
++        self.assertIn("[test-skipped]", d["message"])
++        with mock.patch.object(gate, "_verified_upstream_release_commits",
++                               return_value=([self.release], ["v9.9.9"])):
++            self.assertIsNone(terminal("git push origin main feature", self.root))
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

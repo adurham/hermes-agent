@@ -45,6 +45,10 @@ what is still not true.
     `archivedSessionEntries` so `CommandPaletteBody` stays at 300 lines (upstream's archived filter pushed it to
     304), and records a reviewed `FILE_LINES` waiver on `store/session-states.test.ts` (2027 vs 2000; upstream's
     visit-replay regression tests add 56 lines to a 1972-line file).
+  - `scripts/fork/foreman_overlay/0005-multi-ref-release-exclusion.patch`: `gate._multi_ref_report` read a
+    branch with no remote-tracking tip using a bare `scan_range` call with no verified-release exclusion, so
+    `git push origin main merge/v1.0.4` blocked on 15 findings in v1.0.4's own files; the else branch now
+    verifies the release for that head (sharing the push's cached upstream listing) and passes `exclude`.
 - **Evidence**: Python — approval 3839 passed / 1 skipped; cron lifecycle + script_reader 145 passed;
   `test_lifecycle_guard_datafiles` 13 passed; config schema + fallback 7 passed; gateway admission/authority 14
   passed; `SCHEMA_VERSION` 35 on both sides. Desktop — `message-render-boundary` 16 passed; the 142-file UI
@@ -54,7 +58,8 @@ what is still not true.
   `user-message-edit-gesture.test.tsx` and `list-session-scroll.test.tsx` — pass individually and in normal full
   runs on both trees); command-palette + session-states 125 passed, chat overlay/new-tab/portal/projects 391
   passed; renderer `tsc --noEmit` clean; oxlint clean on touched files; `--only health` 0 blocking / 5 advisory;
-  `gen_gateway_contracts.py --check` clean.
+  `gen_gateway_contracts.py --check` clean; Foreman overlay 0005 applied and `test_gate.py` +
+  `test_many_branches.py` 147 passed.
 - **Still not true**: `list-restore-composer-resize.test.tsx > a settled bottom target ignores a composer-only
   resize but still follows transcript growth` fails identically on main (pre-existing, untouched here). The
   `store/session-states.test.ts` `FILE_LINES` waiver (2027 lines vs the 2000 target) stays until the store suite
