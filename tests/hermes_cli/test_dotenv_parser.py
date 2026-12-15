@@ -162,7 +162,7 @@ class TestLaunchAndRoutedParity:
         launch_home.mkdir()
         managed_dir.mkdir()
         monkeypatch.setenv("HERMES_HOME", str(launch_home))
-        monkeypatch.setattr("hermes_cli.managed_scope.get_managed_dir", lambda: managed_dir)
+        monkeypatch.setattr("hermes_cli.managed_scope.get_managed_dirs", lambda: (managed_dir,))
 
         (launch_home / ".env").write_text("TELEGRAM_BOT_TOKEN=user-tok\n", encoding="utf-8")
         (managed_dir / ".env").write_text("TELEGRAM_BOT_TOKEN=managed-tok\n", encoding="utf-8")
@@ -178,7 +178,7 @@ class TestLaunchAndRoutedParity:
         managed_dir.mkdir()
         monkeypatch.setenv("HERMES_HOME", str(home))
         monkeypatch.delenv("MY_CHOICE", raising=False)
-        monkeypatch.setattr("hermes_cli.managed_scope.get_managed_dir", lambda: managed_dir)
+        monkeypatch.setattr("hermes_cli.managed_scope.get_managed_dirs", lambda: (managed_dir,))
 
         (managed_dir / ".env").write_text(
             "MY_CHOICE=decline\nHERMES_DASHBOARD_BASIC_AUTH_PASSWORD=managed-pass-9999\n",
@@ -205,7 +205,7 @@ class TestLaunchAndRoutedParity:
         routed_home.mkdir(parents=True)
         managed_dir.mkdir()
         monkeypatch.setenv("HERMES_HOME", str(launch_home))
-        monkeypatch.setattr("hermes_cli.managed_scope.get_managed_dir", lambda: managed_dir)
+        monkeypatch.setattr("hermes_cli.managed_scope.get_managed_dirs", lambda: (managed_dir,))
 
         (routed_home / ".env").write_text("DATA_DIR=${HERMES_HOME}/data\n", encoding="utf-8")
         assert build_profile_secret_scope(routed_home)["DATA_DIR"] == f"{routed_home}/data"
@@ -223,7 +223,7 @@ class TestLaunchAndRoutedParity:
         routed_home = launch_home / "profiles" / "sat"
         routed_home.mkdir(parents=True)
         monkeypatch.setenv("HERMES_HOME", str(launch_home))
-        monkeypatch.setattr("hermes_cli.managed_scope.get_managed_dir", lambda: None)
+        monkeypatch.setattr("hermes_cli.managed_scope.get_managed_dirs", lambda: ())
         monkeypatch.setenv("LAUNCH_ONLY_TOKEN", "launch-secret")
         (routed_home / ".env").write_text("SAT_TOKEN=${LAUNCH_ONLY_TOKEN:-sat-default}\n", encoding="utf-8")
         (launch_home / ".env").write_text("OWN_TOKEN=${LAUNCH_ONLY_TOKEN:-launch-default}\n", encoding="utf-8")

@@ -43,7 +43,7 @@ from hermes_constants import (
     apply_secure_dir_policy, get_managed_system)
 # Re-export from hermes_constants — canonical definition lives there.
 from hermes_constants import LAUNCH_ONLY_ENV_KEYS, get_hermes_home, is_launch_only_env_key, get_process_hermes_home
-from utils import atomic_replace, fast_safe_load, file_cache_version, file_signature, mkstemp_beside
+from utils import atomic_replace, fast_safe_load, file_signature, mkstemp_beside
 from hermes_cli.config_set_scalars import _SCALAR_WORDS, _coerce_float, _coerce_int, _legacy_boolean_word, _quoted_bool
 from hermes_cli.config_issues import ConfigIssue, _issue
 from hermes_cli.config_env_refs import _env_ref_lookup, one_override_scope_per_read, process_env_key
@@ -1879,23 +1879,20 @@ def apply_terminal_config_to_env(
 
 def _load_config_cache_sig(config_path: Path, *, ignore_user: bool = False) -> tuple[Optional[tuple[Any, ...]], Optional[tuple[Any, ...]]]:
     """Return ``(user_sig, cache_sig)`` for ``_LOAD_CONFIG_CACHE`` (racy-clean guarded, see ``config_cache_version``).
-    The managed config file's signature is folded in (zeros = none) so editing it invalidates
-    the merged result. ``cache_sig`` is None only when neither file exists (nothing to cache on),
-    except for *ignore_user* (the ``--ignore-user-config`` defaults view), signed by the managed file alone."""
+    Every managed layer's config file signature is folded in as ONE trailing element (``()`` = none)
+    so editing, adding or removing a layer invalidates the merged result. ``cache_sig`` is None
+    only when no file exists (nothing to cache on), except for *ignore_user* (the
+    ``--ignore-user-config`` defaults view), signed by the managed layers alone."""
     try:
         user_sig: Optional[tuple[Any, ...]] = None if ignore_user else config_cache_version(config_path)
     except FileNotFoundError:
         user_sig = None
-    managed_dir = managed_scope.get_managed_dir()
-    try:
-        managed_sig = file_cache_version(managed_dir / "config.yaml") if managed_dir else (0, 0, 0, 0, "")  # config-reader: ok — managed overlay
-    except OSError:
-        managed_sig = (0, 0, 0, 0, "")
+    managed_sig = managed_scope.config_file_signature()
     if ignore_user:
-        return None, (0, 0, 0, 0, "", *managed_sig)
-    if user_sig is None and managed_sig == (0, 0, 0, 0, ""):
+        return None, (0, 0, 0, 0, "", managed_sig)
+    if user_sig is None and not managed_sig:
         return None, None
-    return user_sig, (*(user_sig or (0, 0, 0, 0, "")), *managed_sig)
+    return user_sig, (*(user_sig or (0, 0, 0, 0, "")), managed_sig)
 
 
 def _last_known_good_fallback(config_path: Path, path_key: str, cache_sig, exc: Exception) -> Optional[dict[str, Any]]:
@@ -2423,9 +2420,8 @@ def require_env_writable(key: str, action: str) -> None:
 
 
 def _managed_source(filename: str):
-    """``<managed dir>/<filename>`` for refusal messages, or a generic label without a managed dir."""
-    managed_dir = managed_scope.get_managed_dir()
-    return (managed_dir / filename) if managed_dir else "the managed scope"
+    """The managed ``<dir>/<filename>`` file(s) for refusal messages, or a generic label without one."""
+    return managed_scope.describe_source(filename)
 
 
 def save_env_value(key: str, value: str, env_path: Optional[Path] = None):

@@ -570,10 +570,9 @@ def resolve_home_dotenv_layers(home: Path, *, include_managed: bool = True, proc
     from hermes_cli import managed_scope
 
     home = Path(home)
-    managed_dir = managed_scope.get_managed_dir() if include_managed else None
+    managed_paths = [d / ".env" for d in managed_scope.get_managed_dirs()] if include_managed else []
     own_path = None if _home_runs_elsewhere(home) else home / ".env"
-    managed_path = managed_dir / ".env" if managed_dir is not None else None
-    if own_path is None and managed_path is None:
+    if own_path is None and not managed_paths:
         return {}, {}
     live_env = None
     if lookup_env is not None:
@@ -606,7 +605,10 @@ def resolve_home_dotenv_layers(home: Path, *, include_managed: bool = True, proc
         return values
 
     own = layer(own_path)
-    return own, layer(managed_path)
+    managed: dict[str, str] = {}
+    for managed_path in managed_paths:  # lowest precedence first: /etc/hermes is read last and wins per key
+        managed.update(layer(managed_path))
+    return own, managed
 
 
 def _release_bridge_claim(name: str) -> None:
@@ -746,11 +748,10 @@ def _bootstrap_env(home: Path | None = None, project_env: Path | None = None, *,
     try:
         from hermes_cli import managed_scope
 
-        managed_dir = managed_scope.get_managed_dir()
+        managed_dirs = managed_scope.get_managed_dirs()
     except Exception:  # health: allow BLE001 -- managed scope never blocks startup, as in _apply_managed_env
-        managed_dir = None
-    if managed_dir is not None:
-        layers.append((managed_dir / ".env", True))
+        managed_dirs = ()
+    layers.extend((managed_dir / ".env", True) for managed_dir in managed_dirs)
     for path, override in layers:
         try:
             assignments = _dotenv_assignments(path)
@@ -1111,16 +1112,15 @@ def _apply_managed_env(*, load_pass: int | None = None) -> None:
         from hermes_cli import managed_scope
 
         managed_scope.check_strict()
-        managed_dir = managed_scope.get_managed_dir()
+        managed_dirs = managed_scope.get_managed_dirs()
     except Exception:
         return
-    if managed_dir is None:
-        return
-    managed_env = managed_dir / ".env"
-    if not managed_env.exists():
-        return
-    _sanitize_env_file_if_needed(managed_env)
-    _load_dotenv_with_fallback(managed_env, override=True, load_pass=load_pass, managed=True)
+    for managed_dir in managed_dirs:  # lowest precedence first: /etc/hermes is applied last and wins
+        managed_env = managed_dir / ".env"
+        if not managed_env.exists():
+            continue
+        _sanitize_env_file_if_needed(managed_env)
+        _load_dotenv_with_fallback(managed_env, override=True, load_pass=load_pass, managed=True)
 
 
 def _revoke_secret_source_writes(home_path: Path, *, keep) -> None:
