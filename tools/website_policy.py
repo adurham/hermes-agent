@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
+from hermes_cli import managed_scope
 from hermes_constants import get_hermes_home
 from utils.url_safety import _normalize_hostname as _normalize_host
 
@@ -78,7 +79,6 @@ def _require_mapping(value: Any, label: str) -> dict[str, Any]:
 
 
 def _load_policy_config(config_path: Path) -> dict[str, Any]:
-    from hermes_cli import managed_scope
     from hermes_cli.config_backend import config_exists, read_config_doc
     config: Any = {}
     if config_exists(config_path):

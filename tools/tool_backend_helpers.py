@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from agent.secret_scope import UnscopedSecretError, current_secret_scope, get_secret, is_multiplex_active
+from hermes_cli import managed_scope
 from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
@@ -265,7 +266,6 @@ def _raw_section(section: str) -> dict[str, Any] | None:
     """The RAW (unmerged) config.yaml mapping for ``section``, or None. No defaults, but the managed
     overlay applies: an administrator's pinned selection is an explicit selection too."""
     try:
-        from hermes_cli import managed_scope
         from hermes_cli.config import read_raw_config_readonly
         cfg = managed_scope.apply_managed_overlay(read_raw_config_readonly() or {})
         raw = cfg.get(section) if isinstance(cfg, dict) else None

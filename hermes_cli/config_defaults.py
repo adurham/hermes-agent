@@ -1756,10 +1756,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # enabled (e.g. `elevenlabs`). False = require explicit pip install for everything beyond
         # the base set (restricted/audited/air-gapped environments).
         "allow_lazy_installs": True,
-        # Per-feature veto for lazy installs: pm package / extra names (e.g. "tts-premium") that are
-        # never installed on demand even while allow_lazy_installs is True. Explicit
-        # `hermes pm install` still works. Enforced in pm/install.py (_is_feature_blocked).
-        "blocked_features": [],
+        "blocked_features": [],  # pm package/extra names never lazy-installed (pm/install.py::_is_feature_blocked)
     },
 
     "cron": {
@@ -2682,7 +2679,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "_config_version": 58,  # Config schema version - bump this when adding new required fields
 }
-
 
 from hermes_cli.config_defaults_env import OptionalEnvVars, _base_url, _env, _msg, _prov, _setting, _skill, _tool
 
