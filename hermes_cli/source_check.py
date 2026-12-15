@@ -630,6 +630,7 @@ def check_for_updates(*, install_root: Path | None = None, home: Path | None = N
     Only the default (running installation) may use HERMES_REVISION. An explicit
     target must never inherit the host process's embedded revision or stamp.
     """
+    from hermes_cli import managed_scope
     from hermes_cli.config import get_project_root, require_readable_config_before_write
     from hermes_cli.steward import read_install_stamp
     from hermes_cli.update_channel import (
@@ -654,13 +655,14 @@ def check_for_updates(*, install_root: Path | None = None, home: Path | None = N
         return {**result, **unsupported}
     profile_config: dict | None = None
     if passive:
-        profile_config = require_readable_config_before_write(home / "config.yaml")
+        # The user file read fails closed; the managed overlay then pins updates.* / the channel on top.
+        profile_config = managed_scope.apply_managed_overlay(require_readable_config_before_write(home / "config.yaml"))
         if (profile_config.get("updates") or {}).get("check") is False:
             return {**result, "reason": "disabled"}
     if profile_config is not None and home == root_cfg_path.parent.resolve():
         channel_config = profile_config
     else:
-        channel_config = read_channel_config(raw_home)
+        channel_config = managed_scope.apply_managed_overlay(read_channel_config(raw_home))
     channel = resolve_update_channel(channel_config, root) if channel is None else validate_name(channel)
     forward_only = rides_default_channel(channel_record(channel_config, root), channel, root)
     co = _read_checkout(root, _installed_git(git), embedded)
