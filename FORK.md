@@ -1,10 +1,10 @@
 # This tree
 
-Hermes Agent **v1.0.3** (upstream `0d1146454c1`, merged `--no-ff` from `v1.0.0`) plus a small, audited surface
+Hermes Agent **v1.0.4** (upstream `3158e0779ad`, merged from `v1.0.3`) plus a small, audited surface
 of local changes. Every local change was re-applied onto the pure tag from the previous fork, one unit per
 commit, with its tests; nothing was carried over merely because it existed.
 
-- **Upstream**: `NousResearch/hermes-agent` at `v1.0.3` (`0d1146454c1`). `git log v1.0.3..main` is the local surface.
+- **Upstream**: `NousResearch/hermes-agent` at `v1.0.4` (`3158e0779ad`). `git log v1.0.4..main` is the local surface.
 - **Previous fork**: `git tag pre-v1.0-main` (`734e764abad`). It is an ancestor of `main` via
   `git merge -s ours`, so `hermes update` fast-forwards and future upstream merges get `v1.0.0` as
   their merge base. The tag exists for rollback and for `git log v1.0.0..pre-v1.0-main`, which is
@@ -18,6 +18,51 @@ commit, with its tests; nothing was carried over merely because it existed.
 
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
+
+### 2026-12-15 — synced fork onto upstream v1.0.4
+
+- **Symptom**: the fork was on v1.0.3 (`0d1146454c1`); upstream `v1.0.4` (`3158e0779ad`) was 481 commits
+  ahead and not merged.
+- **Cause**: the v1.0.4 merge touched 1,353 files and overlapped the fork's local surface: `cron/lifecycle_guard.py`
+  (upstream independently adopted the fork's "direct run needs an x bit" walk with `by_shell`/`soft` and
+  `_read_walk_candidate`), `gateway/session_authority.py` (upstream moved the drain read onto `store.aio`),
+  `hermes_cli/config_defaults.py` (upstream's typed `FallbackSection` now owns the approval block), and nine
+  desktop files where upstream reworked the same tab strip, thread and projects code the fork touches. A later
+  merge of main's transcript-suppression extraction (`89f960a6396`) left one upstream call site on the old name:
+  `FloatingComposerSurface suppressOverlay={routeSessionMismatch}`.
+- **Fix**:
+  - Merge commit `fabdae6ab02` (12 conflicts resolved): `cron/lifecycle_guard.py` keeps upstream's
+    `by_shell`/`soft`/`_read_walk_candidate` and re-applies the fork's `_DataSizeRefusal`/`_SCRIPT_SUFFIXES`
+    exemption keyed on `not by_shell`; `gateway/session_authority.py` uses
+    `store.aio.admissions.list(order='head')`; `on_policy_refusal` moved into `FallbackSection` FIELDS (plus
+    `tests/hermes_cli/test_config_schema.py`); desktop keeps `display.new_tab_target`, the main-chat-first fold,
+    the thread resize pin and message-row id-swap boundary alongside upstream's per-key single-flight new-tab,
+    status filter, archived ordering and low-disk worktree retry.
+  - `180329dfbea` — the tap teardown race keeps upstream's `isTransientPortalUnmountError` portal recovery and
+    drops the fork's duplicate `isTransientLookupError` pattern; regenerates `apps/shared/src/gateway-contract.openrpc.json`.
+  - `784b0f3152a` merges main (`89f960a6396`, the transcript-suppression hook + approval health fixes) into the
+    branch; `7a95bda326c` folds the renamed hook into `suppressOverlay={transcriptSuppressed}`, extracts
+    `archivedSessionEntries` so `CommandPaletteBody` stays at 300 lines (upstream's archived filter pushed it to
+    304), and records a reviewed `FILE_LINES` waiver on `store/session-states.test.ts` (2027 vs 2000; upstream's
+    visit-replay regression tests add 56 lines to a 1972-line file).
+- **Evidence**: Python — approval 3839 passed / 1 skipped; cron lifecycle + script_reader 145 passed;
+  `test_lifecycle_guard_datafiles` 13 passed; config schema + fallback 7 passed; gateway admission/authority 14
+  passed; `SCHEMA_VERSION` 35 on both sides. Desktop — `message-render-boundary` 16 passed; the 142-file UI
+  selection ran 1212/1213 passed, its single failure (`list-restore-composer-resize.test.tsx > a settled bottom
+  target ignores a composer-only resize...`, 4560 vs 1000) reproduces identically on untouched main and those test
+  files are byte-identical to main (the two timeouts seen in an overloaded earlier run —
+  `user-message-edit-gesture.test.tsx` and `list-session-scroll.test.tsx` — pass individually and in normal full
+  runs on both trees); command-palette + session-states 125 passed, chat overlay/new-tab/portal/projects 391
+  passed; renderer `tsc --noEmit` clean; oxlint clean on touched files; `--only health` 0 blocking / 5 advisory;
+  `gen_gateway_contracts.py --check` clean.
+- **Still not true**: `list-restore-composer-resize.test.tsx > a settled bottom target ignores a composer-only
+  resize but still follows transcript growth` fails identically on main (pre-existing, untouched here). The
+  `store/session-states.test.ts` `FILE_LINES` waiver (2027 lines vs the 2000 target) stays until the store suite
+  is split. The 5 advisory health findings (HX015/HX012 in `gateway/run_idle_exit.py`,
+  `persistence/sqlite/_state/repair.py`, `persistence/sqlite/gateway/_hosted_rooms_legacy_import.py` and
+  `scripts/desktop_rig/scenarios/stale_goal_dismiss.py`) remain non-blocking and pre-existing. Live
+  `hermes-gateway` / `hermes-desktop-serve` and the MacBook app keep running pre-merge code until `hermes update`
+  and the MacBook rebuild complete.
 
 ### 2026-12-14 — the sidebar's icon rail width is a config key
 
