@@ -206,7 +206,8 @@ def _raw_words(text: str) -> list[tuple[int, int, bool]] | None:
                 start = i
             if kind == "quote":
                 quoted = True
-    except Exception:
+    except Exception:  # health: allow BLE001 -- an unreadable scan is the documented None outcome:
+        # the caller then treats the ssh payload as unreviewable rather than failing the gate.
         return None
     if start is not None:
         words.append((start, len(text), quoted))
