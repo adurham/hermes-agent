@@ -146,18 +146,21 @@ class PluginChoice:
 
     def is_disabled(self, plugin_dir: Path, name: str) -> bool:
         """Whether ``plugins.disabled`` lists the plugin under any spelling the plugin commands write:
-        the provider name, its directory name or its manifest ``name:`` (read without importing)."""
+        the provider name, its directory name or its manifest ``name:`` (read without importing). An
+        entry may be an ``fnmatch`` pattern, as in ``gate_manifest``."""
+        from hermes_cli.plugins_discovery import disabled_match
         from pm.plugins_state import plugin_spellings
 
-        return bool(self.disabled and plugin_spellings(plugin_dir, name) & self.disabled)
+        return bool(self.disabled and disabled_match(plugin_spellings(plugin_dir, name), self.disabled))
 
     def allows_import(self, plugin_dir: Path, name: str) -> bool:
         """A user plugin's code may run for a listing only when it is turned on: selected for this
         category or in ``plugins.enabled``, and not in ``plugins.disabled``."""
+        from hermes_cli.plugins_discovery import disabled_match
         from pm.plugins_state import plugin_spellings
 
         spellings = plugin_spellings(plugin_dir, name)
-        if spellings & self.disabled:
+        if disabled_match(spellings, self.disabled):
             return False
         return name == self.selected or bool(spellings & self.enabled)
 
