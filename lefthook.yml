@@ -65,4 +65,4 @@ pre-push:
     # regression against the pushed tree, before a reboot can run it. The two fork-only tests in
     # this list land with the port-S5 persistence/gateway port; reconcile the list when it merges.
     - name: fork contract gate
-      run: "scripts/run_tests.sh tests/persistence_sqlite/core/test_queued_head_order_parity.py tests/contracts/authority tests/gateway/test_startup_detached_recovery_real_store.py"
+      run: "scripts/run_tests.sh tests/persistence_sqlite/core/test_queued_head_order_parity.py tests/contracts/authority tests/gateway/test_startup_detached_recovery_real_store.py tests/hermes_cli/test_managed_scope_capabilities.py tests/hermes_cli/test_managed_scope_strict.py tests/hermes_cli/test_managed_scope_save.py tests/hermes_cli/test_dashboard_plugin_user_dir_policy.py"

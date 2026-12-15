@@ -65,7 +65,7 @@ def test_green_run_passes_every_existing_path_and_wins(tmp_path, monkeypatch):
     ok, reason, tail = update_contract_gate.run_contract_gate(tmp_path)
 
     assert ok is True and tail == ""
-    assert "3 path(s) green" in reason
+    assert f"{len(PATH_KEYS)} path(s) green" in reason  # every listed path, whatever the list holds
     assert argv_file.read_text(encoding="utf-8").splitlines() == list(PATH_KEYS)
 
 

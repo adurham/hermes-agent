@@ -19,6 +19,42 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-15 — the managed-scope hardening is back, and the contract gate keeps it
+
+- **Symptom**: the polaris launcher refused to start this tree. `polaris/launcher.py` requires
+  `hermes_cli/managed_scope.py` to declare a module-level literal tuple `MANAGED_SCOPE_CAPABILITIES` holding nine
+  names (`REQUIRED_FORK_CAPABILITIES`), and a v1.0.x tree declared none: the behaviours behind them were gone too.
+- **Cause**: the v1.0 cutover rebuilt `v1.0-base` from pure `v1.0.0` plus the KEEP units (`NOTES-S6.md:241-256`, "all-or-nothing
+  revert wave"), and the managed-scope work was not a KEEP unit. Nothing in the pre-push list, the workflow or the
+  updater's gate touched it, so the loss merged cleanly and was found when the launcher refused to boot.
+- **Fix**: the pre-cutover units are re-applied onto `v1.0.3`, one signed commit each, in dependency order
+  (`git log --grep 'cherry picked from commit'`): `HERMES_MANAGED_STRICT=1` fails closed; `HERMES_MANAGED_DIR` layers under
+  `/etc/hermes`; `save_config` keeps the user's own values for managed keys (new fork-only
+  `hermes_cli/config_managed_save.py`); the gates that read the raw user config apply the overlay; `security.blocked_features`
+  vetoes lazy installs by bare and `platform.` name; `plugins.disabled` takes `fnmatch` patterns; `plugins.allow_user_dir` /
+  `user_dir_allowlist` close `<HERMES_HOME>/plugins`; `plugins.toolsets_opt_in`; the dashboard plugin API honors the same
+  plugin policy; then the declaration, last, so it is only ever true when everything it names is on the branch. v1.0.3
+  already routed `url_safety`, `env_passthrough`, `credential_files` and `apply_terminal_config_to_env` through the
+  overlay, so those hunks are upstream's. The fork's env switch (`HERMES_MANAGED_STRICT`) stays separate from v1.0.3's
+  explicit `strict=` argument: the env switch fails closed with a last-good fallback, the argument raises raw.
+  Where v1.0.3 moved code the change follows it: the toolset resolver is `tools/toolsets.py`, the user/memory plugin
+  listing is `plugins/plugin_loader.py::PluginChoice`, and the MCP trust gate is `tools/mcp/policy.py`.
+- **Guard**: `CONTRACT_TEST_PATHS` (`hermes_cli/update_contract_gate.py`), the `lefthook.yml` "fork contract gate" line and
+  `.github/workflows/fork-contract-gate.yml` now also run `test_managed_scope_capabilities.py`, `test_managed_scope_strict.py`,
+  `test_managed_scope_save.py` and `test_dashboard_plugin_user_dir_policy.py`; `test_update_contract_gate.py` keeps the three lists
+  identical. The capability test fails when a name is removed from the tuple, and the other three fail when the behaviour goes.
+- **Evidence**: 388 passed, 0 failed, 6 skipped over the 30 managed-scope, plugin-policy, blocked-features, config and
+  contract-gate test files; the 7-path contract list is green (`run_contract_gate('.')` -> `(True, '7 path(s) green', '')`,
+  978 tests); the polaris launcher's own `_read_fork_capabilities()` reads all nine names and `_check_fork_capabilities()`
+  returns `None`. Tests moved to v1.0.3's seams, assertions unchanged: `get_managed_dir` -> `get_managed_dirs` in the cron, env-loader
+  and dotenv tests, `url_safety` / `env_passthrough` imports, and the plugin-toolset fixture.
+- **Still not true**: the managed leaves in a live `~/.hermes/config.yaml` that the v56->v58 migration dropped are not restored
+  by this change (restore them from the dated backup once the fixed tree is live), and the `migration-worker` profile's config
+  shrank the same way. Seven provider/session tests that start a child process read the host's real `/etc/hermes/config.yaml`
+  (`plugins.allow_user_dir: false`) because `_under_pytest()` is only true inside pytest itself; they pass on a host without
+  one. The other capability tests (layered dirs, policy readers, blocked features, globs, user-dir allowlist, toolsets opt-in)
+  are not in the contract gate: the declaration test guards the names, not those behaviours.
+
 ### 2026-12-14 — the sidebar's icon rail width is a config key
 
 - **Symptom**: the owner asked whether the collapsed left bar's spacing was configurable — 80px of rail around a
@@ -390,6 +426,13 @@ what is still not true.
 - **Desktop**: the tab-strip replay order and reorder-only drags, thread reading position,
   terminal-follows-project, About naming the backend's own commit, the stale-build/stale-backend
   wording, the subagent roster chip, and Bot Chat as the agent's main chat.
+- **Managed scope**: the policy layer an administrator pins from `/etc/hermes` (or `HERMES_MANAGED_DIR`) — strict
+  mode, layered managed dirs, `save_config` keeping the user's own values, overlay-aware raw config readers,
+  `security.blocked_features`, `plugins.disabled` globs, `plugins.allow_user_dir` / `user_dir_allowlist`,
+  `plugins.toolsets_opt_in`, and the dashboard plugin API's plugin policy. The fork keeps it because the polaris launcher's
+  `REQUIRED_FORK_CAPABILITIES` refuses to start a tree whose `hermes_cli/managed_scope.py` does not declare all nine
+  `MANAGED_SCOPE_CAPABILITIES`; the v1.0 cutover dropped it and 2026-12-15 put it back. New code lives in fork-only
+  modules where it can (`hermes_cli/config_managed_save.py`).
 
 ## What lives outside the tree (plugins)
 
