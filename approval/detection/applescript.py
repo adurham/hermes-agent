@@ -25,8 +25,17 @@ A read-only call whose program is a literal ``-e`` argument (``get name of first
 process whose frontmost is true``, ``get the name of every disk``, ``activate``, ``display
 notification``) is not flagged and behaves exactly as before.
 
-Both descriptions are in ``SMART_MANUAL_ONLY_DESCRIPTIONS``: smart mode never asks the guardian
-LLM about them, and a human answer covers this one command (no session/always grant).
+One ssh hop is read back: the remote shell's own text is on this command line, so a benign,
+fully visible program behind it is reported as :data:`OSASCRIPT_LITERAL_WRAPPED_DESCRIPTION`
+instead of the unreviewable class. That class is not manual-only, but the gate still refuses to
+let one answer cover the next command, and only an operator who names it in
+``approvals.smart_judgeable_classes`` lets the guardian LLM judge it. A risky program behind the
+same hop keeps the unreviewable description: its APPROVE is still not the owner's consent.
+
+Both manual descriptions are in ``SMART_MANUAL_ONLY_DESCRIPTIONS``: smart mode never asks the
+guardian LLM about them, and a human answer covers this one command (no session/always grant).
+The visible-behind-one-ssh-hop class is not on that list, but every osascript class stays one
+command per answer, and the guardian judges the visible class only when the operator opts in.
 """
 
 import re
@@ -40,6 +49,18 @@ OSASCRIPT_RISKY_DESCRIPTION = (
 OSASCRIPT_OPAQUE_DESCRIPTION = (
     "osascript program comes from a script file, pipe, carrier or expansion and cannot be reviewed"
 )
+OSASCRIPT_LITERAL_WRAPPED_DESCRIPTION = (
+    "osascript program is a visible -e argument but another step runs it (ssh or a wrapper), "
+    "so the whole effect needs review (osascript)"
+)
+# Internal marker: a fully visible, benign program read one level down (inside an ssh payload).
+# Never returned for a top-level command, so it cannot become a pattern key or an allowlist entry.
+_OSASCRIPT_LITERAL_MARK = "osascript:literal-visible"
+
+# Every osascript class, for the gate's "one command only" rule (see approval.gate._ask_human).
+_OSASCRIPT_CLASS_DESCRIPTIONS = frozenset({
+    OSASCRIPT_RISKY_DESCRIPTION, OSASCRIPT_OPAQUE_DESCRIPTION, OSASCRIPT_LITERAL_WRAPPED_DESCRIPTION,
+})
 
 # Verbs whose effect can discard unsaved work, mutate files, synthesize input or escape to a shell.
 _RISKY_RE = re.compile(
@@ -88,8 +109,12 @@ def classify_osascript(text: str) -> set[str]:
     return set().union(*(_classify(r) for r in readings | {re.sub(r"\\\r?\n", "", r) for r in readings}))
 
 
-def _classify(text: str) -> set[str]:
-    """One reading of :func:`classify_osascript`. A heredoc body is consumed with its command."""
+def _classify(text: str, depth: int = 0) -> set[str]:
+    """One reading of :func:`classify_osascript`. A heredoc body is consumed with its command.
+
+    *depth* is 0 for the command the operator is actually running and 1 when re-reading the
+    payload of one ssh hop (see :func:`_carried_program_description`); only a nested reading
+    reports a benign visible program, as :data:`_OSASCRIPT_LITERAL_MARK`."""
     from approval.detection.patterns import _iter_shell_command_word_spans, _shell_command_segment
 
     found: set[str] = set()
@@ -106,7 +131,8 @@ def _classify(text: str) -> set[str]:
             if _expands(word) and (_mentions_osascript(segment) or word[:1] in ("$", "`")):
                 found.add(OSASCRIPT_OPAQUE_DESCRIPTION)  # executable chosen at run time (`X=osascript; $X`)
             elif _mentions_osascript(args) and _runs_its_arguments(name, args):
-                found.add(OSASCRIPT_OPAQUE_DESCRIPTION)  # `sh -c "osascript ..."`, `xargs osascript`
+                # `sh -c "osascript ..."`, `xargs osascript`, `ssh mac 'osascript ...'`
+                found.add(_carried_program_description(name, args, depth))
             continue
         program, opaque, jxa, heredoc = _osascript_program(args, _PROGRAMS[name])
         if heredoc is not None:
@@ -116,11 +142,105 @@ def _classify(text: str) -> set[str]:
             # opens no quote), so only a backslash keeps a `$` or backtick from expanding.
             opaque = opaque or (not quoted and re.search(r"(?<!\\)(?:\\\\)*[$`]", body) is not None)
             program += "\n" + body
-        if opaque or _expands(_mask_redirect_targets(args)):
+        hidden = opaque or _expands(_mask_redirect_targets(args))
+        risky = jxa or bool(_RISKY_RE.search(program) or _RISKY_RE.search(_strip_layout(program)))
+        if hidden:
             found.add(OSASCRIPT_OPAQUE_DESCRIPTION)
-        if jxa or _RISKY_RE.search(program) or _RISKY_RE.search(_strip_layout(program)):
+        if risky:
             found.add(OSASCRIPT_RISKY_DESCRIPTION)
+        if depth and not hidden and not risky:
+            found.add(_OSASCRIPT_LITERAL_MARK)
     return found
+
+
+def _carried_program_description(name: str, args: str, depth: int) -> str:
+    """Class for an osascript run whose program rides another command's arguments.
+
+    One ssh hop is the carrier whose payload can be read back exactly — the remote shell's own
+    text sits on this command line — so a benign, fully visible program behind it is reviewable
+    (by a human, and by the guardian LLM when the operator opts that class in with
+    ``approvals.smart_judgeable_classes``). Everything else stays unreviewable: any other
+    carrier, a second ssh hop, a payload this reader cannot recover, and a payload that itself
+    reads as risky or hidden. A risky verb behind a carrier therefore never becomes reviewable —
+    it keeps the description it has today.
+    """
+    if name != "ssh" or depth:
+        return OSASCRIPT_OPAQUE_DESCRIPTION
+    payload = _ssh_payload(args)
+    if not payload:
+        return OSASCRIPT_OPAQUE_DESCRIPTION
+    inner: set[str] = set()
+    for reading in {payload, expand_ansi_c_quotes(payload)}:
+        inner |= _classify(reading, depth + 1)
+    if OSASCRIPT_OPAQUE_DESCRIPTION in inner or OSASCRIPT_RISKY_DESCRIPTION in inner:
+        return OSASCRIPT_OPAQUE_DESCRIPTION
+    if _OSASCRIPT_LITERAL_MARK in inner:
+        return OSASCRIPT_LITERAL_WRAPPED_DESCRIPTION
+    return OSASCRIPT_OPAQUE_DESCRIPTION
+
+
+# ssh options that take the next word as their value (``-i keyfile``, ``-o BatchMode=yes``).
+_SSH_OPTS_WITH_VALUE = frozenset("bcDEeFIiJLlmOopQRSWw")
+
+
+def _raw_words(text: str) -> list[tuple[int, int, bool]] | None:
+    """``(start, end, quoted)`` for every shell word of *text*, or None when quoting is unreadable.
+
+    Raw spans, not decoded values: the caller keeps the original backslashes and quotes so the
+    text it hands on is the text the shell would hand on. *quoted* is True when the word carries
+    a quote character, which is how a single-quoted ssh payload is told from an unquoted one.
+    """
+    from approval.detection.parser_budget import _scan_shell
+
+    words: list[tuple[int, int, bool]] = []
+    start: int | None = None
+    quoted = False
+    try:
+        for kind, i, j, quote in _scan_shell(text):
+            if kind == "char" and quote is None and text[i] in " \t\n":
+                if start is not None:
+                    words.append((start, i, quoted))
+                    start, quoted = None, False
+                continue
+            if start is None:
+                start = i
+            if kind == "quote":
+                quoted = True
+    except Exception:
+        return None
+    if start is not None:
+        words.append((start, len(text), quoted))
+    return words
+
+
+def _ssh_payload(args: str) -> str | None:
+    """The remote command text of one ssh hop, or None when it cannot be read with confidence.
+
+    Options before the host are skipped (a value-taking option consumes the next word), the host
+    is dropped, and the remainder is returned as raw text so the remote shell's own quoting
+    survives. A payload that is one quoted word loses exactly that one layer of quoting, because
+    the remote shell receives the unquoted content. No host, no remote command, a second hop, or
+    an unreadable line all return None: the caller then reports the class as unreviewable.
+    """
+    words = _raw_words(args)
+    if not words:
+        return None
+    i = 0
+    while i < len(words) and args[words[i][0]:words[i][1]].startswith("-"):
+        opts = args[words[i][0]:words[i][1]].lstrip("-")
+        i += 1
+        if len(opts) == 1 and opts in _SSH_OPTS_WITH_VALUE:
+            i += 1  # the option's value
+    if i >= len(words):
+        return None  # no host
+    i += 1  # the host
+    if i >= len(words):
+        return None  # no remote command
+    start, end, quoted = words[i]
+    payload = args[start:end]
+    if quoted and i == len(words) - 1 and len(payload) > 1 and payload[0] in "\"'" and payload[-1] == payload[0]:
+        payload = payload[1:-1]
+    return payload if payload.strip() else None
 
 
 def _mentions_osascript(text: str) -> bool:

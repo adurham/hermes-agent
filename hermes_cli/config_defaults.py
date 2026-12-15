@@ -1645,6 +1645,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Extra rules appended to the smart-approval guardian's SYSTEM prompt, e.g. "Always ESCALATE
         # commands touching /etc".
         "smart_policy": "",
+        # Detector classes the guardian LLM may judge although they are normally manual-only.
+        # Opt-in, default empty. Today the only accepted id is "osascript.literal_wrapped": an
+        # osascript program that is a visible -e argument behind one ssh hop. The risky and
+        # unreviewable osascript classes cannot be listed here. An unknown id voids the whole list.
+        "smart_judgeable_classes": [],
         # After this many consecutive guardian DENYs in a session, the deny message escalates to a
         # hard-stop (report to user / ask for /approve). Approval resets; 0 off.
         "denial_breaker_threshold": 3,
