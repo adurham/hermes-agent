@@ -1,3 +1,4 @@
+// health: allow FILE_LINES -- v1.0.4 merge: upstream's visit-replay regression tests (5abe8ae2786) add 56 lines to a file already at 1972 on main (cap 2000); split when this store suite is next reorganised
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 

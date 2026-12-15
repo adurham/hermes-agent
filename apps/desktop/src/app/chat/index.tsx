@@ -774,7 +774,7 @@ const ChatViewContent = memo(function ChatViewContent({
         {showChatBar && (
           <FloatingComposerSurface
             overlay={{ busy, focused: surfaceFocused, landing: landing.centered, sessionId: activeSessionId }}
-            suppressOverlay={routeSessionMismatch}
+            suppressOverlay={transcriptSuppressed}
           >
             <Suspense fallback={<ChatBarFallback />}>
               <ChatBar
