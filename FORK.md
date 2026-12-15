@@ -66,14 +66,20 @@ what is still not true.
 - **Still not true**: an SSH-run update that changes desktop inputs now fails its desktop build instead of
   signing, so run those from the logged-in session (in-app Update or the Mac's own terminal).
   `scripts/build-bundle.sh` local test artifacts stay deliberately unsigned.
-- **CI build + pull (follow-up)**: `.github/workflows/fork-desktop-signed.yml` builds `Hermes.app` on a
-  GitHub-hosted `macos-15` (arm64) runner with `hermes desktop --build-only`, signing with the Developer ID
-  certificate in repo secrets `CSC_LINK` (base64 PKCS#12 — must be legacy-encrypted or `security import` fails
-  MAC verification) / `CSC_KEY_PASSWORD`, asserts Team ID `486RRY789Y`, and publishes `Hermes-darwin-arm64.zip`
-  plus `desktop-ci.json` (commit, sha256) to the rolling `desktop-ci` release. `hermes_cli/desktop_prebuilt.py`
-  lets `build_prepared_desktop` install that app for HEAD (sha256, strict codesign, Team ID, install-stamp
-  commit) via stage-and-swap before any local compile or keychain signing; any miss falls back to the local
-  build. `tests/hermes_cli/test_desktop_prebuilt.py` covers the gates.
+- **CI build + pull (follow-up, reviewed by Fable)**: `.github/workflows/fork-desktop-signed.yml`
+  builds an ad-hoc `Hermes.app` on a GitHub-hosted macOS arm64 runner (`macos-26`, `cancel-in-progress:
+  false`, main only), then in its own step imports the Developer ID cert into an ephemeral keychain
+  (`security import -x`, no `-A`) from the `desktop-signing` environment secrets
+  `HERMES_DESKTOP_CERT_P12_B64` / `HERMES_DESKTOP_CERT_PASSPHRASE` (branch policy: main only), signs
+  through the repo's own `_desktop_macos_local_codesign`, verifies the TCC-equivalent requirement
+  (`identifier "com.nousresearch.hermes" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6]
+  and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "486RRY789Y"`),
+  and publishes `Hermes-darwin-arm64-<sha12>.zip` + `desktop-ci.json` (commit, asset, sha256, size) to the
+  rolling `desktop-ci` release. `hermes_cli/desktop_prebuilt.py` accepts a manifest whose commit is HEAD or an
+  ancestor with identical desktop inputs (`_DESKTOP_INPUT_PATHS`), caps the download at the manifest size,
+  verifies size/sha256, the same requirement and the baked install stamp, then uses the normal
+  stage-and-swap promote; arm64 only; any miss falls back to the local build.
+  `tests/hermes_cli/test_desktop_prebuilt.py` covers the gates.
 
 ### 2026-12-15 — synced fork onto upstream v1.0.4
 

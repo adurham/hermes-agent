@@ -1,27 +1,37 @@
 name: Fork Desktop Signed Build
 
 # Fork-only (never upstream): build the macOS desktop app on a GitHub-hosted
-# arm64 runner and sign it with the Developer ID certificate in the repo
-# secrets CSC_LINK (base64 .p12) / CSC_KEY_PASSWORD. The signed Hermes.app zip
-# and a small manifest (commit, sha256) are published to the rolling
-# `desktop-ci` GitHub release, which the Mac pulls from instead of building
-# locally.
+# arm64 runner, sign it with the Developer ID certificate held in the
+# `desktop-signing` environment secrets, and publish the signed Hermes.app zip
+# plus a manifest (commit, asset, sha256, size) to the rolling `desktop-ci`
+# release. The Mac pulls that instead of building locally.
 #
-# The fork's signing rule in hermes_cli/main_desktop.py refuses any ad-hoc
-# fallback when desktop.macos_signing_identity is configured; this workflow is
-# the certificate-anchored build that rule points at.
+# Custody: the certificate secrets belong to the `desktop-signing` environment
+# (deployment branch policy: main only) and are exposed ONLY to the step that
+# imports them into an ephemeral, non-extractable-key keychain — never to the
+# build step or to node_modules. Signing runs after the build through the repo's
+# own inside-out codesigner, and the result is verified against the same
+# designated requirement macOS TCC evaluates.
 
 on:
   push:
     branches: [main]
     paths:
       - 'apps/desktop/**'
+      - 'apps/shared/**'
       - 'ui-tui/**'
       - 'web/**'
       - 'scripts/build/**'
-      - 'hermes_cli/main_desktop.py'
-      - 'hermes_cli/source_build.py'
-      - 'hermes_cli/desktop_prebuilt.py'
+      - 'scripts/generate-icons.mjs'
+      - 'scripts/generate_icons.py'
+      - 'assets/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - '.npmrc'
+      - 'pm/lock.json'
+      - 'pyproject.toml'
+      - 'uv.lock'
       - '.github/workflows/fork-desktop-signed.yml'
   workflow_dispatch:
     inputs:
@@ -35,12 +45,14 @@ permissions:
 
 concurrency:
   group: fork-desktop-signed-main
-  cancel-in-progress: true
+  # Never cancel a run that may already hold a scarce macOS runner.
+  cancel-in-progress: false
 
 jobs:
   build-darwin-arm64:
-    if: github.repository == 'adurham/hermes-agent'
+    if: github.repository == 'adurham/hermes-agent' && github.ref == 'refs/heads/main'
     runs-on: ${{ inputs.runner || 'macos-26' }}
+    environment: desktop-signing
     timeout-minutes: 180
     steps:
       - name: Checkout
@@ -49,50 +61,70 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Build and sign Hermes.app
+      - name: Build Hermes.app (no signing key present)
         shell: bash
-        env:
-          CSC_LINK_B64: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           xcode="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)"
           if [ -n "$xcode" ]; then
             echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
           fi
-          # electron-builder 27.0.0-alpha.6's CSC_LINK import passes the pkcs12 password to
-          # `security set-key-partition-list -k` (which expects the keychain password) and dies
-          # with SecKeychainUnlock. Import the certificate into our own ephemeral keychain and
-          # let electron-builder auto-discover the identity instead.
+          source ./activate
+          hermes desktop --build-only
+
+      - name: Import the Developer ID identity into an ephemeral keychain
+        shell: bash
+        env:
+          HERMES_DESKTOP_CERT_P12_B64: ${{ secrets.HERMES_DESKTOP_CERT_P12_B64 }}
+          HERMES_DESKTOP_CERT_PASSPHRASE: ${{ secrets.HERMES_DESKTOP_CERT_PASSPHRASE }}
+        run: |
+          set -euo pipefail
           kc="$RUNNER_TEMP/hermes-signing.keychain-db"
           kc_pw="$(/usr/bin/openssl rand -hex 24)"
           security create-keychain -p "$kc_pw" "$kc"
           security set-keychain-settings -lut 21600 "$kc"
           security unlock-keychain -p "$kc_pw" "$kc"
-          printf '%s' "$CSC_LINK_B64" | base64 -D > "$RUNNER_TEMP/hermes-signing.p12"
-          security import "$RUNNER_TEMP/hermes-signing.p12" -k "$kc" -P "$CSC_KEY_PASSWORD" \
-            -T /usr/bin/codesign -T /usr/bin/productbuild -A
+          printf '%s' "$HERMES_DESKTOP_CERT_P12_B64" | base64 -D > "$RUNNER_TEMP/hermes-signing.p12"
+          # -x keeps the private key non-extractable; no -A (only codesign/productbuild).
+          security import "$RUNNER_TEMP/hermes-signing.p12" -k "$kc" \
+            -P "$HERMES_DESKTOP_CERT_PASSPHRASE" -T /usr/bin/codesign -T /usr/bin/productbuild -x
           security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pw" "$kc"
           rm -f "$RUNNER_TEMP/hermes-signing.p12"
           security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
           security find-identity -v -p codesigning "$kc"
-          export CSC_IDENTITY_AUTO_DISCOVERY=true
-          export APPLE_SIGNING_IDENTITY="Developer ID Application: ADAM MICHAEL DURHAM (486RRY789Y)"
-          source ./activate
-          hermes desktop --build-only
 
-      - name: Verify the Developer ID signature
+      - name: Sign Hermes.app with the Developer ID identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ./activate
+          app="$(find apps/desktop/release -maxdepth 2 -name 'Hermes.app' -type d | head -1)"
+          test -n "$app"
+          python - "$app" <<'PY'
+          import sys
+          from pathlib import Path
+
+          from hermes_cli.main_desktop import _desktop_macos_local_codesign
+
+          app = Path(sys.argv[1]).resolve()
+          desktop_dir = Path("apps/desktop").resolve()
+          if not _desktop_macos_local_codesign(
+              app, desktop_dir=desktop_dir,
+              identity="Developer ID Application: ADAM MICHAEL DURHAM (486RRY789Y)",
+          ):
+              raise SystemExit("codesign failed")
+          print("signed", app)
+          PY
+
+      - name: Verify the Developer ID requirement
         shell: bash
         run: |
           set -euo pipefail
           app="$(find apps/desktop/release -maxdepth 2 -name 'Hermes.app' -type d | head -1)"
           test -n "$app"
-          echo "app: $app"
-          codesign --verify --deep --strict "$app"
-          sig="$(codesign -dvv "$app" 2>&1 || true)"
-          printf '%s\n' "$sig" | grep -q 'Authority=Developer ID Application: ADAM MICHAEL DURHAM (486RRY789Y)'
-          printf '%s\n' "$sig" | grep -q 'TeamIdentifier=486RRY789Y'
-          printf '%s\n' "$sig" | grep -E '^(Identifier|Authority|TeamIdentifier)=' | head -4
+          req='identifier "com.nousresearch.hermes" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "486RRY789Y"'
+          /usr/bin/codesign --verify --deep --strict -R "=$req" "$app"
+          echo "requirement verified"
 
       - name: Package and publish
         shell: bash
@@ -103,17 +135,17 @@ jobs:
           app="$(find apps/desktop/release -maxdepth 2 -name 'Hermes.app' -type d | head -1)"
           out="$RUNNER_TEMP/dist"
           mkdir -p "$out"
-          /usr/bin/ditto -c -k --keepParent "$app" "$out/Hermes-darwin-arm64.zip"
-          sha="$(shasum -a 256 "$out/Hermes-darwin-arm64.zip" | awk '{print $1}')"
-          size="$(stat -f%z "$out/Hermes-darwin-arm64.zip")"
+          short="${GITHUB_SHA:0:12}"
+          asset="Hermes-darwin-arm64-${short}.zip"
+          /usr/bin/ditto -c -k --keepParent "$app" "$out/$asset"
+          sha="$(shasum -a 256 "$out/$asset" | awk '{print $1}')"
+          size="$(stat -f%z "$out/$asset")"
           cat > "$out/desktop-ci.json" <<EOF
-          {"commit":"$GITHUB_SHA","asset":"Hermes-darwin-arm64.zip","sha256":"$sha","size":$size,"teamId":"486RRY789Y","builtAt":"$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
+          {"commit":"$GITHUB_SHA","asset":"$asset","sha256":"$sha","size":$size,"teamId":"486RRY789Y","builtAt":"$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
           EOF
           cat "$out/desktop-ci.json"
-          if ! gh release view desktop-ci >/dev/null 2>&1; then
-            gh release create desktop-ci --target "$GITHUB_SHA" --prerelease \
-              --title "Desktop CI builds" \
-              --notes "Rolling signed Hermes.app builds for the Mac (fork-only)."
-          fi
-          gh release upload desktop-ci "$out/Hermes-darwin-arm64.zip" --clobber
+          gh release view desktop-ci >/dev/null 2>&1 || gh release create desktop-ci --target "$GITHUB_SHA" --prerelease \
+            --title "Desktop CI builds" \
+            --notes "Rolling signed Hermes.app builds for the Mac (fork-only)."
+          gh release upload desktop-ci "$out/$asset" --clobber
           gh release upload desktop-ci "$out/desktop-ci.json" --clobber
