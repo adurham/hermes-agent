@@ -254,6 +254,19 @@ operation, not an on-demand feature request. Do not treat this setting as a
 sandbox or a blanket prohibition on manual package installation.
 Docker additionally sets the internal lazy-install disable flag in the image.
 
+`security.blocked_features` is a narrower, per-feature veto: a list of PM package or
+extra names (for example `tts-premium`) that are never installed on demand, even
+while `security.allow_lazy_installs` is true. A `platform.<name>` entry and the
+bare `<name>` match each other, so `platform.telegram` blocks the `telegram` extra.
+It applies to the on-demand path only; an explicit `hermes pm install` is the
+user's deliberate override. An unreadable config blocks nothing. An administrator
+can pin the list in the [managed scope](../user-guide/managed-scope.md).
+
+```yaml
+security:
+  blocked_features: [tts-premium, platform.telegram]
+```
+
 PM is a dependency manager, not a sandbox for plugin code. Installing a plugin
 requires trust in that plugin and its dependencies.
 

@@ -1756,6 +1756,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # enabled (e.g. `elevenlabs`). False = require explicit pip install for everything beyond
         # the base set (restricted/audited/air-gapped environments).
         "allow_lazy_installs": True,
+        # Per-feature veto for lazy installs: pm package / extra names (e.g. "tts-premium") that are
+        # never installed on demand even while allow_lazy_installs is True. Explicit
+        # `hermes pm install` still works. Enforced in pm/install.py (_is_feature_blocked).
+        "blocked_features": [],
     },
 
     "cron": {

@@ -214,6 +214,58 @@ def lazy_installs_allowed() -> bool:
         return False
 
 
+_PLATFORM_FEATURE_PREFIX = "platform."
+
+
+def _bare_feature(name: str) -> str:
+    """A platform adapter requests its bare extra (``telegram``) while config commonly names it
+    ``platform.telegram``: both spellings are the same feature."""
+    return name.strip().removeprefix(_PLATFORM_FEATURE_PREFIX)
+
+
+def _blocking_entry(name: str) -> str | None:
+    """The ``security.blocked_features`` entry that vetoes lazily installing *name*, or None.
+
+    Narrower than :func:`lazy_installs_allowed` (an all-or-nothing switch):
+    the list names individual pm packages / extras (e.g. ``"tts-premium"``)
+    a user never wants pulled in on demand, while everything else still
+    lazy-installs. A ``platform.<name>`` entry and a bare ``<name>`` match
+    each other. Applies to the lazy path only — an explicit
+    ``hermes pm install`` is the user's deliberate override. Fails open
+    (not blocked) when the config cannot be read, like the original
+    tools/lazy_deps.py check.
+    """
+    try:
+        from hermes_cli.config import cfg_get, load_config_readonly
+        blocked = cfg_get(load_config_readonly(), "security", "blocked_features", default=None) or []
+    except Exception:  # health: allow BLE001 -- fails open as documented: an unreadable config blocks nothing
+        return None
+    if isinstance(blocked, str):
+        blocked = [blocked]
+    if not isinstance(blocked, (list, tuple, set)):
+        return None
+    wanted = _bare_feature(name)
+    return next((str(entry) for entry in blocked if _bare_feature(str(entry)) == wanted), None)
+
+
+def _is_feature_blocked(name: str) -> bool:
+    """Policy: does ``security.blocked_features`` veto lazily installing *name*? (``_blocking_entry``)"""
+    return _blocking_entry(name) is not None
+
+
+def _refuse_blocked(name: str) -> InstallError:
+    from pm import receipt
+
+    entry = _blocking_entry(name) or name
+    error = InstallError(
+        name,
+        f"feature {name!r} is blocked by security.blocked_features in config.yaml",
+        f"remove {entry!r} from security.blocked_features or run `hermes pm install`",
+    )
+    receipt.record_refusal("blocked-feature", str(error))
+    return error
+
+
 def enabled_extras() -> list[str]:
     """The venv extras recorded in the installed state."""
     fact = Facts(paths.runtime_facts_path()).get("venv") or _facts().get("venv") or {}
@@ -700,6 +752,12 @@ def ensure(
             checked.add(identity)
     if missing and not explicit and not lazy_installs_allowed():
         raise _refuse_lazy(name, ", ".join(p.name for p in missing))
+    if missing and not explicit:
+        # Per-feature veto (security.blocked_features): the requested name or any
+        # missing package in its chain being listed refuses the lazy install.
+        for blocked_name in [name] + [p.name for p in missing]:
+            if _is_feature_blocked(blocked_name):
+                raise _refuse_blocked(blocked_name)
     if missing:
         store = _operation.lock() if _operation is not None else Store(paths.writable_store_root())
         facts = _facts() if store.root == _store().root else Facts(store.root / "facts.json")
@@ -1124,6 +1182,11 @@ def sync_venv(extras: Optional[list[str]] = None, *, explicit: bool = False,
             raise ValueError("repair restores the recorded environment; it cannot change features or plugins")
         if evict_incompatible_plugins and (repair or plugins is not None or not explicit):
             raise ValueError("only an explicit sync of the discovered plugin selection may disable plugins")
+        if extras and not explicit and not repair:
+            # Lazy extras (pm.extras.ensure_import) honour the per-feature veto too.
+            for extra in extras:
+                if _is_feature_blocked(extra):
+                    raise _refuse_blocked(extra)
         if carried and (repair or plugins is not None or not set(carried) <= set(extras or ())):
             raise ValueError("carried extras belong to a feature sync of the discovered selection")
         from hermes_cli.runtime_state import recover_publication
