@@ -49,6 +49,10 @@ what is still not true.
     branch with no remote-tracking tip using a bare `scan_range` call with no verified-release exclusion, so
     `git push origin main merge/v1.0.4` blocked on 15 findings in v1.0.4's own files; the else branch now
     verifies the release for that head (sharing the push's cached upstream listing) and passes `exclude`.
+  - `scripts/fork/foreman_overlay/0006-fd-redirection-is-not-a-refspec.patch`: `gate.tokenize` emitted the
+    file-descriptor digits of `2>&1` as a positional word, so `git push origin main merge/v1.0.4 2>&1` parsed
+    `2` as a refspec and asked a person to approve an unresolvable ref. Unquoted digits against a redirection are
+    now absorbed as its descriptor (quoted or escaped digits stay words).
 - **Evidence**: Python — approval 3839 passed / 1 skipped; cron lifecycle + script_reader 145 passed;
   `test_lifecycle_guard_datafiles` 13 passed; config schema + fallback 7 passed; gateway admission/authority 14
   passed; `SCHEMA_VERSION` 35 on both sides. Desktop — `message-render-boundary` 16 passed; the 142-file UI
@@ -58,8 +62,8 @@ what is still not true.
   `user-message-edit-gesture.test.tsx` and `list-session-scroll.test.tsx` — pass individually and in normal full
   runs on both trees); command-palette + session-states 125 passed, chat overlay/new-tab/portal/projects 391
   passed; renderer `tsc --noEmit` clean; oxlint clean on touched files; `--only health` 0 blocking / 5 advisory;
-  `gen_gateway_contracts.py --check` clean; Foreman overlay 0005 applied and `test_gate.py` +
-  `test_many_branches.py` 147 passed.
+  `gen_gateway_contracts.py --check` clean; Foreman overlay 0005+0006 applied and `test_gate.py` +
+  `test_many_branches.py` 148 passed.
 - **Still not true**: `list-restore-composer-resize.test.tsx > a settled bottom target ignores a composer-only
   resize but still follows transcript growth` fails identically on main (pre-existing, untouched here). The
   `store/session-states.test.ts` `FILE_LINES` waiver (2027 lines vs the 2000 target) stays until the store suite
