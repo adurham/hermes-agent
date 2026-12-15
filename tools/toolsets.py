@@ -15,7 +15,7 @@ import logging
 import os
 from typing import Dict, List, Any, Set, Optional, Tuple
 
-from hermes_cli.config import get_env_value
+from hermes_cli.config import cfg_get, get_env_value
 from hermes_cli.platforms import PLATFORMS as _PLATFORMS_REGISTRY
 from hermes_cli.toolset_scope import (
     _TOOLSET_PLATFORM_RESTRICTIONS, toolset_allowed_for_platform as _toolset_allowed_for_platform)
@@ -942,7 +942,13 @@ def _enabled_plugin_toolsets(config: dict, platform: str, toolset_names: list[st
                              scoped: Optional[dict[str, frozenset[str]]] = None) -> set[str]:
     """Plugin toolsets: on by default unless default-off (catalog spotify), registered with
     ``default_platforms`` that leave out this platform, or "known" for this platform
-    (``known_plugin_toolsets``, written on every save) and absent from the saved list."""
+    (``known_plugin_toolsets``, written on every save) and absent from the saved list. Under
+    ``plugins.toolsets_opt_in: true`` only the plugin toolsets ``platform_toolsets.<platform>`` names
+    are on, so a plugin toolset nobody listed (one a later release adds included) stays off."""
+    from utils import is_truthy_value
+
+    if is_truthy_value(cfg_get(config, "plugins", "toolsets_opt_in"), default=False):
+        return {pts for pts in plugin_ts_keys if pts in toolset_names}
     known_for_platform = set((config.get("known_plugin_toolsets", {}) or {}).get(platform, []) or [])
     scoped = _plugin_toolset_default_platforms() if scoped is None else scoped
     return {
