@@ -5,6 +5,10 @@ Foreman is installed from the plugin catalog (`PedValme/foreman`, **0.2.1**, pin
 made there is invisible to this repository and is lost when the plugin is reinstalled, so local
 fixes live here as patches against that pin and are re-applied with `apply.sh`.
 
+The series is also mirrored as commits in the fork `adurham/foreman`, branch `hermes-overlay`
+(tag `hermes-overlay-v1`), based at the same pin — one commit per patch plus the tests — so the
+code survives this machine, the patch files and a plugin reinstall.
+
 ```bash
 scripts/fork/foreman_overlay/apply.sh --dry-run   # apply the series to a scratch copy; the plugin is not touched
 scripts/fork/foreman_overlay/apply.sh             # apply; skips patches already in place
