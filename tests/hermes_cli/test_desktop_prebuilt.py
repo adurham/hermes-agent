@@ -24,17 +24,17 @@ def _live_app(desktop_dir: Path, commit: str) -> Path:
 
 
 def _patch_macos(monkeypatch, head: str) -> None:
-    monkeypatch.setattr(desktop_prebuilt.sys, "platform", "darwin")
+    monkeypatch.setattr(desktop_prebuilt, "_is_macos", lambda: True)
     monkeypatch.setattr(desktop_prebuilt, "_head_commit", lambda root: head)
 
 
 def test_non_macos_is_noop(tmp_path, monkeypatch):
-    monkeypatch.setattr(desktop_prebuilt.sys, "platform", "linux")
+    monkeypatch.setattr(desktop_prebuilt, "_is_macos", lambda: False)
     assert desktop_prebuilt.fetch_prebuilt_desktop(tmp_path / "apps" / "desktop", tmp_path) is None
 
 
 def test_dirty_or_unknown_head_skips_prebuilt(tmp_path, monkeypatch):
-    monkeypatch.setattr(desktop_prebuilt.sys, "platform", "darwin")
+    monkeypatch.setattr(desktop_prebuilt, "_is_macos", lambda: True)
     monkeypatch.setattr(desktop_prebuilt, "_head_commit", lambda root: None)
     assert desktop_prebuilt.fetch_prebuilt_desktop(tmp_path / "apps" / "desktop", tmp_path) is None
 

@@ -16,12 +16,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -34,6 +32,10 @@ _TEAM_ID = "486RRY789Y"
 _USER_AGENT = "hermes-desktop-prebuilt"
 
 
+def _is_macos() -> bool:
+    return sys.platform == "darwin"
+
+
 def _log(message: str) -> None:
     print(f"  → {message}")
 
@@ -42,9 +44,9 @@ def _git(project_root: Path, *args: str) -> Optional[str]:
     try:
         out = subprocess.run(
             ["git", "-C", str(project_root), *args], capture_output=True, text=True,
-            encoding="utf-8", errors="replace", check=False,
+            encoding="utf-8", errors="replace", check=False, timeout=30,
         )
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return None
     return out.stdout.strip() if out.returncode == 0 else None
 
@@ -90,13 +92,13 @@ def _codesign_team_ok(app: Path) -> bool:
         return False
     verify = subprocess.run(
         ["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)],
-        capture_output=True, check=False,
+        capture_output=True, check=False, timeout=60,
     )
     if verify.returncode != 0:
         return False
     info = subprocess.run(
         ["/usr/bin/codesign", "-dv", str(app)], capture_output=True, text=True,
-        encoding="utf-8", errors="replace", check=False,
+        encoding="utf-8", errors="replace", check=False, timeout=30,
     )
     output = f"{info.stdout}\n{info.stderr}"
     return info.returncode == 0 and f"TeamIdentifier={_TEAM_ID}" in output
@@ -124,22 +126,21 @@ def fetch_prebuilt_desktop(desktop_dir: Path, project_root: Path) -> Optional[Pa
     Returns the live packaged executable when an app is (already) in place, or ``None``
     when no verified CI build matches this checkout and the local build should run.
     """
-    if sys.platform != "darwin" or os.environ.get("HERMES_DESKTOP_NO_PREBUILT") == "1":
+    if not _is_macos():
         return None
     commit = _head_commit(project_root)
     if commit is None:
         return None
 
-    from hermes_cli.main_desktop import (
-        _desktop_packaged_executable, _desktop_staging_dir, _promote_staged_desktop_app,
-    )
+    from hermes_cli.main_desktop import _desktop_staging_dir, _promote_staged_desktop_app
 
     # A prebuilt app that already matches HEAD is reused without re-downloading: the
     # CI receipt's recorded host paths make the freshness check read "stale" after a
     # cross-machine install, and this keeps `hermes desktop` from re-fetching each launch.
     live = _installed_app(desktop_dir)
     if live is not None and _stamp_commit(live) == commit and _codesign_team_ok(live):
-        return _desktop_packaged_executable(desktop_dir)
+        exe = live / "Contents" / "MacOS" / "Hermes"
+        return exe if exe.is_file() else None
 
     manifest = _fetch_manifest()
     if not manifest or manifest.get("commit") != commit:
@@ -166,7 +167,7 @@ def fetch_prebuilt_desktop(desktop_dir: Path, project_root: Path) -> Optional[Pa
         target.mkdir(parents=True, exist_ok=True)
         unpack = subprocess.run(
             ["/usr/bin/ditto", "-x", "-k", str(archive), str(target)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=600,
         )
         app = target / "Hermes.app"
         if unpack.returncode != 0 or not app.is_dir():
@@ -180,7 +181,7 @@ def fetch_prebuilt_desktop(desktop_dir: Path, project_root: Path) -> Optional[Pa
         # A promotion refusal (signature/swap) falls back to the local build.
         try:
             packaged = _promote_staged_desktop_app(desktop_dir, staging)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- any promotion refusal must fall back to the local build
             _log(f"CI desktop promotion refused ({exc}); building locally")
             shutil.rmtree(staging, ignore_errors=True)
             return None
