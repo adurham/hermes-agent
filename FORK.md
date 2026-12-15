@@ -19,6 +19,32 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-15 — reload no longer flashes the tail high and then snaps it down
+
+- **Symptom**: right-click a chat tab → Reload blanked the transcript, painted the tail alone top-aligned under
+  "Show earlier messages" with a "Scroll to bottom" button, then ~0.5 s later jumped it 1031 px down to the
+  bottom. Owner's screen recording, two identical occurrences (t=5.15–6.04 s, t=18.81–19.36 s); sidebar, tab
+  strip, composer and footer stayed steady.
+- **Cause**: the pane remount resets the render budget to `FIRST_PAINT_BUDGET` (8 units). On a long chat that
+  slice is shorter than the viewport, so the restore settle loop read a "stable" `scrollHeight` on its first
+  confirming frame, released the `data-session-switching` mask and handed off to the deferred backfill — which
+  then prepended the older turns and re-pinned the bottom in view.
+- **Fix**: `store/thread-scroll.ts` gains three pure helpers — `transcriptUnderfilled`, `nextTranscriptFillBudget`
+  (double, capped at the page budget) and `planThreadSettleStep`; `thread/list.tsx`'s settle loop now checks the
+  mounted slice against the viewport while the mask is up and grows it in place (urgent budget fill, not the
+  transition backfill) until it fills or the 15-frame cap, and only then releases the mask bottom-pinned. The
+  live budget/hidden count come through a render-time ref (`settleFillRef`) because the rAF chain's closure is
+  frozen at effect time; the perf path is unchanged where the first paint already covers the viewport.
+- **Evidence**: new `thread/list-first-paint-fill.test.tsx` fails on untouched main (`masked.some(groups > 1)` is
+  false — the mask lifts on the 1-group first paint) and passes with the fix; `store/thread-scroll.test.ts` adds
+  truth tables for the three helpers. `vitest run src/components/assistant-ui/thread src/store`: 403/404 files
+  pass; the one failure (`list-restore-composer-resize.test.tsx > a settled bottom target ignores a composer-only
+  resize…`, 4560 vs 1000) is the pre-existing baseline failure recorded below. Diff-scoped oxlint clean, desktop
+  typecheck shows only the checkout's pre-existing tests-js/bootstrap-installer module errors, code-health clean.
+- **Still not true**: a background-tab Reload and a scrolled-up (offset) Reload are covered only by the guards
+  (`clientHeight > 0`, bottom-only `underfilled`) and not separately measured in the app; the MacBook `Hermes.app`
+  needs a desktop rebuild + reopen to carry the fix.
+
 ### 2026-12-15 — a configured macOS signing identity never degrades to ad-hoc
 
 - **Symptom**: macOS kept asking to record the screen for Hermes even though the System Settings toggle showed
