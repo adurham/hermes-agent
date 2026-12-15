@@ -55,6 +55,48 @@ what is still not true.
   one. The other capability tests (layered dirs, policy readers, blocked features, globs, user-dir allowlist, toolsets opt-in)
   are not in the contract gate: the declaration test guards the names, not those behaviours.
 
+### 2026-12-15 — the signed desktop build is produced locally and published to the desktop-ci release
+
+- **Symptom**: the fork's macOS desktop build depended on GitHub-hosted runners (`fork-desktop-signed.yml`);
+  they were too contended to rely on, so a push that changed the desktop could sit with no fresh
+  `desktop-ci` asset for the Mac to pull.
+- **Fix**: `.github/workflows/fork-desktop-signed.yml` is removed and `hermes desktop --publish-local`
+  (`hermes_cli/desktop_local_publish.py`, fork-only) does the job on the Mac in its logged-in session:
+  - builds the packaged app from the clean checkout at HEAD into a private temp output dir
+    (`prepare_source_dependencies`, `pnpm run build`, `pnpm run builder --dir --publish never
+    -c.directories.output=<tmp>`; electron-builder kept off the keychain with
+    `CSC_IDENTITY_AUTO_DISCOVERY=false`) — the live `apps/desktop/release` app is never the local build;
+  - signs inside-out with `desktop.macos_signing_identity` through `_desktop_macos_local_codesign` (the
+    same signer, entitlements and hardened-runtime shape the CI step used), then verifies the TCC
+    requirement `identifier "com.nousresearch.hermes" and anchor apple generic and certificate
+    1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and
+    certificate leaf[subject.OU] = "486RRY789Y"` and the baked stamp commit;
+  - zips `Hermes-darwin-arm64-<sha12>.zip` (`ditto -c -k --keepParent`), writes `desktop-ci.json` (commit,
+    asset, sha256, size, teamId, builtAt — unchanged shape), creates the `desktop-ci` prerelease if absent
+    and uploads zip first, manifest last with `gh release upload --clobber`;
+  - waits for the published manifest to be visible, then re-installs strictly through
+    `fetch_prebuilt_desktop(..., force=True)` (new `force` skips the on-disk-app reuse) and
+    `_refresh_installed_desktop_apps`, so `apps/desktop/release` holds the verified GitHub release
+    download and `/Applications/Hermes.app` is refreshed from it (or by the quit watcher when running).
+  - `hermes update` needs no manual step: `source_build._build_desktop_product` asks
+    `can_publish_local` (fork Mac, signing identity in the unlocked login keychain, `gh` authenticated)
+    and, when no published release covers HEAD, runs `publish_local_desktop` instead of a local
+    build (falling back to `build_prepared_desktop` on any miss). A docs/Python-only commit is
+    still a no-op: `fetch_prebuilt_desktop` reuses the staged release app whose stamp covers HEAD.
+- **Evidence**: `tests/hermes_cli/test_desktop_prebuilt.py` + `tests/hermes_cli/test_desktop_local_publish.py`
+  — 16 passed on the Mac (the macOS-lane flow test included), 15 passed + 1 platform-skipped on the
+  workstation, `test_desktop_build_reuse.py` 2 passed (update path unchanged for non-Mac hosts). Live run on the Mac at
+  `db5cfc4b8887`: build and packaging passed, `codesign -dv --verbose=4` shows `Authority=Developer ID
+  Application: ADAM MICHAEL DURHAM (486RRY789Y)` / `TeamIdentifier=486RRY789Y`, strict requirement verify
+  OK; the released manifest `{"commit":"db5cfc4b888751c8ae76b3da35cb4dc4db409f3d","asset":"Hermes-darwin-arm64-db5cfc4b8887.zip","sha256":"6a2b8dbe4504e5f6bf43f93b742c9533b17490cc51daf4e099e67a3377d696c7","size":150190343,"teamId":"486RRY789Y"}`
+  is live at `adurham/hermes-agent/releases/download/desktop-ci/desktop-ci.json`; the pull verified it and
+  promoted `apps/desktop/release/mac-arm64/Hermes.app` (stamp commit `db5cfc4b8887…`, `dirty: false`).
+- **Still not true**: `/Applications/Hermes.app` was running during the publish, so it still carries
+  `de5beeaa3751` until the running quit watcher swaps the staged release app on the next quit; the Mac's
+  gateway was not restarted after the manual `git pull`, so its in-memory modules are pre-pull until the
+  next `hermes update`. Desktop inputs did not change in this commit, so the released build is the same
+  desktop sources as the previous CI-built `de5beeaa3751`; only the commit/stamp differs.
+
 ### 2026-12-15 — reload no longer flashes the tail high and then snaps it down
 
 - **Symptom**: right-click a chat tab → Reload blanked the transcript, painted the tail alone top-aligned under

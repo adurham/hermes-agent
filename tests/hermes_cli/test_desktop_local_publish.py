@@ -74,6 +74,43 @@ def test_publish_uploads_zip_before_manifest_and_creates_missing_release(tmp_pat
 def test_publish_local_refuses_non_macos(monkeypatch):
     monkeypatch.setattr(publish.sys, "platform", "linux")
     assert publish.publish_local_desktop() is False
+    assert publish.can_publish_local(Path("/tmp")) is False
+
+
+def test_update_skips_publishing_when_the_release_already_covers_head(tmp_path, monkeypatch):
+    from hermes_cli import source_build
+
+    monkeypatch.setattr(publish, "can_publish_local", lambda root: True)
+    monkeypatch.setattr(desktop_prebuilt, "fetch_prebuilt_desktop", lambda d, r: Path("/x/Hermes"))
+    monkeypatch.setattr(
+        publish, "publish_local_desktop",
+        lambda root: (_ for _ in ()).throw(AssertionError("publish must not run")),
+    )
+    assert source_build._publish_desktop_locally(tmp_path) is True
+
+
+def test_update_publishes_locally_when_no_release_covers_head(tmp_path, monkeypatch):
+    from hermes_cli import source_build
+
+    calls: list[Path] = []
+    monkeypatch.setattr(publish, "can_publish_local", lambda root: True)
+    monkeypatch.setattr(desktop_prebuilt, "fetch_prebuilt_desktop", lambda d, r: None)
+    monkeypatch.setattr(
+        publish, "publish_local_desktop", lambda root: calls.append(root) or True
+    )
+    assert source_build._publish_desktop_locally(tmp_path) is True
+    assert calls == [tmp_path]
+
+
+def test_update_does_not_publish_when_the_host_cannot(tmp_path, monkeypatch):
+    from hermes_cli import source_build
+
+    monkeypatch.setattr(publish, "can_publish_local", lambda root: False)
+    monkeypatch.setattr(
+        desktop_prebuilt, "fetch_prebuilt_desktop",
+        lambda d, r: (_ for _ in ()).throw(AssertionError("fetch must not run")),
+    )
+    assert source_build._publish_desktop_locally(tmp_path) is False
 
 
 @pytest.mark.platforms("macos")

@@ -339,6 +339,27 @@ def _rebuild_served_webapp(project_root: Path, publish_stage) -> None:
         raise
 
 
+def _publish_desktop_locally(project_root: Path) -> bool:
+    """Fork-only: on the Mac, keep the desktop build on the desktop-ci release path.
+
+    Nothing to do when the published release (or the live app's stamp) already covers
+    HEAD. When a desktop input changed, build + sign here, publish the release artifact
+    and install it back from GitHub. Returns False when this host cannot publish (or the
+    publish failed), so the caller falls back to the normal local build.
+    """
+    from hermes_cli.desktop_local_publish import can_publish_local, publish_local_desktop
+
+    if not can_publish_local(project_root):
+        return False
+    from hermes_cli.desktop_prebuilt import fetch_prebuilt_desktop
+
+    desktop_dir = project_root / "apps/desktop"
+    if fetch_prebuilt_desktop(desktop_dir, project_root) is not None:
+        return True
+    print("  → Publishing the signed desktop build to the desktop-ci GitHub release")
+    return publish_local_desktop(project_root)
+
+
 def _build_desktop_product(project_root: Path, env: dict, publish_stage) -> None:
     from hermes_cli.desktop_build_reuse import packaged_desktop_reusable
     from hermes_cli.main_desktop import (
@@ -361,10 +382,12 @@ def _build_desktop_product(project_root: Path, env: dict, publish_stage) -> None
         build_lock = DesktopBuildLock(project_root)
         build_lock.acquire(wait=True)
         try:
-            build_prepared_desktop(
-                desktop_dir, source_mode=False,
-                pnpm=shutil.which("pnpm", path=env["PATH"]), env=env, icons=project_root,
-            )
+            if not _publish_desktop_locally(project_root):
+                build_prepared_desktop(
+                    desktop_dir, source_mode=False,
+                    pnpm=shutil.which("pnpm", path=env["PATH"]) or "pnpm",
+                    env=env, icons=project_root,
+                )
         finally:
             build_lock.release()
     # A current release/ can still sit beside a stale installed copy (an earlier
