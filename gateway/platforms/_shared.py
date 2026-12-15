@@ -450,14 +450,13 @@ def gate_config_version(home: Any = None) -> tuple:
     from pathlib import Path
 
     from hermes_cli.config_backend import config_cache_version_or_none, config_version_or_none, get_config_backend
-    from hermes_cli.managed_scope import get_managed_dir
+    from hermes_cli.managed_scope import get_managed_dirs
     from hermes_constants import get_hermes_home
 
     home = get_hermes_home() if home is None else Path(home)
-    managed = get_managed_dir()
-    managed_sig = None
-    if managed is not None and get_config_backend().honors_managed_config():
-        managed_sig = config_version_or_none(managed / "config.yaml")
+    managed_sig = None  # one signature per managed layer: editing a lower layer must refresh the gate copy too
+    if get_config_backend().honors_managed_config() and (managed := get_managed_dirs()):
+        managed_sig = tuple(config_version_or_none(layer / "config.yaml") for layer in managed)
     return str(home), config_cache_version_or_none(home / "config.yaml"), managed_sig
 
 
