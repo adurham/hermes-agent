@@ -4,8 +4,11 @@ import {
   $threadJumpButtonVisibleBySession,
   $threadMessagesBelowBySession,
   $threadScrolledUpBySession,
+  FIRST_PAINT_OVERSCAN_PX,
   isOwnThreadScroll,
+  nextTranscriptFillBudget,
   onScrollToBottomRequest,
+  planThreadSettleStep,
   publishThreadAtBottom,
   publishThreadMessagesBelow,
   requestScrollToBottom,
@@ -15,7 +18,8 @@ import {
   shouldApplyThreadScrollAnchor,
   shouldDisarmThreadFollow,
   THREAD_SCROLL_DISARM_EPSILON_PX,
-  threadScrollStateFromMetrics
+  threadScrollStateFromMetrics,
+  transcriptUnderfilled
 } from './thread-scroll'
 
 afterEach(() => {
@@ -250,5 +254,60 @@ describe('shouldApplyThreadScrollAnchor', () => {
   it('falls back to the live position alone when the capture height is unknown', () => {
     expect(shouldApplyThreadScrollAnchor({ anchor: 3200, anchorHeight: null, metrics: metrics(3800) })).toBe(true)
     expect(shouldApplyThreadScrollAnchor({ anchor: 3200, anchorHeight: null, metrics: metrics(800) })).toBe(false)
+  })
+})
+
+describe('transcriptUnderfilled', () => {
+  // A bottom restore's first-paint slice is under-filled only when the budget
+  // left older rows hidden AND the mounted rows do not cover the viewport:
+  // otherwise the deferred backfill visibly moves the rows after the mask lifts.
+  const CLIENT_H = 600
+
+  it('is true for a short slice with older rows still hidden', () => {
+    expect(transcriptUnderfilled(3, 8, 600, 500, CLIENT_H)).toBe(true)
+    expect(transcriptUnderfilled(3, 8, 600, CLIENT_H, CLIENT_H)).toBe(true)
+    expect(transcriptUnderfilled(3, 8, 600, CLIENT_H + FIRST_PAINT_OVERSCAN_PX - 1, CLIENT_H)).toBe(true)
+  })
+
+  it('is false once the slice covers the viewport plus overscan', () => {
+    expect(transcriptUnderfilled(3, 32, 600, CLIENT_H + FIRST_PAINT_OVERSCAN_PX, CLIENT_H)).toBe(false)
+    expect(transcriptUnderfilled(3, 32, 600, 5000, CLIENT_H)).toBe(false)
+  })
+
+  it('is false when nothing is hidden, the page budget is spent, or the pane is hidden', () => {
+    expect(transcriptUnderfilled(0, 8, 600, 500, CLIENT_H)).toBe(false)
+    expect(transcriptUnderfilled(3, 600, 600, 500, CLIENT_H)).toBe(false)
+    expect(transcriptUnderfilled(3, 8, 600, 500, 0)).toBe(false)
+  })
+})
+
+describe('nextTranscriptFillBudget', () => {
+  it('doubles the slice per fill and clamps at the page budget', () => {
+    expect(nextTranscriptFillBudget(8, 600)).toBe(16)
+    expect(nextTranscriptFillBudget(16, 600)).toBe(32)
+    expect(nextTranscriptFillBudget(256, 600)).toBe(512)
+    expect(nextTranscriptFillBudget(512, 600)).toBe(600)
+    expect(nextTranscriptFillBudget(600, 600)).toBe(600)
+  })
+})
+
+describe('planThreadSettleStep', () => {
+  const step = (over: Partial<Parameters<typeof planThreadSettleStep>[0]> = {}) =>
+    planThreadSettleStep({ clamped: false, frame: 1, stableFrames: 0, underfilled: false, ...over })
+
+  it('waits for a confirming stable-height frame', () => {
+    expect(step()).toBe('wait')
+    expect(step({ frame: 15 })).toBe('wait')
+  })
+
+  it('fills a stable but under-filled slice before the mask may lift', () => {
+    expect(step({ stableFrames: 1, underfilled: true })).toBe('fill')
+    expect(step({ frame: 15, stableFrames: 1, underfilled: true })).toBe('fill')
+  })
+
+  it('is done on a stable filled slice, a clamped offset, or past the frame cap', () => {
+    expect(step({ stableFrames: 1 })).toBe('done')
+    expect(step({ clamped: true })).toBe('done')
+    expect(step({ frame: 16, stableFrames: 1, underfilled: true })).toBe('done')
   })
 })

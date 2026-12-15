@@ -24,7 +24,13 @@ import * as states from '@/store/session-states'
 
 import { $workspaceIsPage } from '../routes'
 
-import { newSessionTabTarget, openNewSessionTab } from './new-session-tab'
+import {
+  $pendingNewSessionTabs,
+  newSessionTabKey,
+  newSessionTabTarget,
+  openNewSessionTab,
+  openNewSessionTabFor
+} from './new-session-tab'
 import { useShortcutSessionTab } from './use-shortcut-session-tab'
 
 vi.mock('@/store/profile', async original => ({
@@ -130,6 +136,18 @@ function mountShortcut(display?: unknown) {
   )
 
   return Object.assign(() => result.current(), { setDisplay })
+}
+
+/** An agent card's "+" while main holds a chat (`onNewSessionSplit('center', target)`). */
+function mountAgentPlus(target: { profile: string; route: typeof OLD }) {
+  const openNewSessionTile = mountPlusActions()
+
+  return () => openNewSessionTabFor(openNewSessionTile, target)
+}
+
+/** The real hook's opener, for a test that drives an opener itself rather than through a wrapper. */
+function mountPlusActions(): OpenNewSessionTile {
+  return mountActions(openNewSessionTile => openNewSessionTile).result.current
 }
 
 /** Each session.create answers only when the test releases it. */
@@ -270,6 +288,60 @@ describe('the registered New session "+" action (#145594)', () => {
     plus()
     await flush()
     expect(creates()).toHaveLength(2)
+  })
+})
+
+describe('an agent card "+" that stacks a tab', () => {
+  it('opens one tab for clicks made while session.create is pending, and shows it working', async () => {
+    const releases = holdCreates()
+    const target = { profile: NEW.profile, route: NEW }
+    const plus = mountAgentPlus(target)
+
+    plus()
+    await flush()
+    plus()
+    await flush()
+
+    expect(creates()).toHaveLength(1)
+    expect($pendingNewSessionTabs.get().has(newSessionTabKey(target))).toBe(true)
+
+    await act(async () => releases.forEach(release => release()))
+    await flush()
+
+    expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['draft-1'])
+    expect($pendingNewSessionTabs.get().size).toBe(0)
+  })
+
+  it('does not hold back a different agent, and a failed create does not latch the "+" shut', async () => {
+    vi.mocked(requestGatewayForAgent).mockRejectedValueOnce(new Error('gateway down'))
+    const plus = mountAgentPlus({ profile: NEW.profile, route: NEW })
+
+    plus()
+    await flush()
+    vi.mocked(requestGatewayForAgent).mockImplementation(async (_c, profile) => ({
+      session_id: `rt-${profile}`,
+      stored_session_id: `draft-${profile}`,
+      info: {}
+    }))
+    plus()
+    mountAgentPlus({ profile: OLD.profile, route: OLD })()
+    await flush()
+
+    expect(creates().map(call => call[1])).toEqual([NEW.profile, NEW.profile, OLD.profile])
+  })
+
+  it('never latches a project "+": each click carries its own armed project claim', async () => {
+    holdCreates()
+    const openNewSessionTile = mountPlusActions()
+    const project = { claimPendingProject: true, profile: NEW.profile, route: NEW }
+
+    openNewSessionTabFor(openNewSessionTile, project)
+    await flush()
+    openNewSessionTabFor(openNewSessionTile, project)
+    await flush()
+
+    expect(creates()).toHaveLength(2)
+    expect($pendingNewSessionTabs.get().size).toBe(0)
   })
 })
 

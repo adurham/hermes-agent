@@ -1,0 +1,51 @@
+--- a/foreman/gate.py
++++ b/foreman/gate.py
+@@ -97,12 +97,13 @@
+     tokens, buf, quote, has_word, i = [], [], None, False, 0
+     n = len(command)
+     braces = 0  # command groups opened with `{` and not yet closed
++    fd_digits = True  # the current word so far is unquoted digits only (possibly a redirection's fd)
+ 
+     def flush():
+-        nonlocal buf, has_word
++        nonlocal buf, has_word, fd_digits
+         if has_word:
+             tokens.append("".join(buf))
+-        buf, has_word = [], False
++        buf, has_word, fd_digits = [], False, True
+ 
+     while i < n:
+         c = command[i]
+@@ -117,16 +118,21 @@
+             i += 1
+             continue
+         if c in "'\"":
+-            quote, has_word = c, True
++            quote, has_word, fd_digits = c, True, False
+         elif c == "\\" and i + 1 < n and command[i + 1] in "'\" \\\n<>;|&(){}":  # `\<` is the text "<"
+             if command[i + 1] != "\n":
+                 buf.append(command[i + 1])
+                 has_word = True
++            fd_digits = False
+             i += 1
+         elif c in " \t\r":
+             flush()
+         elif c in "<>":
+-            flush()
++            # `2>&1`, `2>/dev/null`: digits written against the redirection name its file descriptor, not a word
++            if has_word and fd_digits and buf:
++                buf, has_word, fd_digits = [], False, True
++            else:
++                flush()
+             m = (_REDIR if c == ">" else _REDIR_IN).match(command, i)  # never command[i:]: quadratic
+             tokens.append(_Redir(m.group(0)))
+             i += len(m.group(0))
+@@ -150,6 +156,8 @@
+         else:
+             buf.append(c)
+             has_word = True
++            if not ("0" <= c <= "9"):
++                fd_digits = False
+         i += 1
+     flush()
+     return tokens

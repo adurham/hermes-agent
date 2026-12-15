@@ -14,12 +14,27 @@ export function effectivePortalOrdering(ordering: SidebarOrdering): SidebarOrder
   return ordering === 'manual' ? 'updated' : ordering
 }
 
+const STATUS_BUCKETS: Record<SessionStatusBucket, true> = {
+  draft: true,
+  idle: true,
+  'needs-input': true,
+  unread: true,
+  working: true
+}
+
+/** Every bucket ticked narrows nothing, so it reads as no status filter at all (HADESK-792). */
+export function narrowingStatusFilter(statusFilter: readonly SessionStatusBucket[]): readonly SessionStatusBucket[] {
+  const ticked = new Set(statusFilter)
+
+  return Object.keys(STATUS_BUCKETS).every(bucket => ticked.has(bucket as SessionStatusBucket)) ? [] : statusFilter
+}
+
 export function hasPortalSessionFilter(
   statusFilter: readonly SessionStatusBucket[],
   showArchived: boolean,
   hideMessaging = false
 ): boolean {
-  return statusFilter.length > 0 || showArchived || hideMessaging
+  return narrowingStatusFilter(statusFilter).length > 0 || showArchived || hideMessaging
 }
 
 export function isPortalFilterViewCustomized(
@@ -47,7 +62,9 @@ export function filterPortalSessions(
   dotStates: Readonly<Record<string, SessionDotState>>,
   hideMessaging = false
 ): SessionInfo[] {
-  if (statusFilter.length === 0 && !hideMessaging) {
+  const buckets = narrowingStatusFilter(statusFilter)
+
+  if (buckets.length === 0 && !hideMessaging) {
     return [...rows]
   }
 
@@ -56,7 +73,7 @@ export function filterPortalSessions(
       return false
     }
 
-    return statusFilter.length === 0 || statusFilter.includes(sessionStatusBucket(effectiveDotState(row, dotStates)))
+    return buckets.length === 0 || buckets.includes(sessionStatusBucket(effectiveDotState(row, dotStates)))
   })
 }
 
@@ -90,7 +107,10 @@ function isMainChat(row: SessionInfo): boolean {
 
 /** Order one agent's (or Pinned's) sessions by the active sort key; `updated`/`manual` preserve drag order.
  *  Unsent drafts (provisional "Untitled chat" rows) are not chats: they lead the list in arrival
- *  order under every sort key, so neither a drag arrangement nor a cost/status rank sinks them. */
+ *  order under every sort key, so neither a drag arrangement nor a cost/status rank sinks them.
+ *  Archived chats reach a list only through a search with the Archived filter off: search still
+ *  finds them, but they trail every active match (HADESK-792). In the Archived view every row is
+ *  archived, so below the main chat the fork leads with, the order there is the sort key's alone. */
 export function sortPortalSessions(
   rows: readonly SessionInfo[],
   ordering: SidebarOrdering,
@@ -102,14 +122,11 @@ export function sortPortalSessions(
   const drafts = nonMain.filter(row => row.provisional)
   const chats = nonMain.filter(row => !row.provisional)
   const rank = sortKeyOf(ordering, dotStates)
+  const sorted = rank
+    ? chats.sort((a, b) => rank(a) - rank(b) || activityOf(b) - activityOf(a))
+    : orderAgentChats(chats, manualOrder)
+  // FORK: the main chat leads the fold under its agent (it is not one of the side threads).
+  const mainSorted = rank ? mainChats.sort((a, b) => rank(a) - rank(b) || activityOf(b) - activityOf(a)) : mainChats
 
-  if (!rank) {
-    return [...mainChats, ...drafts, ...orderAgentChats(chats, manualOrder)]
-  }
-
-  return [
-    ...mainChats.sort((a, b) => rank(a) - rank(b) || activityOf(b) - activityOf(a)),
-    ...drafts,
-    ...chats.sort((a, b) => rank(a) - rank(b) || activityOf(b) - activityOf(a))
-  ]
+  return [...mainSorted, ...drafts, ...sorted.filter(row => !row.archived), ...sorted.filter(row => row.archived)]
 }

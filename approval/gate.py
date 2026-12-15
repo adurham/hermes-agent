@@ -29,6 +29,9 @@ from approval.context import (
     _should_fall_through_to_cli_approval,
     get_current_session_key,
 )
+from approval.detection.applescript import (
+    _OSASCRIPT_CLASS_DESCRIPTIONS, OSASCRIPT_LITERAL_WRAPPED_DESCRIPTION,
+)
 from approval.detection.patterns import (
     _SCAN_INCOMPLETE_DESCRIPTION, _approval_key_aliases, _check_sudo_stdin_guard, detect_content_rule_keys,
     detect_dangerous_command, detect_hardline_command, hardline_scan_incomplete, SMART_MANUAL_ONLY_DESCRIPTIONS,
@@ -41,7 +44,7 @@ from approval.floors import (
 from approval.gateway_wait import _await_gateway_decision
 from approval.provenance import allowlisted_result, preapproved_result
 from approval.prompt import _present_with_selected_transport, _transport_choice, prompt_dangerous_approval
-from approval.smart import _smart_verdict
+from approval.smart import _smart_verdict, smart_judgeable_classes
 
 logger = logging.getLogger(__name__)
 
@@ -1062,6 +1065,22 @@ def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: st
     }, True
 
 
+def _manual_only_keys(pattern_keys) -> list:
+    """Keys that must reach a human even in smart mode.
+
+    :data:`SMART_MANUAL_ONLY_DESCRIPTIONS` always do: their APPROVE is not the consent of the
+    person whose unsaved work can be discarded (#141346). The osascript class whose program *is*
+    visible behind one ssh hop joins them unless the operator opted it in with
+    ``approvals.smart_judgeable_classes``; the risky and unreviewable osascript classes never do.
+    """
+    guardian_may_judge = "osascript.literal_wrapped" in smart_judgeable_classes()
+    return [
+        key for key in pattern_keys
+        if key in SMART_MANUAL_ONLY_DESCRIPTIONS
+        or (key == OSASCRIPT_LITERAL_WRAPPED_DESCRIPTION and not guardian_may_judge)
+    ]
+
+
 def _human_decision(spec: _GateSpec, *, description: str, pattern_key: str, **ask) -> dict:
     """The shared decision point every gate reaches once a human would be asked: a detached fork
     (background review, side question, plugin fork) keeps the calling session's CLI/gateway
@@ -1093,7 +1112,7 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     from agent.redact import redact_approval_display
 
     smart_denied = False
-    manual_only = not SMART_MANUAL_ONLY_DESCRIPTIONS.isdisjoint(pattern_keys)
+    manual_only = bool(_manual_only_keys(pattern_keys))
     if smart and not manual_only:
         result, smart_denied = _smart_gate(spec, command, description, pattern_key, pattern_keys,
                                            session_key, human_present=is_cli or is_gateway or is_ask)
@@ -1102,8 +1121,12 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     pending_body = pending_body() if pending_body else None
     # A command the scanners could not read to the end is approved one run at a time: a session or
     # always grant on its key would wave through every later command that trips the scan budget.
-    # A manual-only class (an osascript program that can discard unsaved work) is one run too.
-    one_shot = smart_denied or manual_only or _SCAN_INCOMPLETE_DESCRIPTION in pattern_keys
+    # Every osascript class is one run too — a manual-only one because its APPROVE is not the
+    # owner's consent, and the guardian-judged one because the same ssh line can carry a
+    # different program (or a different binary) next time.
+    one_shot = (smart_denied or manual_only
+                or bool(set(pattern_keys) & _OSASCRIPT_CLASS_DESCRIPTIONS)
+                or _SCAN_INCOMPLETE_DESCRIPTION in pattern_keys)
     allow_permanent = not one_shot
 
     def deny(template: str, outcome: str, **fmt) -> dict:

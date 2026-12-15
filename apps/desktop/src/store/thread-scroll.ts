@@ -528,3 +528,62 @@ export function planThreadScrollRestore(
 
   return { cold: false, gate: sessionKey, restore: true }
 }
+
+// Overscan for "the first-paint slice fills the viewport": the mounted slice
+// must cover the viewport plus about a row, so a slice only a pill taller than
+// the viewport still counts as under-filled (its rows sit at the top while the
+// backfill that will push them down has not committed yet).
+export const FIRST_PAINT_OVERSCAN_PX = 96
+
+/**
+ * Whether a bottom restore's mounted slice is under-filled: the first-paint
+ * budget left older rows hidden (hiddenCount > 0) and the rows on screen do
+ * not yet cover the viewport. Such a slice reads as a stable height the moment
+ * it lands, while the backfill that grows it commits frames later and visibly
+ * moves the rows — the reload flash ("text too high, then it adjusts"): hold
+ * the switch mask and grow the slice first (see planThreadSettleStep).
+ */
+export function transcriptUnderfilled(
+  hiddenCount: number,
+  renderBudget: number,
+  paneBudget: number,
+  scrollHeight: number,
+  clientHeight: number
+): boolean {
+  return (
+    hiddenCount > 0 &&
+    renderBudget < paneBudget &&
+    clientHeight > 0 &&
+    scrollHeight < clientHeight + FIRST_PAINT_OVERSCAN_PX
+  )
+}
+
+/** Next render budget while filling an under-filled slice: double it, capped at the page. */
+export function nextTranscriptFillBudget(renderBudget: number, paneBudget: number): number {
+  return Math.min(paneBudget, renderBudget * 2)
+}
+
+export type ThreadSettleStep = 'done' | 'fill' | 'wait'
+
+/**
+ * The restore settle loop's next move for one frame. `fill` grows an
+ * under-filled first-paint slice in the same frame under the mask instead of
+ * handing off to the deferred backfill while the viewport only shows its tail;
+ * the frame cap still bounds an uncoverable transcript.
+ */
+export function planThreadSettleStep(args: {
+  clamped: boolean
+  frame: number
+  stableFrames: number
+  underfilled: boolean
+}): ThreadSettleStep {
+  if (args.clamped || args.frame > 15) {
+    return 'done'
+  }
+
+  if (args.stableFrames < 1) {
+    return 'wait'
+  }
+
+  return args.underfilled ? 'fill' : 'done'
+}

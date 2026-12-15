@@ -10,6 +10,8 @@ Inspired by OpenAI Codex's Smart Approvals guardian subagent.
 
 import logging
 import time
+from functools import lru_cache
+
 from approval import context as _ctx
 from approval.detection.patterns import _scan_shell
 
@@ -149,6 +151,39 @@ def _get_smart_policy() -> str:
     """Operator rules (``approvals.smart_policy``) appended to the guardian's system prompt."""
     policy = _ctx._get_approval_config().get("smart_policy", "")
     return policy.strip() if isinstance(policy, str) else ""
+
+
+# Detector classes the guardian LLM may judge when the operator opts in with
+# ``approvals.smart_judgeable_classes``. One entry today: the osascript program that is a
+# visible ``-e`` argument behind a single ssh hop. The risky and unreviewable osascript classes
+# are not on this list and cannot be added by config — they stay manual (#141346).
+JUDGEABLE_CLASS_IDS = frozenset({"osascript.literal_wrapped"})
+
+
+@lru_cache(maxsize=1)
+def smart_judgeable_classes() -> frozenset[str]:
+    """Class ids the guardian may judge, from ``approvals.smart_judgeable_classes``.
+
+    Snapshotted once per process: the trust boundary must not move under a running turn. A list
+    naming anything outside :data:`JUDGEABLE_CLASS_IDS` is ignored whole — an unknown id is a
+    typo or an attempt to widen the gate, and honouring the rest of a list whose author asked
+    for something the gate refuses would misreport what was agreed to.
+    """
+    raw = _ctx._get_approval_config().get("smart_judgeable_classes", [])
+    if raw in (None, ""):
+        return frozenset()
+    if not isinstance(raw, (list, tuple)):
+        logger.warning("approvals.smart_judgeable_classes: expected a list, got %s; ignoring",
+                       type(raw).__name__)
+        return frozenset()
+    values = sorted({str(v).strip() for v in raw if str(v).strip()})
+    if unknown := [v for v in values if v not in JUDGEABLE_CLASS_IDS]:
+        logger.warning("approvals.smart_judgeable_classes: unsupported %s (allowed: %s); "
+                       "the whole list is ignored", unknown, sorted(JUDGEABLE_CLASS_IDS))
+        return frozenset()
+    if values:
+        logger.info("Smart approvals: the guardian may judge %s", ", ".join(values))
+    return frozenset(values)
 
 
 def _verdict_reasoning() -> dict | None:

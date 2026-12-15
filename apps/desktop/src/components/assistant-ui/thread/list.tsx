@@ -1,4 +1,4 @@
-// health: allow FILE_LINES -- v1.0.3 merge: upstream's settle rework (HADESK-620) plus the fork's 149 local lines put this at 2147 (2084 on main); the local lines move out when the thread list is next split
+// health: allow FILE_LINES -- v1.0.3 merge: upstream's settle rework (HADESK-620) plus the fork's 149 local lines put this at 2170 (2150 on main); the local lines move out when the thread list is next split
 import { ThreadPrimitive, useAuiEvent, useAuiState } from '@assistant-ui/react'
 import { useStore } from '@nanostores/react'
 import { atom } from 'nanostores'
@@ -34,10 +34,12 @@ import {
   COMPOSER_CLEARANCE_SLOT,
   getThreadScrollPosition,
   isOwnThreadScroll,
+  nextTranscriptFillBudget,
   onScrollToBottomRequest,
   onThreadEditClose,
   onThreadEditOpen,
   planThreadScrollRestore,
+  planThreadSettleStep,
   publishThreadAtBottom,
   readThreadScrollResizeMetrics,
   resetPublishedThreadScroll,
@@ -49,18 +51,21 @@ import {
   type ThreadScrollState,
   threadScrollStateFromMetrics,
   threadScrollStorageKey,
-  threadScrollTargetTop
+  threadScrollTargetTop,
+  transcriptUnderfilled
 } from '@/store/thread-scroll'
 import { isSecondaryWindow } from '@/store/windows'
 
 import { MessageRenderBoundary } from '../message-render-boundary'
 import { PendingApprovalStack } from '../tool/approval'
 
-import { BranchForkMarker, spliceBranchForkMarker, useThreadBranchFork } from './fork-marker'
+import { spliceBranchForkMarker, useThreadBranchFork } from './fork-marker'
 import { threadJumpAnimation } from './jump-scroll'
+import { prependLandingFromBottom, shouldAnchorBeforePrepend } from './prepend-anchor'
 import { responseMessageRole, ResponseMessages } from './response-group'
 import { transcriptIdentitySignature, TranscriptRowKeys, TranscriptRowKeysContext } from './row-keys'
 import { holdSessionSwitching } from './session-switching'
+import { TranscriptOpening } from './transcript-opening'
 import { resolveShowEarlierAction, useTranscriptWindow } from './transcript-window'
 import { useMessagesBelow } from './use-messages-below'
 import { usePrependMeasurementKeys } from './use-prepend-measurement-keys'
@@ -136,26 +141,12 @@ const FIRST_PAINT_BUDGET = 8
 // full scrollback mounted defeats the bounded pane cache. Preserve only the
 // live tail while hidden; revealing it resumes stepped backfill.
 export const HIDDEN_TRANSCRIPT_RENDER_BUDGET = 40
+// The trim is deferred this long: a flip back unmounts nothing, and the switch commit tears nothing down.
+export const HIDDEN_TRANSCRIPT_CLAMP_DELAY_MS = 2000
 
 export const transcriptPaneBudget = (mountedPanes: number, hidden: boolean): number =>
   hidden ? HIDDEN_TRANSCRIPT_RENDER_BUDGET : Math.ceil(RENDER_BUDGET / Math.max(1, mountedPanes))
 
-// "Show earlier" raises renderBudget ABOVE paneBudget (one pane page per click).
-// The render-phase cap must only snap a hot-hidden pane down to its retention
-// budget — a visible pane's growth has to survive the next render or the click
-// is a no-op. Parked panes are unmounted, so they never hit this path.
-export const shouldClampTranscriptBudget = (hidden: boolean, renderBudget: number, paneBudget: number): boolean =>
-  hidden && renderBudget > paneBudget
-
-// Whether a backfill step may record its distance-from-bottom anchor. A
-// settled load has a position the user chose. An UNSETTLED load only has one
-// when it is pinned to the bottom: the settle loop rewrites scrollTop to the
-// bottom every frame, so the measured distance is the truth and the restore
-// effect re-pins in the same commit the taller tree lands in. An unsettled
-// OFFSET load is still being applied — recording it would clobber the
-// remembered offset with a way-point (#99920 regressed exactly this way).
-export const shouldAnchorBeforePrepend = (settled: boolean, target: ThreadScrollState): boolean =>
-  settled || target.kind === 'bottom'
 // Units the backfill adds per committed step once the deferred first paint is
 // in (see the backfill effect). A 60-unit step produced ~10 visible prepend
 // frames after the first-paint retune (#83681). 290 fills a 600-unit page in
@@ -510,6 +501,7 @@ const TurnRow = memo(function TurnRow({ components, group, resetKey, virtualized
             <ResponseMessages components={components} ids={group.ids} />
           </div>
         ) : (
+          // Keep the outer row, but never reuse a lookup bound to a retired live id (#167358).
           <ThreadPrimitive.Unstable_MessageById components={components} key={group.id} messageId={group.id} />
         )}
       </MessageRenderBoundary>
@@ -585,7 +577,7 @@ function ThreadComposerClearance({
       className="shrink-0"
       data-slot={COMPOSER_CLEARANCE_SLOT}
       ref={clearanceRef}
-      style={{ height: 'var(--thread-last-message-clearance)' }}
+      style={{ height: 'calc(var(--thread-last-message-clearance) + var(--chat-overlay-clearance, 0px))' }}
     />
   )
 }
@@ -848,10 +840,6 @@ function useTranscriptRenderBudget({
     setBudgetSessionKey(sessionKey)
     setHadGroups(hasGroups)
     setRenderBudget(FIRST_PAINT_BUDGET)
-  } else if (shouldClampTranscriptBudget(paneHidden, renderBudget, paneBudget)) {
-    // Apply the hidden budget during render so React never first commits the
-    // stale full transcript after this pane moves to the background.
-    setRenderBudget(paneBudget)
   } else if (hadGroups !== hasGroups) {
     setHadGroups(hasGroups)
 
@@ -859,6 +847,18 @@ function useTranscriptRenderBudget({
       setRenderBudget(FIRST_PAINT_BUDGET)
     }
   }
+
+  // One deferred trim per hide; a reveal cancels it. Nothing grows a hidden budget.
+  useEffect(() => {
+    if (!paneHidden) {
+      return
+    }
+
+    const trim = () => startTransition(() => setRenderBudget(budget => Math.min(budget, paneBudget)))
+    const timer = window.setTimeout(trim, HIDDEN_TRANSCRIPT_CLAMP_DELAY_MS)
+
+    return () => window.clearTimeout(timer)
+  }, [paneBudget, paneHidden])
 
   return [renderBudget, setRenderBudget] as const
 }
@@ -995,7 +995,6 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   const { paneBudget, paneHidden, paneVisible } = useTranscriptPaneBudget()
 
   const hasGroups = groups.length > 0
-
   const [renderBudget, setRenderBudget] = useTranscriptRenderBudget({ hasGroups, paneBudget, paneHidden, sessionKey })
 
   const {
@@ -1120,7 +1119,8 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     holding: isHistorical && !paneHidden,
     sessionKey
   })
-
+  const settleFillRef = useRef({ hiddenCount, paneBudget, renderBudget, setRenderBudget })
+  settleFillRef.current = { hiddenCount, paneBudget, renderBudget, setRenderBudget }
   // Memoized for IDENTITY, not to save the slice: `rows` below keys off this
   // array, and an inline slice handed it a fresh array every render — so the
   // moment a transcript outgrew the render budget (hiddenCount > 0), every
@@ -1505,44 +1505,61 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       // frame cap (~270–500 ms) — HADESK-620. The initial apply already glued
       // the viewport to the bottom; release after that first frame and let
       // bottom-follow handle the growth.
-      if (frame === 0 && target.kind === 'bottom' && isRunningRef.current) {
+      // An under-filled first-paint slice (reload / cold switch) reads as a
+      // stable height the moment its short tail fits the viewport, while the
+      // backfill that grows it commits frames later and visibly moves the rows.
+      // Hold the mask and grow the slice here before releasing it.
+      const fill = settleFillRef.current
+      const underfilled =
+        target.kind === 'bottom' &&
+        transcriptUnderfilled(fill.hiddenCount, fill.renderBudget, fill.paneBudget, height, clientHeight)
+
+      if (frame === 0 && target.kind === 'bottom' && isRunningRef.current && !underfilled) {
         releaseSwitching()
       }
 
       // One confirming frame is enough once backfill waits for settle. Two
       // extra equal-height frames were another full layout of the transcript.
-      if (clamped || stableFrames >= 1 || ++frame > 15) {
-        settleActiveRef.current = false
-        releaseSwitching()
+      const step = planThreadSettleStep({ clamped, frame: ++frame, stableFrames, underfilled })
 
-        if (target.kind === 'bottom') {
-          // Hand back to use-stick-to-bottom locked, so late async growth
-          // (images, highlight) keeps following the bottom.
-          void scrollToBottomUnlessSelecting('instant')
-          loadSettledRef.current = true
-        } else if (clamped) {
-          // Content hasn't finished arriving (the backfill transition is still
-          // rendering). Park the offset in the anchor so the restore effect
-          // re-applies it the moment the taller tree lands — otherwise the
-          // view is stranded at the clamped position. Keep loadSettled false:
-          // anchorBeforePrepend skips while unsettled, so the parked offset
-          // can't be overwritten by a mid-load anchor measurement. The restore
-          // effect flips settled once it consumes the parked value.
-          restoreFromBottomRef.current = target.fromBottom + node.clientHeight
-          anchorHeightRef.current = height
-          // The reader asked for this offset; it is a target, not a captured position.
-          parkedOffsetRef.current = true
-          // Wake paging even when the current render budget has stopped growing.
-          autoGrowPagesRef.current = 0
-          setRestoreGrowTick(tick => tick + 1)
-        } else {
-          loadSettledRef.current = true
-        }
+      if (step === 'fill') {
+        fill.setRenderBudget(budget => Math.max(budget, nextTranscriptFillBudget(budget, fill.paneBudget)))
+      }
+
+      if (step !== 'done') {
+        rafId = requestAnimationFrame(settle)
 
         return
       }
 
-      rafId = requestAnimationFrame(settle)
+      settleActiveRef.current = false
+      releaseSwitching()
+
+      if (target.kind === 'bottom') {
+        // Hand back to use-stick-to-bottom locked, so late async growth
+        // (images, highlight) keeps following the bottom.
+        void scrollToBottomUnlessSelecting('instant')
+        loadSettledRef.current = true
+      } else if (clamped) {
+        // Content hasn't finished arriving (the backfill transition is still
+        // rendering). Park the offset in the anchor so the restore effect
+        // re-applies it the moment the taller tree lands — otherwise the
+        // view is stranded at the clamped position. Keep loadSettled false:
+        // anchorBeforePrepend skips while unsettled, so the parked offset
+        // can't be overwritten by a mid-load anchor measurement. The restore
+        // effect flips settled once it consumes the parked value.
+        restoreFromBottomRef.current = target.fromBottom + node.clientHeight
+        anchorHeightRef.current = height
+        // The reader asked for this offset; it is a target, not a captured position.
+        parkedOffsetRef.current = true
+        // Wake paging even when the current render budget has stopped growing.
+        autoGrowPagesRef.current = 0
+        setRestoreGrowTick(tick => tick + 1)
+      } else {
+        loadSettledRef.current = true
+      }
+
+      return
     }
 
     let rafId = requestAnimationFrame(settle)
@@ -1955,7 +1972,12 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
   useLayoutEffect(() => {
     const el = scrollRef.current
-    const restoreFromBottom = restoreFromBottomRef.current
+    const restoreFromBottom = prependLandingFromBottom(
+      restoreFromBottomRef.current,
+      liveScrollStateRef.current,
+      el?.clientHeight ?? 0,
+      { settled: loadSettledRef.current, target: loadTargetRef.current }
+    )
 
     if (windowCommitRef.current === structuralSignature) {
       return
@@ -2117,7 +2139,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
             onClick={showEarlier}
             visible={!renderEmpty && (hiddenCount > 0 || olderAvailable)}
           />
-          <BranchForkMarker fork={branch.fork} visible={renderEmpty} />
+          <TranscriptOpening callLines={!(hiddenCount > 0 || olderAvailable)} fork={branch.fork} renderEmpty={renderEmpty} />
           {renderEmpty ? (
             <div className="grid flex-1 grid-rows-[minmax(0,1fr)_auto] gap-(--conversation-turn-gap)">{emptyPlaceholder}</div>
           ) : (

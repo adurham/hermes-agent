@@ -71,10 +71,11 @@ import { useHistoryWindow } from './history-window'
 import { type DroppedFile } from './hooks/use-composer-actions'
 import { useComposerScopeMigration } from './hooks/use-composer-scope-migration'
 import { useConversationFileDrop } from './hooks/use-conversation-file-drop'
+import { useRouteSessionSuppression } from './hooks/use-route-session-suppression'
 import { shouldShowIntro } from './intro-visibility'
 import { useChatLanding, useClassicIntro, useComposerLanding } from './landing'
 import { ResumeExhaustedOverlay } from './resume-exhausted-overlay'
-import { isRouteSessionMismatch, routeOwnerForPrimarySession } from './route-session-state'
+import { routeOwnerForPrimarySession } from './route-session-state'
 import { useRuntimeMessageRepository } from './runtime-repository'
 import { ScrollToBottomButton } from './scroll-to-bottom-button'
 import { useSessionView } from './session-view'
@@ -115,6 +116,7 @@ interface ChatViewProps extends Omit<React.ComponentProps<'div'>, 'onSubmit'> {
   onRemoveAttachment: (id: string) => void
   onSteer: (text: string, mode?: 'interrupt' | 'steer', voiceAside?: VoiceAside) => Promise<boolean> | boolean
   onSteerHidden?: (text: string, voiceAside?: VoiceAside) => Promise<boolean> | boolean
+  onStartVoiceChat?: (said: string) => Promise<null | string>
   onSubmit: (text: string, options?: SubmitTextOptions) => Promise<boolean> | boolean
   onThreadMessagesChange: (messages: readonly ThreadMessage[]) => void
   onEdit: (message: AppendMessage) => Promise<void>
@@ -489,8 +491,7 @@ const ChatViewContent = memo(function ChatViewContent({
   onPasteClipboardImage,
   onPickFiles, onPickFilesOrPhotos, onPickFolders, onPickImages,
   onRemoveAttachment,
-  onSteer,
-  onSteerHidden,
+  onSteer, onSteerHidden, onStartVoiceChat,
   onSubmit,
   onThreadMessagesChange,
   onEdit,
@@ -597,14 +598,13 @@ const ChatViewContent = memo(function ChatViewContent({
   // direct nav). Derived in render so the swap reads instantly: the same frame
   // the id changes we drop the old transcript and show the loader, instead of
   // waiting for the resume effect (which paints a frame later) to clear them.
-  const routeSessionMismatch = isPrimary
-    ? isRouteSessionMismatch(routedSessionId, selectedSessionId, sessions, {
-        activeRuntimeId: activeSessionId,
-        contextSwitching: Boolean(gatewaySwapTarget),
-        messagesEmpty,
-        transcriptStoredSessionId
-      })
-    : false
+  // A session-list refresh can flip the mismatch for two or three frames; the
+  // hook settles it so that blip cannot blank the chat. See
+  // useRouteSessionSuppression.
+  const transcriptSuppressed = useRouteSessionSuppression({
+    activeRuntimeId: activeSessionId, contextSwitching: Boolean(gatewaySwapTarget), isPrimary,
+    messagesEmpty, routedSessionId, selectedSessionId, sessions, transcriptStoredSessionId
+  })
 
   // The compact new-session pop-out skips the wordmark/tagline intro — it's a
   // scratch window, not the full-height empty state. The Appearance toggle
@@ -649,7 +649,7 @@ const ChatViewContent = memo(function ChatViewContent({
     knownHistory: routedHasHistory,
     messagesEmpty,
     resumeExhausted,
-    routeSessionMismatch,
+    routeSessionMismatch: transcriptSuppressed,
     routedSessionView: isRoutedSessionView
   })
 
@@ -681,13 +681,8 @@ const ChatViewContent = memo(function ChatViewContent({
     target: composerScope.target
   })
 
-  // While a session drag targets one of this surface's EDGES or a tab strip,
-  // the zone overlay/caret owns the visual — the link overlay stands down.
-  // It shows for the whole drag on every chat surface otherwise (the drag
-  // session's global sentinel, not a per-surface hover chain).
-  // COMPUTED booleans, never the raw `$dropHint`: the hint churns on every
-  // pointer-crossing of every drag (pane drags included), and a re-render
-  // here is the WHOLE surface — thread, composer, header — per mounted tile.
+  // Edges and tab strips own the drag visual. Subscribe to the derived booleans,
+  // not every pointer crossing in `$dropHint`: this renders the entire tile.
   const sessionDragging = useStore($sessionTileDragging)
   const sessionEdgeHover = useStore($sessionTileEdgeHover)
 
@@ -741,7 +736,7 @@ const ChatViewContent = memo(function ChatViewContent({
         onReload={onReload}
         onThreadMessagesChange={onThreadMessagesChange}
         routeOwner={routeOwnerForPrimarySession(isPrimary, selectedSessionId, location)}
-        suppressMessages={routeSessionMismatch}
+        suppressMessages={transcriptSuppressed}
       >
         <div
           className="relative min-h-0 max-w-full flex-1 overflow-hidden bg-(--ui-chat-surface-background) contain-[layout_paint]"
@@ -777,7 +772,10 @@ const ChatViewContent = memo(function ChatViewContent({
         {/* Docked composers overlay their pane; the shared float escapes pane
             clipping through a stable portal host without remounting its editor. */}
         {showChatBar && (
-          <FloatingComposerSurface>
+          <FloatingComposerSurface
+            overlay={{ busy, focused: surfaceFocused, landing: landing.centered, sessionId: activeSessionId }}
+            suppressOverlay={transcriptSuppressed}
+          >
             <Suspense fallback={<ChatBarFallback />}>
               <ChatBar
                 busy={busy}
@@ -800,6 +798,7 @@ const ChatViewContent = memo(function ChatViewContent({
                 onPickFolders={onPickFolders}
                 onPickImages={onPickImages}
                 onRemoveAttachment={onRemoveAttachment}
+                onStartVoiceChat={onStartVoiceChat}
                 onSteer={onSteer}
                 onSteerHidden={onSteerHidden}
                 onSubmit={onSubmit}

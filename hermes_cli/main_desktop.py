@@ -828,14 +828,13 @@ def _desktop_macos_relaunchable_fixup(
     A rebuilt ad-hoc bundle (new cdhash, no stable Designated Requirement) reports
     "Hermes is damaged" and loses every grant. Clear quarantine xattrs, then sign
     with ``desktop.macos_signing_identity`` or identifier-pinned ad-hoc, keeping
-    entitlements. When a configured identity fails (#121857): over a locally-signed
-    install, retry identifier-pinned ad-hoc before the cdhash-only legacy sign;
-    over a publisher-signed (Team ID) install, refuse — the weaker signature would
-    orphan the keychain ACLs and TCC grants the update was asked to preserve
-    (#123748). No-op with a publisher identity (CSC_LINK / APPLE_SIGNING_IDENTITY;
-    callers may pass the decision so a later dotenv load can't reverse it) or an
-    intact Developer ID signature. ``release_dir`` signs the STAGED bundle before
-    promotion. Never raises.
+    entitlements. A configured ``desktop.macos_signing_identity`` is mandatory in
+    this fork: when it fails the existing bundle is kept and no ad-hoc fallback
+    runs (#121857, #123748) — a weaker signature would orphan the keychain ACLs
+    and TCC grants the update was asked to preserve. No-op with a publisher
+    identity (CSC_LINK / APPLE_SIGNING_IDENTITY; callers may pass the decision so
+    a later dotenv load can't reverse it) or an intact Developer ID signature.
+    ``release_dir`` signs the STAGED bundle before promotion. Never raises.
     """
     if sys.platform != "darwin":
         return True
@@ -895,26 +894,16 @@ def _desktop_macos_relaunchable_fixup(
                     "desktop.macos_signing_identity in config.yaml) and update again."
                 )
                 return False
-            # A configured cert can fail while the login keychain is locked (an SSH
-            # update, #121857). For a locally-signed install, identifier-pinned ad-hoc
-            # still keeps the designated requirement and entitlements — TCC re-prompts
-            # once — where the cdhash-only ``--deep --sign -`` would reset every grant
-            # on each rebuild.
+            # FORK RULE: a configured desktop.macos_signing_identity is mandatory — never
+            # fall back to ad-hoc. A locked login keychain (SSH update, #121857) fails here
+            # instead; rerun the update from the logged-in session so the cert can sign.
             print(
-                f"  (warning: configured macOS signing identity failed: {identity!r} ({exc}); "
-                "falling back to identifier-pinned ad-hoc — TCC grants may need one "
-                "re-prompt; run the update from the logged-in session to keep the "
-                "certificate anchor)"
+                f"  ✗ macOS signing identity {configured!r} failed ({exc}); keeping the existing "
+                "app (no ad-hoc fallback — desktop.macos_signing_identity is mandatory). Run "
+                "the update from the logged-in session (unlocked login keychain) or fix the "
+                "identity, then update again."
             )
-            try:
-                if _desktop_macos_local_codesign(app, desktop_dir=desktop_dir, identity="-"):
-                    print(
-                        "  → macOS desktop signed with stable ad-hoc identity; "
-                        "TCC grants persist across rebuilds"
-                    )
-                    return True
-            except Exception as adhoc_exc:
-                exc = adhoc_exc
+            return False
         print(f"  (warning: stable macOS signing failed ({exc}); using legacy ad-hoc sign)")
     return _macos_legacy_adhoc_resign(codesign, app)
 
@@ -1472,6 +1461,16 @@ def build_prepared_desktop(desktop_dir: Path, *, source_mode: bool, pnpm: str, e
     """Build prepared desktop sources, then publish the verified staged app."""
     from hermes_cli.source_build import run_in_custody  # pnpm writes the checkout: update custody
 
+    if not source_mode and sys.platform == "darwin":
+        # Fork: a locally built, Developer-ID-signed app published to the desktop-ci
+        # GitHub release (`hermes desktop --publish-local`) is installed before any
+        # local compile or keychain signing is attempted.
+        from hermes_cli.desktop_prebuilt import fetch_prebuilt_desktop
+        from hermes_cli.main import PROJECT_ROOT
+        prebuilt = fetch_prebuilt_desktop(desktop_dir, Path(PROJECT_ROOT))
+        if prebuilt is not None:
+            return prebuilt
+
     if not source_mode and sys.platform == "win32" and (ancestor := _desktop_ancestor_in(desktop_dir)):
         # The Desktop running this build holds the exe lock the promotion rename needs,
         # and stopping it would kill this process first (#123499). Packing would only
@@ -1675,6 +1674,11 @@ def _launch_installed_macos_desktop_app() -> bool:
 
 def _run_desktop_one_shot(args: argparse.Namespace, desktop_dir: Path, *, bundled: bool) -> None:
     """Run a host-setup one-shot flag, then exit without building or launching."""
+    # Fork-only: build/sign on this Mac, publish the desktop-ci GitHub release, then pull
+    # that released artifact back so the installed app is the GitHub release download.
+    if getattr(args, "publish_local", False):
+        from hermes_cli.desktop_local_publish import publish_local_desktop
+        sys.exit(0 if publish_local_desktop() else 1)
     # macOS: a self-signed code-signing identity so TCC grants survive rebuilds.
     if getattr(args, "setup_tcc_identity", False):
         from hermes_cli.main_desktop_tcc import _desktop_macos_setup_tcc_identity
@@ -1777,7 +1781,7 @@ def cmd_gui(args: argparse.Namespace):
             )
         elif needs_build:
             prepare_source_dependencies(PROJECT_ROOT, ("ui-tui", "web", "apps/desktop"), env=build_env,
-                                        explicit=force_build or getattr(args, "build_only", False))
+                                        explicit=force_build or getattr(args, "build_only", False), reinstall=force_build)
             built = build_prepared_desktop(desktop_dir, source_mode=source_mode, pnpm=pnpm, env=build_env)
             if not source_mode:
                 # None only when the build was skipped under its own Desktop: reopen the app it kept.

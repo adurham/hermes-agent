@@ -1,10 +1,10 @@
 # This tree
 
-Hermes Agent **v1.0.3** (upstream `0d1146454c1`, merged `--no-ff` from `v1.0.0`) plus a small, audited surface
+Hermes Agent **v1.0.4** (upstream `3158e0779ad`, merged from `v1.0.3`) plus a small, audited surface
 of local changes. Every local change was re-applied onto the pure tag from the previous fork, one unit per
 commit, with its tests; nothing was carried over merely because it existed.
 
-- **Upstream**: `NousResearch/hermes-agent` at `v1.0.3` (`0d1146454c1`). `git log v1.0.3..main` is the local surface.
+- **Upstream**: `NousResearch/hermes-agent` at `v1.0.4` (`3158e0779ad`). `git log v1.0.4..main` is the local surface.
 - **Previous fork**: `git tag pre-v1.0-main` (`734e764abad`). It is an ancestor of `main` via
   `git merge -s ours`, so `hermes update` fast-forwards and future upstream merges get `v1.0.0` as
   their merge base. The tag exists for rollback and for `git log v1.0.0..pre-v1.0-main`, which is
@@ -54,6 +54,122 @@ what is still not true.
   (`plugins.allow_user_dir: false`) because `_under_pytest()` is only true inside pytest itself; they pass on a host without
   one. The other capability tests (layered dirs, policy readers, blocked features, globs, user-dir allowlist, toolsets opt-in)
   are not in the contract gate: the declaration test guards the names, not those behaviours.
+
+### 2026-12-15 — reload no longer flashes the tail high and then snaps it down
+
+- **Symptom**: right-click a chat tab → Reload blanked the transcript, painted the tail alone top-aligned under
+  "Show earlier messages" with a "Scroll to bottom" button, then ~0.5 s later jumped it 1031 px down to the
+  bottom. Owner's screen recording, two identical occurrences (t=5.15–6.04 s, t=18.81–19.36 s); sidebar, tab
+  strip, composer and footer stayed steady.
+- **Cause**: the pane remount resets the render budget to `FIRST_PAINT_BUDGET` (8 units). On a long chat that
+  slice is shorter than the viewport, so the restore settle loop read a "stable" `scrollHeight` on its first
+  confirming frame, released the `data-session-switching` mask and handed off to the deferred backfill — which
+  then prepended the older turns and re-pinned the bottom in view.
+- **Fix**: `store/thread-scroll.ts` gains three pure helpers — `transcriptUnderfilled`, `nextTranscriptFillBudget`
+  (double, capped at the page budget) and `planThreadSettleStep`; `thread/list.tsx`'s settle loop now checks the
+  mounted slice against the viewport while the mask is up and grows it in place (urgent budget fill, not the
+  transition backfill) until it fills or the 15-frame cap, and only then releases the mask bottom-pinned. The
+  live budget/hidden count come through a render-time ref (`settleFillRef`) because the rAF chain's closure is
+  frozen at effect time; the perf path is unchanged where the first paint already covers the viewport.
+- **Evidence**: new `thread/list-first-paint-fill.test.tsx` fails on untouched main (`masked.some(groups > 1)` is
+  false — the mask lifts on the 1-group first paint) and passes with the fix; `store/thread-scroll.test.ts` adds
+  truth tables for the three helpers. `vitest run src/components/assistant-ui/thread src/store`: 403/404 files
+  pass; the one failure (`list-restore-composer-resize.test.tsx > a settled bottom target ignores a composer-only
+  resize…`, 4560 vs 1000) is the pre-existing baseline failure recorded below. Diff-scoped oxlint clean, desktop
+  typecheck shows only the checkout's pre-existing tests-js/bootstrap-installer module errors, code-health clean.
+- **Still not true**: a background-tab Reload and a scrolled-up (offset) Reload are covered only by the guards
+  (`clientHeight > 0`, bottom-only `underfilled`) and not separately measured in the app; the MacBook `Hermes.app`
+  needs a desktop rebuild + reopen to carry the fix.
+
+### 2026-12-15 — a configured macOS signing identity never degrades to ad-hoc
+
+- **Symptom**: macOS kept asking to record the screen for Hermes even though the System Settings toggle showed
+  ON. The stored grant was pinned (`cdhash H"d4480e0c…"`) to an older build, so every new `Hermes.app` fell
+  outside it.
+- **Cause**: an update run over SSH cannot use the Developer ID key — the login keychain is locked in that
+  session and `codesign` fails with `errSecInternalComponent` — so `_desktop_macos_relaunchable_fixup` fell back
+  to identifier-pinned ad-hoc (then legacy `--deep --sign -`), producing a differently signed app on rebuilds.
+- **Fix**: `hermes_cli/main_desktop.py::_desktop_macos_relaunchable_fixup` treats a configured
+  `desktop.macos_signing_identity` as mandatory: if signing with it fails, the existing bundle is kept and no
+  ad-hoc fallback runs (same refusal shape as the publisher-signed path, #123748, now for every replacement
+  target). With no identity configured (CI, local dev) the upstream identifier-pinned ad-hoc and legacy
+  fallbacks are unchanged. The Mac's `~/.hermes/scripts/desktop_install_on_quit.py` also refuses to swap an
+  ad-hoc staged bundle over a Team-ID-signed install.
+- **Evidence**: `tests/hermes_cli/test_gui_command.py` —
+  `test_relaunchable_fixup_configured_identity_failure_refuses_adhoc` (configured identity raises → False, only
+  the cert attempted, no `--deep --sign -`) and `test_relaunchable_fixup_no_configured_identity_keeps_legacy_adhoc`
+  (identity None → legacy path unchanged); publisher-signed refusal and success tests still pass.
+- **Still not true**: an SSH-run update that changes desktop inputs now fails its desktop build instead of
+  signing, so run those from the logged-in session (in-app Update or the Mac's own terminal).
+  `scripts/build-bundle.sh` local test artifacts stay deliberately unsigned.
+- **CI build + pull (follow-up, reviewed by Fable)**: `.github/workflows/fork-desktop-signed.yml`
+  builds an ad-hoc `Hermes.app` on a GitHub-hosted macOS arm64 runner (`macos-26`, `cancel-in-progress:
+  false`, main only), then in its own step imports the Developer ID cert into an ephemeral keychain
+  (`security import -x`, no `-A`) from the `desktop-signing` environment secrets
+  `HERMES_DESKTOP_CERT_P12_B64` / `HERMES_DESKTOP_CERT_PASSPHRASE` (branch policy: main only), signs
+  through the repo's own `_desktop_macos_local_codesign`, verifies the TCC-equivalent requirement
+  (`identifier "com.nousresearch.hermes" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6]
+  and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "486RRY789Y"`),
+  and publishes `Hermes-darwin-arm64-<sha12>.zip` + `desktop-ci.json` (commit, asset, sha256, size) to the
+  rolling `desktop-ci` release. `hermes_cli/desktop_prebuilt.py` accepts a manifest whose commit is HEAD or an
+  ancestor with identical desktop inputs (`_DESKTOP_INPUT_PATHS`), caps the download at the manifest size,
+  verifies size/sha256, the same requirement and the baked install stamp, then uses the normal
+  stage-and-swap promote; arm64 only; any miss falls back to the local build.
+  `tests/hermes_cli/test_desktop_prebuilt.py` covers the gates.
+
+### 2026-12-15 — synced fork onto upstream v1.0.4
+
+- **Symptom**: the fork was on v1.0.3 (`0d1146454c1`); upstream `v1.0.4` (`3158e0779ad`) was 481 commits
+  ahead and not merged.
+- **Cause**: the v1.0.4 merge touched 1,353 files and overlapped the fork's local surface: `cron/lifecycle_guard.py`
+  (upstream independently adopted the fork's "direct run needs an x bit" walk with `by_shell`/`soft` and
+  `_read_walk_candidate`), `gateway/session_authority.py` (upstream moved the drain read onto `store.aio`),
+  `hermes_cli/config_defaults.py` (upstream's typed `FallbackSection` now owns the approval block), and nine
+  desktop files where upstream reworked the same tab strip, thread and projects code the fork touches. A later
+  merge of main's transcript-suppression extraction (`89f960a6396`) left one upstream call site on the old name:
+  `FloatingComposerSurface suppressOverlay={routeSessionMismatch}`.
+- **Fix**:
+  - Merge commit `fabdae6ab02` (12 conflicts resolved): `cron/lifecycle_guard.py` keeps upstream's
+    `by_shell`/`soft`/`_read_walk_candidate` and re-applies the fork's `_DataSizeRefusal`/`_SCRIPT_SUFFIXES`
+    exemption keyed on `not by_shell`; `gateway/session_authority.py` uses
+    `store.aio.admissions.list(order='head')`; `on_policy_refusal` moved into `FallbackSection` FIELDS (plus
+    `tests/hermes_cli/test_config_schema.py`); desktop keeps `display.new_tab_target`, the main-chat-first fold,
+    the thread resize pin and message-row id-swap boundary alongside upstream's per-key single-flight new-tab,
+    status filter, archived ordering and low-disk worktree retry.
+  - `180329dfbea` — the tap teardown race keeps upstream's `isTransientPortalUnmountError` portal recovery and
+    drops the fork's duplicate `isTransientLookupError` pattern; regenerates `apps/shared/src/gateway-contract.openrpc.json`.
+  - `784b0f3152a` merges main (`89f960a6396`, the transcript-suppression hook + approval health fixes) into the
+    branch; `7a95bda326c` folds the renamed hook into `suppressOverlay={transcriptSuppressed}`, extracts
+    `archivedSessionEntries` so `CommandPaletteBody` stays at 300 lines (upstream's archived filter pushed it to
+    304), and records a reviewed `FILE_LINES` waiver on `store/session-states.test.ts` (2027 vs 2000; upstream's
+    visit-replay regression tests add 56 lines to a 1972-line file).
+  - `scripts/fork/foreman_overlay/0005-multi-ref-release-exclusion.patch`: `gate._multi_ref_report` read a
+    branch with no remote-tracking tip using a bare `scan_range` call with no verified-release exclusion, so
+    `git push origin main merge/v1.0.4` blocked on 15 findings in v1.0.4's own files; the else branch now
+    verifies the release for that head (sharing the push's cached upstream listing) and passes `exclude`.
+  - `scripts/fork/foreman_overlay/0006-fd-redirection-is-not-a-refspec.patch`: `gate.tokenize` emitted the
+    file-descriptor digits of `2>&1` as a positional word, so `git push origin main merge/v1.0.4 2>&1` parsed
+    `2` as a refspec and asked a person to approve an unresolvable ref. Unquoted digits against a redirection are
+    now absorbed as its descriptor (quoted or escaped digits stay words).
+- **Evidence**: Python — approval 3839 passed / 1 skipped; cron lifecycle + script_reader 145 passed;
+  `test_lifecycle_guard_datafiles` 13 passed; config schema + fallback 7 passed; gateway admission/authority 14
+  passed; `SCHEMA_VERSION` 35 on both sides. Desktop — `message-render-boundary` 16 passed; the 142-file UI
+  selection ran 1212/1213 passed, its single failure (`list-restore-composer-resize.test.tsx > a settled bottom
+  target ignores a composer-only resize...`, 4560 vs 1000) reproduces identically on untouched main and those test
+  files are byte-identical to main (the two timeouts seen in an overloaded earlier run —
+  `user-message-edit-gesture.test.tsx` and `list-session-scroll.test.tsx` — pass individually and in normal full
+  runs on both trees); command-palette + session-states 125 passed, chat overlay/new-tab/portal/projects 391
+  passed; renderer `tsc --noEmit` clean; oxlint clean on touched files; `--only health` 0 blocking / 5 advisory;
+  `gen_gateway_contracts.py --check` clean; Foreman overlay 0005+0006 applied and `test_gate.py` +
+  `test_many_branches.py` 148 passed.
+- **Still not true**: `list-restore-composer-resize.test.tsx > a settled bottom target ignores a composer-only
+  resize but still follows transcript growth` fails identically on main (pre-existing, untouched here). The
+  `store/session-states.test.ts` `FILE_LINES` waiver (2027 lines vs the 2000 target) stays until the store suite
+  is split. The 5 advisory health findings (HX015/HX012 in `gateway/run_idle_exit.py`,
+  `persistence/sqlite/_state/repair.py`, `persistence/sqlite/gateway/_hosted_rooms_legacy_import.py` and
+  `scripts/desktop_rig/scenarios/stale_goal_dismiss.py`) remain non-blocking and pre-existing. Live
+  `hermes-gateway` / `hermes-desktop-serve` and the MacBook app keep running pre-merge code until `hermes update`
+  and the MacBook rebuild complete.
 
 ### 2026-12-14 — the sidebar's icon rail width is a config key
 

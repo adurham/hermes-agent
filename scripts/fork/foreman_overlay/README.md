@@ -30,6 +30,37 @@ patch is reported as not applying) and leaves no `.orig` files.
 | `0002-verified-upstream-release-exclusion.patch` | The push-gate overlay of the v0.23.6 merge, which the installed plugin has carried since 2026-12-07 but which lived only in that merge's worktree (`~/repos/hermes-v0236-merge/scripts/fork/foreman_overlay/foreman-overlay.patch`); its hunks unchanged, rebased onto 0001. A push leaves out of the per-commit secret scan the history of an upstream release tag that the pinned `https://github.com/NousResearch/hermes-agent.git` lists at the same commit (`gate._verified_upstream_release_commits`; offline, a moved tag or a tag upstream does not list excludes nothing); merge commits are not history-scanned (`--no-merges`: every line a merge puts in the tree is in the final diff); a working directory that still carries an unexpanded `$VAR` is named as such instead of "does not exist". |
 | `0003-release-merge-gate-within-budget.patch` | `git commit` and `git push` of an upstream release merge decide inside the hook's 18 s budget, and running out of budget is an error, never a partial verdict. Below. |
 | `0004-push-of-several-branches.patch` | A push that publishes more than one branch is read branch by branch instead of asking a person: `--all`/`--branches`, two or more refspecs, a wildcard refspec, `:`/`push.default=matching`, and `remote.<name>.push` in the configuration or after `-c`. Below. |
+| `0005-multi-ref-release-exclusion.patch` | A branch in a multi-branch push with no remote-tracking tip is read from the base branch by `_multi_ref_report`'s bare `detector.scan_range` call, which skipped the verified upstream release exclusion: a push of `main` + a merged-release branch blocked on the release's own skip markers/fixtures/deletions (`git push origin main merge/v1.0.4`, v1.0.4 merge). It now verifies the release for that head (sharing the push's cached upstream listing) and passes `exclude` + the note, as the single-branch path does. Below. |
+| `0006-fd-redirection-is-not-a-refspec.patch` | `gate.tokenize` flushed a file-descriptor prefix as its own word before `<`/`>`, so `git push origin main merge/v1.0.4 2>&1` parsed `2` as an extra refspec and asked a person to approve `2`, which Foreman cannot resolve to a commit. Unquoted digits written against a redirection are now absorbed as its descriptor and no word is emitted; quoted or escaped digits stay words. Below. |
+
+## 0006
+
+`gate.tokenize` treated `2>&1` as the word `2` followed by the redirection `>&1`, so a command like
+`git push origin main merge/v1.0.4 2>&1` reached `_refs_published` with `2` as an extra refspec. The
+gate then reported that the push publishes `2`, which Foreman cannot resolve to a commit, and asked a
+person to approve an uninspected push even though both branches were already read cleanly. The
+tokenizer now absorbs unquoted, non-escaped digits written directly against `<` or `>` as the
+redirection's file descriptor (so no word is emitted); quoted or escaped digits remain words.
+
+Tests: `tests/0006-fd-redirection-is-not-a-refspec-tests.patch` adds one case to `tests/test_many_branches.py`
+(`git push origin main clean 2>&1` and `2>/dev/null` stay clean; a rigged branch with `2>&1` still blocks).
+With the series applied: `tests/test_gate.py` + `tests/test_many_branches.py` 148 passed.
+
+## 0005
+
+`_multi_ref_report` reads each branch of a multi-ref push; a branch that contains its remote-tracking
+tip uses `_published_push_report` (which already computes the verified upstream release exclusion), but
+a branch with no remote tip fell through to a bare `detector.scan_range(repo, base, head, ...)` with no
+`exclude`. That path is the fork's usual push of a not-yet-pushed branch that merged an upstream
+release, so `git push origin main merge/v1.0.4` blocked on 15 findings in v1.0.4's own files
+(`test-skipped`, `secret`, `test-deleted`, `check-changed`) even though the release tag verified.
+The else branch now calls `_verified_upstream_release_commits(repo, head, shared)` and passes
+`exclude=tuple(exclude)` (plus `_release_exclusion_note(tags)`), mirroring the single-branch path.
+
+Tests: `tests/0005-multi-ref-release-exclusion-tests.patch` applies to a foreman checkout at the pin
+on top of the 0004 test patch; it adds one case to `tests/test_many_branches.py` — a merged release
+carrying a skip marker blocks a two-branch push without the exclusion and passes with it. With the
+series applied: `tests/test_gate.py` + `tests/test_many_branches.py` 147 passed.
 
 ## 0004
 
