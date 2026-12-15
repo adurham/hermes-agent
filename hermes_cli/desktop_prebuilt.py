@@ -1,8 +1,8 @@
-"""Fork-only: pull the GitHub-Actions-built, Developer-ID-signed Hermes.app.
+"""Fork-only: pull the locally built, Developer-ID-signed Hermes.app.
 
-``.github/workflows/fork-desktop-signed.yml`` builds the macOS desktop app on a
-GitHub-hosted arm64 runner, signs it with the Developer ID certificate from the
-``desktop-signing`` environment, and publishes a content-addressed
+``hermes desktop --publish-local`` (``hermes_cli/desktop_local_publish.py``)
+builds the macOS desktop app on the Mac, signs it with the Developer ID
+certificate, and publishes a content-addressed
 ``Hermes-darwin-arm64-<sha12>.zip`` plus ``desktop-ci.json`` (commit, asset,
 sha256, size, team) to the rolling ``desktop-ci`` release.
 
@@ -179,11 +179,15 @@ def _installed_app(desktop_dir: Path) -> Optional[Path]:
     return candidates[0] if candidates else None
 
 
-def fetch_prebuilt_desktop(desktop_dir: Path, project_root: Path) -> Optional[Path]:
-    """Install the CI-built, signed Hermes.app matching HEAD into ``desktop_dir/release``.
+def fetch_prebuilt_desktop(
+    desktop_dir: Path, project_root: Path, *, force: bool = False,
+) -> Optional[Path]:
+    """Install the published, signed Hermes.app matching HEAD into ``desktop_dir/release``.
 
     Returns the live packaged executable when an app is (already) in place, or ``None``
-    when no verified CI build covers this checkout and the local build should run.
+    when no verified release build covers this checkout and the local build should run.
+    ``force`` skips the reuse of the on-disk app, so the published release artifact is
+    downloaded and verified even when the live app's stamp already covers HEAD.
     """
     if not _is_macos() or not _is_arm64():
         return None
@@ -197,7 +201,7 @@ def fetch_prebuilt_desktop(desktop_dir: Path, project_root: Path) -> Optional[Pa
     # CI receipt's recorded host paths make the freshness check read "stale" after a
     # cross-machine install, and this keeps `hermes desktop` from re-fetching each launch.
     live = _installed_app(desktop_dir)
-    if live is not None:
+    if not force and live is not None:
         built = _stamp_commit(live)
         if built and _covers(project_root, built) and _requirement_ok(live):
             exe = live / "Contents" / "MacOS" / "Hermes"

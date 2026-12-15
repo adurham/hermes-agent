@@ -55,6 +55,10 @@ def build_gui_parser(subparsers, *, cmd_gui: Callable) -> None:
         help="Certificate name to create/use for --setup-tcc-identity (default: Hermes Local Signing)",
     )
     gui_parser.add_argument(
+        "--publish-local", action="store_true",
+        help="Fork-only (macOS arm64): build and Developer-ID-sign the desktop app locally, "
+            "publish it to the desktop-ci GitHub release, then install that released artifact")
+    gui_parser.add_argument(
         "--install-apparmor-profile", action="store_true",
         help="Linux only: install an AppArmor profile (sudo) that lets the packaged app use Chromium's "
             "user-namespace sandbox on hosts with kernel.apparmor_restrict_unprivileged_userns=1 "

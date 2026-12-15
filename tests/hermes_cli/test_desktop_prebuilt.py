@@ -136,3 +136,45 @@ def test_verified_archive_is_unpacked_and_promoted(tmp_path, monkeypatch):
     result = desktop_prebuilt.fetch_prebuilt_desktop(desktop_dir, tmp_path)
     assert result is not None and result.name == "Hermes"
     assert promoted == [staging]
+
+
+def test_force_downloads_even_when_live_app_covers_head(tmp_path, monkeypatch):
+    desktop_dir = tmp_path / "apps" / "desktop"
+    staging = desktop_dir / ".staging-prebuilt"
+    asset = f"Hermes-darwin-arm64-{HEAD[:12]}.zip"
+    _live_app(desktop_dir, HEAD)
+    _patch_host(monkeypatch)
+    monkeypatch.setattr(desktop_prebuilt, "_covers", lambda root, commit: True)
+    monkeypatch.setattr(
+        desktop_prebuilt, "_fetch_manifest",
+        lambda: {"commit": HEAD, "sha256": "e" * 64, "size": 3, "asset": asset},
+    )
+    downloaded: list[str] = []
+
+    def fake_download(url, dest, timeout, max_bytes):
+        downloaded.append(url)
+        dest.write_bytes(b"zip")
+
+    monkeypatch.setattr(desktop_prebuilt, "_download", fake_download)
+    monkeypatch.setattr(desktop_prebuilt, "_sha256", lambda path: "e" * 64)
+    monkeypatch.setattr(desktop_prebuilt, "_requirement_ok", lambda app: True)
+    monkeypatch.setattr(desktop_prebuilt, "_stamp_commit", lambda app: HEAD)
+    monkeypatch.setattr(main_desktop, "_desktop_staging_dir", lambda d: staging)
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:3] == ["/usr/bin/ditto", "-x", "-k"]:
+            target = Path(cmd[4])
+            app = target / "Hermes.app"
+            (app / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
+            (app / "Contents" / "MacOS" / "Hermes").write_text("", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(desktop_prebuilt.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        main_desktop, "_promote_staged_desktop_app",
+        lambda d, staged: d / "release" / "mac-arm64" / "Hermes.app" / "Contents" / "MacOS" / "Hermes",
+    )
+
+    result = desktop_prebuilt.fetch_prebuilt_desktop(desktop_dir, tmp_path, force=True)
+    assert result is not None
+    assert len(downloaded) == 1

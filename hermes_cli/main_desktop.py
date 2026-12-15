@@ -1462,8 +1462,9 @@ def build_prepared_desktop(desktop_dir: Path, *, source_mode: bool, pnpm: str, e
     from hermes_cli.source_build import run_in_custody  # pnpm writes the checkout: update custody
 
     if not source_mode and sys.platform == "darwin":
-        # Fork: a CI-built, Developer-ID-signed app for HEAD (fork-desktop-signed.yml)
-        # is installed before any local compile or keychain signing is attempted.
+        # Fork: a locally built, Developer-ID-signed app published to the desktop-ci
+        # GitHub release (`hermes desktop --publish-local`) is installed before any
+        # local compile or keychain signing is attempted.
         from hermes_cli.desktop_prebuilt import fetch_prebuilt_desktop
         from hermes_cli.main import PROJECT_ROOT
         prebuilt = fetch_prebuilt_desktop(desktop_dir, Path(PROJECT_ROOT))
@@ -1673,6 +1674,11 @@ def _launch_installed_macos_desktop_app() -> bool:
 
 def _run_desktop_one_shot(args: argparse.Namespace, desktop_dir: Path, *, bundled: bool) -> None:
     """Run a host-setup one-shot flag, then exit without building or launching."""
+    # Fork-only: build/sign on this Mac, publish the desktop-ci GitHub release, then pull
+    # that released artifact back so the installed app is the GitHub release download.
+    if getattr(args, "publish_local", False):
+        from hermes_cli.desktop_local_publish import publish_local_desktop
+        sys.exit(0 if publish_local_desktop() else 1)
     # macOS: a self-signed code-signing identity so TCC grants survive rebuilds.
     if getattr(args, "setup_tcc_identity", False):
         from hermes_cli.main_desktop_tcc import _desktop_macos_setup_tcc_identity
