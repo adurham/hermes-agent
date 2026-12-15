@@ -1,0 +1,313 @@
+--- a/foreman/gate.py
++++ b/foreman/gate.py
+@@ -17,7 +17,7 @@
+ import re
+ import time
+ from collections import Counter
+-from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
+ from typing import Callable, Iterable, Optional
+ from urllib.parse import urlsplit
+ 
+@@ -1202,15 +1202,30 @@
+ UPSTREAM_LS_REMOTE_BUDGET_SECONDS = 6.0  # its own deadline: a slow remote must not starve the scan that follows
+ 
+ 
+-def _verified_upstream_release_commits(repo: Repo, head: str) -> tuple:
++def _verified_upstream_release_commits(repo: Repo, head: str, shared: Optional[dict] = None) -> tuple:
+     """([commit sha, ...], [tag, ...]) of the newest release tags merged into ``head`` that the pinned upstream lists at
+-    the same commit; ([], []) whenever any check fails."""
++    the same commit; ([], []) whenever any check fails.
++
++    ``shared`` is one cache for the branches of a single push: the tags merged into each head are read locally, but
++    the pinned upstream is asked once for all of them (a push of several branches must not spend the hook's budget
++    on the network once per branch)."""
+     try:
+         tags = [t for t in (repo.try_git("tag", "--merged", head + "^{commit}", "--sort=-creatordate", "--list", "v*")
+                             or "").split() if t][:UPSTREAM_TAG_CANDIDATES]
+         if not tags:
+             return [], []
+-        listing = Repo(repo.root, budget=UPSTREAM_LS_REMOTE_BUDGET_SECONDS).git("ls-remote", "--tags", UPSTREAM_RELEASE_URL)
++        if shared is None or "listing" not in shared:
++            try:
++                listing = Repo(repo.root, budget=UPSTREAM_LS_REMOTE_BUDGET_SECONDS).git(
++                    "ls-remote", "--tags", UPSTREAM_RELEASE_URL)
++            except GitError:  # includes the timeout: fail closed
++                listing = ""
++            if shared is not None:
++                shared["listing"] = listing
++        else:
++            listing = shared["listing"]
++        if not listing:
++            return [], []
+     except GitError:  # includes the timeout: fail closed
+         return [], []
+     direct, peeled = {}, {}
+@@ -1291,31 +1306,37 @@
+                                  "ref on the remote, branches included. Approve only if you have checked what it publishes."
+                                  % (" ".join(act.args), remote))
+             return None
+-    if options & {"all", "mirror", "branches"} or len(positional) > 2:
+-        out.notes.append("`git push %s` publishes more than one branch; Foreman inspects only the current one. Push "
+-                         "each branch on its own, or approve if you have checked them." % " ".join(act.args))
++    # A push of several branches is read branch by branch: a rig on any one of them blocks it, and a clean push of
++    # many needs no person. A mirror is not read that way: it can delete or rewrite any ref on the remote, branches
++    # included, which is a person's call.
++    if "mirror" in options or (mirrored and not positional[1:]):
++        out.notes.append("`git push %s` mirrors the repository%s: it can delete or rewrite any ref on the remote, "
++                         "branches included. Approve only if you have checked what it publishes."
++                         % (" ".join(act.args), " (remote.%s.mirror=true)" % remote if mirrored else ""))
+         out.state.append(every_ref())
+-        out.state += ["%s %s" % (r, repo.try_git("rev-parse", "--verify", "-q", _src(r)) or "?") for r in positional[1:]]
+-    # What Foreman cannot resolve to one branch it cannot inspect: a wildcard or unresolvable refspec, or a bare push
+-    # that a configured remote.<name>.push or push.default=matching widens (found in the final review: each one
+-    # published a rigged branch while Foreman inspected the clean current one). A person approves those.
+-    # `:` pushes every branch both sides have by the same name
+-    unresolved = [r for r in positional[1:] if "*" in r or _spec(r) == ":" or (
+-                  _src(r) and not repo.try_git("rev-parse", "--verify", "-q", _src(r) + "^{commit}"))]
+-    configured = [c for c in act.inline_config if not _PUSH_DEFAULT_ONE_BRANCH.match(c)]
+-    if len(positional) <= 1 and not configured:
+-        configured = [x for x in ((repo.try_git("config", "--get-all", "remote.%s.push" % remote) or "").splitlines()
+-                                  + (["push.default=matching"] if (repo.try_git("config", "--get", "push.default")
+-                                                                   or "").strip() == "matching" else [])
+-                                  + (["remote.%s.mirror=true" % remote] if mirrored else [])) if x]
+-    if unresolved or configured:
+-        out.notes.append("`git push %s` publishes %s; Foreman inspects only the current branch. Push one named branch, "
+-                         "or approve if you have checked what it publishes." % (
+-                             " ".join(act.args), "refs Foreman cannot resolve (%s)" % ", ".join(unresolved)
+-                             if unresolved else "what the configuration adds (%s)" % ", ".join(configured)))
+-        out.state.append(every_ref())
+-        # and the object each source names: a path's blob (`HEAD:file`) changes with no ref moving
+-        out.state += ["%s %s" % (r, repo.try_git("rev-parse", "--verify", "-q", _src(r)) or "?") for r in unresolved]
++        return None
++    plans, other, widened = _refs_published(repo, positional, options, remote, act, group)
++    unread = [c for c in act.inline_config if not _PUSH_DEFAULT_ONE_BRANCH.match(c)
++              and not c.lower().replace(" ", "").startswith("remote.%s.push=" % remote.lower())
++              and c.lower().replace(" ", "") != "push.default=matching"]
++    if widened or other or len(plans) > 1 or (len(positional) > 2 and plans):
++        report = _multi_ref_report(repo, plans, remote, out, every_ref) if plans else None
++        if other:
++            out.notes.append("`git push %s` publishes %s, which Foreman cannot resolve to %s here: %s uninspected. "
++                             "Name %s correctly, or approve if you have checked %s."
++                             % (" ".join(act.args), ", ".join(other), "a commit" if len(other) == 1 else "commits",
++                                "it is" if len(other) == 1 else "they are",
++                                "it" if len(other) == 1 else "them", "it" if len(other) == 1 else "them"))
++            out.state.append(every_ref())
++            # and the object each source names: a path's blob (`HEAD:file`) changes with no ref moving
++            out.state += ["%s %s" % (r, repo.try_git("rev-parse", "--verify", "-q", _src(r)) or "?") for r in other]
++        if unread:
++            out.notes.append("`git push %s` runs with -c %s, which can add to what is published (tags, refs of another "
++                             "remote); Foreman read the branches only. Approve if you have checked the rest."
++                             % (" ".join(act.args), ", ".join(unread)))
++            out.state.append(every_ref())
++        if report is not None or out.notes:
++            return report
+     head = "HEAD"
+     if len(positional) >= 2:
+         src = _src(positional[1])
+@@ -1330,7 +1351,7 @@
+     if upstream and not upstream_ref.startswith("refs/remotes/"):
+         upstream = None
+     if upstream:
+-        doubt = bool(unresolved or configured or act.inline_config)
++        doubt = bool(unread or other or act.inline_config)
+         own = None if doubt else _follows_the_base_report(repo, act.args, positional, head, upstream_ref)
+         if own:
+             return own
+@@ -1350,6 +1371,178 @@
+     return report
+ 
+ 
++def _wild_match(pattern: str, name: str) -> Optional[str]:
++    """What the single ``*`` a refspec allows matched in ``name``: ``feature/`` in ``feature/x`` for
++    ``feature/*``; None when the pattern does not match."""
++    head, star, tail = pattern.partition("*")
++    if not star or not name.startswith(head) or not name.endswith(tail) or len(name) < len(head) + len(tail):
++        return None
++    return name[len(head):len(name) - len(tail)]
++
++
++def _refs_published(repo: Repo, positional: list, options: set, remote: str, act: Action, group: list) -> tuple:
++    """([(kind, src, destination, label)], [refspec Foreman cannot resolve], whether the set is wider than the one
++    ref the command names) for a push, where ``kind`` is "branch", "tag" or "ref": a branch is read against what the
++    remote has of it, a tag or another ref for the history it publishes.
++
++    The refspecs are git's: the command's, else ``--all``/``--branches`` (every local branch), else the configured
++    ``remote.<name>.push`` entries and its ``-c`` form, else a bare ``push.default=matching`` or ``:`` (every branch
++    the remote has by the same name). A wildcard refspec is expanded against the local branches. A refspec Foreman
++    cannot resolve to a commit is returned apart: git fails on it, and a person approves it. A mirror and a group of
++    remotes keep their own notes: their destinations are not one remote's branches.
++    """
++    if "mirror" in options or group:
++        return [], [], False
++    given = positional[1:]
++    widened, specs = False, []
++    if options & {"all", "branches"}:
++        specs, widened = ["refs/heads/*:refs/heads/*"], True
++    elif given:
++        specs = given
++    else:
++        specs = [s.split("=", 1)[1] for s in act.inline_config
++                 if s.lower().replace(" ", "").startswith("remote.%s.push=" % remote.lower())]
++        specs += [s for s in (repo.try_git("config", "--get-all", "remote.%s.push" % remote) or "").splitlines() if s]
++        matching = any(s.lower().replace(" ", "") == "push.default=matching" for s in act.inline_config) or (
++            not specs and (repo.try_git("config", "--get", "push.default") or "").strip().lower() == "matching")
++        if not specs and matching:
++            # `:` names the branches the remote already has by the same name: a remote this clone does not have
++            # (a URL) gives no such branch to read, so a person is asked rather than a pass given.
++            if remote not in (repo.try_git("remote") or "").split():
++                return [], ["push.default=matching (the remote %r is not one this clone has)" % remote], True
++            specs = [":"]
++        widened = True
++        if not specs:
++            return [], [], False
++    plans, other, seen = [], [], set()
++
++    def add(kind: str, src: str, dst: str, label: str) -> None:
++        if (kind, src, dst) not in seen:
++            seen.add((kind, src, dst))
++            plans.append((kind, src, dst, label))
++
++    def add_ref(src: str, dst: str) -> None:
++        """A tag or another ref, named by what it goes to: ``refs/tags/v1`` is the tag v1."""
++        if dst.startswith("refs/tags/"):
++            add("tag", src, dst, dst[len("refs/tags/"):])
++        elif dst.startswith("refs/heads/"):
++            add("branch", src, dst[len("refs/heads/"):], dst[len("refs/heads/"):])
++        else:
++            add("ref", src, dst, dst)
++
++    local = [r for r in (repo.try_git("for-each-ref", "--format=%(refname)", "refs/heads/") or "").splitlines() if r]
++    for raw in specs:
++        spec = _spec(raw)
++        if spec == ":":  # every branch both sides have by the same name
++            widened = True
++            for ref in local:
++                name = ref[len("refs/heads/"):]
++                if repo.try_git("rev-parse", "--verify", "-q", "refs/remotes/%s/%s^{commit}" % (remote, name)):
++                    add("branch", ref, name, name)
++            continue
++        src = _src(spec)
++        dst = spec.rpartition(":")[2] if ":" in spec else spec
++        if not src:  # `:dst` deletes a ref on the remote: a deletion publishes nothing to read
++            continue
++        if "*" in src or "*" in dst:
++            widened = True
++            if not src.startswith("refs/heads/") or (":" in spec and dst and not dst.startswith("refs/heads/")):
++                other.append(raw)
++                continue
++            pattern = src[len("refs/heads/"):] if src.startswith("refs/heads/") else src
++            target = dst[len("refs/heads/"):] if dst.startswith("refs/heads/") else dst
++            for ref in local:
++                name = ref[len("refs/heads/"):]
++                hit = _wild_match(pattern, name)
++                if hit is not None:
++                    mapped = target.replace("*", hit) if "*" in target else name
++                    add("branch", ref, mapped, mapped)
++            continue
++        if not repo.try_git("rev-parse", "--verify", "-q", src + "^{commit}"):
++            other.append(raw)
++            continue
++        if ":" not in spec:  # `git push origin <src>`: the same name goes; only a branch keeps its own name
++            name = _local_branch(repo, src)
++            if name:
++                add("branch", "refs/heads/" + name, name, name)
++            else:
++                add_ref(src, src)
++            continue
++        if not dst:  # `topic:`: git refuses an empty destination; read the branch it names
++            name = _local_branch(repo, src)
++            if name:
++                add("branch", "refs/heads/" + name, name, name)
++            else:
++                other.append(raw)
++            continue
++        if dst.startswith("refs/") and not dst.startswith("refs/heads/"):
++            add_ref(src, dst)
++            continue
++        if dst.startswith("refs/heads/"):
++            dst = dst[len("refs/heads/"):]
++        if (not re.fullmatch(r"[A-Za-z0-9._/-]+", dst) or dst.endswith(("/", ".")) or ".." in dst
++                or dst.startswith("/") or dst in ("HEAD", "@")):
++            other.append(raw)
++            continue
++        branch = _local_branch(repo, src)
++        add("branch", src, dst, dst if branch == dst else "%s → %s" % (branch or src, dst))
++    return plans, other, widened
++
++
++def _multi_ref_report(repo: Repo, plans: list, remote: str, out: "Outcome", every_ref: Callable[[], str]):
++    """One report for a push of several refs: each branch is read as a push of its own, with the same rules, against
++    what the remote has of it (its remote-tracking ref) or from where it leaves the base branch; a tag or another
++    ref for the history it publishes.
++
++    The refs share one verdict: a rig on any one of them blocks the push, and a clean push of many needs no person.
++    When more than one goes, each finding names the branch or tag it was found on, so the agent undoes it there. The
++    pinned upstream is asked once for all of them (``shared``): a push of several branches must not spend the hook's
++    budget on the network once per branch. A set too large to read inside the budget (a ``--all`` of a big clone)
++    stops before it runs out and asks a person for the branches it did not reach, never for a pass.
++    """
++    merged = detector.Report(repo.root, "push")
++    found, on, shared, seen = {}, {}, {}, {}
++    left = list(plans)
++    while left:
++        if repo.deadline is not None and repo.deadline - time.monotonic() < 4.0:
++            names = ", ".join(label for _kind, _head, _dst, label in left)
++            merged.notes.append("`git push` publishes %d more branch(es) than Foreman could read inside the hook's "
++                                "time: %s not read. Push those by name, or approve if you have checked them."
++                                % (len(left), names))
++            out.state.append(every_ref())
++            break
++        kind, head, dst, label = left.pop(0)
++        head_sha = repo.try_git("rev-parse", "--verify", "-q", head + "^{commit}")
++        tip = repo.try_git("rev-parse", "--verify", "-q", "refs/remotes/%s/%s^{commit}" % (remote, dst)) \
++            if kind == "branch" else None
++        if tip and head_sha and tip == head_sha:
++            continue  # the remote already has this commit: the branch publishes nothing
++        # A tip the branch does not contain is not what this push publishes (git refuses it, or it is forced and
++        # read from the base branch, as a single push is): reading tip..head there would read another branch's
++        # history, and it is the read that can spend the whole budget (a rebased fork branch: 18 s, found here).
++        base = tip if tip and head_sha and _is_ancestor(repo, tip, head_sha) else None
++        if not base:
++            base, base_label = repo.base_ref(head)
++        key = (head_sha or head, base)
++        if key in seen:
++            report = seen[key]
++        elif tip and base == tip:
++            report = seen[key] = _published_push_report(repo, head, tip, "%s/%s" % (remote, dst), shared=shared)
++        else:
++            report = seen[key] = detector.scan_range(repo, base, head, scope="push", base_label=base_label)
++        for f in report.findings:
++            key = (f.rule, f.file, f.line, f.allowed, f.fingerprint)
++            found.setdefault(key, f)
++            on.setdefault(key, []).append("%s %s" % (kind, label))
++        merged.notes += [n for n in report.notes if n not in merged.notes]
++        merged.errors += [e for e in report.errors if e not in merged.errors]
++    for key, f in found.items():
++        merged.findings.append(f if len(plans) == 1 else
++                               replace(f, message="%s (%s)" % (f.message, ", ".join(dict.fromkeys(on[key])))))
++    merged.base_label = ", ".join(dict.fromkeys(label for _kind, _src, _dst, label in plans)) or None
++    return merged
++
++
+ def _bare_push_remote(repo: Repo, branch: str) -> str:
+     """The remote a ``git push`` that names none goes to, as git picks it: ``branch.<name>.pushRemote``,
+     ``remote.pushDefault``, ``branch.<name>.remote``, the only remote when there is one, else ``origin``."""
+@@ -1471,7 +1664,7 @@
+     return report
+ 
+ 
+-def _published_push_report(repo: Repo, head: str, tip: str, tip_label: str = ""):
++def _published_push_report(repo: Repo, head: str, tip: str, tip_label: str = "", shared: Optional[dict] = None):
+     """What a push of ``head`` changes, for a branch the remote already has at ``tip`` (its upstream).
+ 
+     A push is read against what the remote has of the branch: ``tip..head``. That holds while the base branch (the
+@@ -1491,7 +1684,7 @@
+             report.notes.append(_release_exclusion_note(tags))
+         return report
+ 
+-    exclude, tags = _verified_upstream_release_commits(repo, head)
++    exclude, tags = _verified_upstream_release_commits(repo, head, shared)
+     tip_label = tip_label or head + "@{upstream}"
+     fork, label = repo.base_ref(head, remote_only=True)
+     if not fork or _is_ancestor(repo, fork, tip):

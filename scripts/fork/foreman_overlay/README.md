@@ -25,6 +25,47 @@ patch is reported as not applying) and leaves no `.orig` files.
 | `0001-compact-notes-handle-plain-strings.patch` | `detector.compact_notes()` formatted every SARIF note as a finding object; the list also carries plain error strings ("could not read the SARIF report …"), so the first string raised `AttributeError: 'str' object has no attribute 'location'` inside `gate_command` — logged as `foreman: pre_tool_call failed`, degrading the commit gate to an approval prompt instead of reporting its findings. Now formats by shape. |
 | `0002-verified-upstream-release-exclusion.patch` | The push-gate overlay of the v0.23.6 merge, which the installed plugin has carried since 2026-12-07 but which lived only in that merge's worktree (`~/repos/hermes-v0236-merge/scripts/fork/foreman_overlay/foreman-overlay.patch`); its hunks unchanged, rebased onto 0001. A push leaves out of the per-commit secret scan the history of an upstream release tag that the pinned `https://github.com/NousResearch/hermes-agent.git` lists at the same commit (`gate._verified_upstream_release_commits`; offline, a moved tag or a tag upstream does not list excludes nothing); merge commits are not history-scanned (`--no-merges`: every line a merge puts in the tree is in the final diff); a working directory that still carries an unexpanded `$VAR` is named as such instead of "does not exist". |
 | `0003-release-merge-gate-within-budget.patch` | `git commit` and `git push` of an upstream release merge decide inside the hook's 18 s budget, and running out of budget is an error, never a partial verdict. Below. |
+| `0004-push-of-several-branches.patch` | A push that publishes more than one branch is read branch by branch instead of asking a person: `--all`/`--branches`, two or more refspecs, a wildcard refspec, `:`/`push.default=matching`, and `remote.<name>.push` in the configuration or after `-c`. Below. |
+
+## 0004
+
+The gate used to note "`git push` publishes more than one branch; Foreman inspects only the current
+one" and ask a person for `--all`, `--branches`, any push of two refspecs, a wildcard refspec
+(`refs/heads/*:refs/heads/*`), `:`/`push.default=matching`, and a `remote.<name>.push` with more than
+one branch (the note the screenshot of 2026-12-14 hit). Now the refspecs are expanded to the
+branches they name, and each branch is read as a push of its own:
+
+- against the remote's tip for that branch (`refs/remotes/<remote>/<dst>`) when the branch contains
+  it — a tip the branch does not contain is not what this push publishes (git refuses it, or it is
+  forced and read from the base branch, as a single push already was); reading `tip..head` there was
+  the read that spent 18 s on a rebased fork branch;
+- else from where the branch leaves the base branch (`Repo.base_ref`);
+- a branch whose tip is the commit being pushed publishes nothing and is skipped;
+- a tag beside a branch is read for the history it publishes, and a finding says which branch or tag
+  to fix (`(branch rigged)`), merged across branches by fingerprint.
+
+A rig on any one of them blocks the push; a clean push of many needs no person. Still a person's:
+a mirror (`--mirror`, `remote.<name>.mirror`), a group of remotes, a refspec that cannot be resolved
+to a commit (git fails on it), and a set too large to read inside the budget — the scan stops 4 s
+before the deadline and asks for the branches it did not reach, never for a pass. The pinned
+upstream is asked once per push (`shared`), not once per branch: `_verified_upstream_release_commits`
+would otherwise spend up to its 6 s `ls-remote` budget per branch.
+
+Measured on the fork (`~/repos/hermes-agent`, 78 local branches): `git push --dry-run --all origin`
+9.3 s, 0 findings (an approval before, nothing read); `git push --dry-run origin main fork/date-tail`
+0.2 s (18 s before the tip rule); three named branches 0.2 s.
+
+Tests: `tests/0004-push-of-several-branches-tests.patch` applies to a foreman checkout at the pin
+(`cd <checkout> && patch -p1 < .../tests/0004-push-of-several-branches-tests.patch`) before
+`python3 -m pytest tests`. It updates the pin's tests that asserted the old "a person approves every
+multi-ref push" contract (six in `test_gate.py`) and adds `tests/test_many_branches.py` (13 tests:
+`--all`, `--branches`, a wildcard, `remote.<name>.push` from config and `-c`, matching, a tag beside
+a branch, an unresolvable ref, a mirror, the branch named per finding, a full-ref destination, a
+deletion beside a branch, and the unchanged single-branch push). With the series applied: 146 pass
+in those two files; the
+full suite is 898 passed and 10 failed, all pre-existing — the 8 host-adapter failures of the pin
+and 2 from 0003's rewording of the working-directory message (`adapters/foreman_hosts/core.py`'s
+`_PLAIN` entry still names the pin's wording; the adapters are not part of the plugin install).
 
 ## 0003
 
@@ -68,6 +109,10 @@ with and without the series.
 
 ## Still not true
 
+- A push that publishes a ref Foreman cannot resolve, a mirror, and a group of remotes still ask a
+  person; the branch scan of a `--all` big enough to outlast the budget stops 4 s early and asks for
+  the branches it did not reach (they are named) — that part is never read, and the approval covers
+  it.
 - The push exclusion needs `git ls-remote` of the pinned upstream. Offline nothing is excluded: the
   v1.0.3 push then blocks on 167 findings of the release's own (about 15 s, close to the budget, so a
   loaded machine may report "could not inspect" instead). Push it once the network is back.
