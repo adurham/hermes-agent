@@ -104,10 +104,8 @@ def test_publish_local_pulls_the_release_artifact_after_uploading(tmp_path, monk
     monkeypatch.setattr(publish, "_publish_release", lambda out, m, commit: events.append("publish"))
     monkeypatch.setattr(publish, "_wait_for_manifest", lambda m: True)
 
-    import hermes_cli.main as main_mod
     from hermes_cli import main_desktop
 
-    monkeypatch.setattr(main_mod, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(
         main_desktop, "_desktop_macos_local_signing_identity",
         lambda: "Developer ID Application: ADAM MICHAEL DURHAM (486RRY789Y)",

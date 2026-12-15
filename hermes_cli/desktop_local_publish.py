@@ -183,13 +183,16 @@ def publish_local_desktop(project_root: Optional[Path] = None, *, identity: Opti
     if sys.platform != "darwin" or platform.machine() != "arm64":
         print("✗ Local desktop publishing runs on an Apple Silicon Mac only")
         return False
-    from hermes_cli.main import PROJECT_ROOT
     from hermes_cli.main_desktop import (
         _desktop_macos_local_signing_identity,
         _refresh_installed_desktop_apps,
     )
 
-    project_root = Path(project_root or PROJECT_ROOT).resolve()
+    if project_root is None:
+        from hermes_cli.main import PROJECT_ROOT
+
+        project_root = Path(PROJECT_ROOT)
+    project_root = Path(project_root).resolve()
     desktop_dir = project_root / "apps" / "desktop"
 
     commit = desktop_prebuilt._head_commit(project_root)
