@@ -19,6 +19,7 @@ import { usePaneGroup, usePaneVisible } from '@/components/pane-shell/pane-visib
 import { $hoveredTreeGroup, $sessionTileDragging, $sessionTileEdgeHover } from '@/components/pane-shell/tree/store'
 import { PromptOverlays } from '@/components/prompt-overlays'
 import { type HermesGateway, type ResolvedOwner } from '@/hermes'
+import { useDelayedTrue } from '@/hooks/use-delayed-true'
 import { useI18n } from '@/i18n'
 import { type ChatMessage, retireSupersededErrorCards, transcriptTipSession } from '@/lib/chat-messages'
 import { useIncrementalExternalStoreRuntime } from '@/lib/incremental-external-store-runtime'
@@ -140,6 +141,21 @@ interface ChatRuntimeBoundaryProps {
 }
 
 const NO_MESSAGES: ChatMessage[] = []
+
+/**
+ * How long the route/selection mismatch must hold before the transcript is
+ * dropped for the loader.
+ *
+ * The mismatch is computed from live store state, and a session-list refresh
+ * can leave the routed row momentarily unresolvable (or rebind the runtime
+ * before its state entry lands) for two or three frames. Acting on that blip
+ * blanks the whole transcript and disables the composer — measured live at
+ * 2–4 frames a time, four times in ten seconds, every one of them landing on a
+ * sidebar/session-list update. A genuine navigation still suppresses, one
+ * paint later; nothing can leak into the other chat in the settle window
+ * because the composer's scope is keyed to the ROUTE, not to the selection.
+ */
+const ROUTE_SESSION_SUPPRESS_SETTLE_MS = 150
 
 /**
  * The view's $messages, live only while this surface is the VISIBLE tab.
@@ -606,6 +622,11 @@ const ChatViewContent = memo(function ChatViewContent({
       })
     : false
 
+  // Settle the mismatch before acting on it: see
+  // ROUTE_SESSION_SUPPRESS_SETTLE_MS. A two-frame sidebar refresh must not blank
+  // the transcript or disable the composer.
+  const transcriptSuppressed = useDelayedTrue(routeSessionMismatch, ROUTE_SESSION_SUPPRESS_SETTLE_MS)
+
   // The compact new-session pop-out skips the wordmark/tagline intro — it's a
   // scratch window, not the full-height empty state. The Appearance toggle
   // turns it off everywhere else.
@@ -649,7 +670,7 @@ const ChatViewContent = memo(function ChatViewContent({
     knownHistory: routedHasHistory,
     messagesEmpty,
     resumeExhausted,
-    routeSessionMismatch,
+    routeSessionMismatch: transcriptSuppressed,
     routedSessionView: isRoutedSessionView
   })
 
@@ -741,7 +762,7 @@ const ChatViewContent = memo(function ChatViewContent({
         onReload={onReload}
         onThreadMessagesChange={onThreadMessagesChange}
         routeOwner={routeOwnerForPrimarySession(isPrimary, selectedSessionId, location)}
-        suppressMessages={routeSessionMismatch}
+        suppressMessages={transcriptSuppressed}
       >
         <div
           className="relative min-h-0 max-w-full flex-1 overflow-hidden bg-(--ui-chat-surface-background) contain-[layout_paint]"
