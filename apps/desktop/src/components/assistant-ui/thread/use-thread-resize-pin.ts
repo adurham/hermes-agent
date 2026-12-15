@@ -101,10 +101,10 @@ export function shouldAbsorbViewportGrowClamp(
 export interface UseThreadResizePinOptions {
   clearanceRef: RefObject<HTMLDivElement | null>
   /** The sticky follow's armed state, owned by the pane: the reader never left
-   *  the bottom. It decides the pin, not the previous frame's position sample —
-   *  a frame that could not be pinned (inline edit, composer-only resize) left
-   *  that sample outside the band and used to disable every later re-pin of the
-   *  same turn. */
+   *  the bottom. It decides the follow's pin, not the previous frame's position
+   *  sample — a frame that could not be pinned (inline edit, composer-only
+   *  resize) left that sample outside the band and used to disable every later
+   *  re-pin of the same turn. */
   followArmedRef?: RefObject<boolean>
   isHistorical: boolean
   isRunningRef: RefObject<boolean>
@@ -252,17 +252,25 @@ export function useThreadResizePin({
       }
 
       // Same transcript-only metric as the restore loop (resizeShouldPinBottom);
-      // use-stick-to-bottom stays the single scroll owner otherwise. The follow's
-      // armed flag — not the last position sample — decides whether this reader
-      // is still following the tail, so a reader who scrolled up is never yanked
-      // back (#108941) while a live turn one unpinnable frame behind is still
-      // re-pinned.
-      const pinnedByPosition = resizeShouldPinBottom(el, previousResizeMetrics, nextResizeMetrics, {
-        isSelecting,
-        running: isRunningRef.current,
-        settledLive
-      })
+      // use-stick-to-bottom stays the single scroll owner otherwise. A reader
+      // who scrolled up is never pinned: after a prepend lands them at their
+      // offset, this callback can run before that write's scroll event, and
+      // the new scrollTop against the old height reads as "at the bottom" — so
+      // this trigger also requires the live state that event records.
+      const pinnedByPosition =
+        liveScrollStateRef.current.kind === 'bottom' &&
+        resizeShouldPinBottom(el, previousResizeMetrics, nextResizeMetrics, {
+          isSelecting,
+          running: isRunningRef.current,
+          settledLive
+        })
 
+      // The follow's armed flag is the other trigger, and it needs no such
+      // gate: it is the reader's own direction of travel, not a position
+      // sample, so a frame that could not be pinned (inline edit,
+      // composer-only resize) does not disable the re-pin of the same live
+      // turn (#108941) — and armed means they never left the tail, so nobody
+      // who scrolled up is yanked back.
       const pinnedByFollow =
         Boolean(followArmedRef?.current) &&
         settledLive &&
