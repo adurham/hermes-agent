@@ -19,11 +19,12 @@ import { useI18n } from '@/i18n'
 // Upstream-tracked: assistant-ui/assistant-ui#4051, #3652.
 // The same teardown can trip tap itself: a render this boundary discarded leaves a never-mounted fiber
 // that its host's cleanup then refuses to unmount (patches/@assistant-ui__tap@0.9.8.patch makes that a
-// no-op). Should another path reach it, the row is the only casualty, never the pane.
+// no-op). That class is upstream's `isTransientPortalUnmountError`, recovered below on its own shared
+// budget — it is deliberately NOT folded in here: this branch retries to a null render and never cards,
+// which is the wrong shape for a race that is supposed to heal on the next commit.
 const isTransientLookupError = (error: unknown): boolean =>
   error instanceof Error &&
-  (/(useClientLookup|tapClient(Lookup|Resource))(.*out of bounds|: Key ".*" not found)/.test(error.message) ||
-    /^Tried to unmount a fiber (?:that is already|that was not) unmounted/u.test(error.message))
+  /(useClientLookup|tapClient(Lookup|Resource))(.*out of bounds|: Key ".*" not found)/.test(error.message)
 
 // Consecutive transient retries before giving up and waiting for a structural
 // resetKey change (the pre-retry behavior). The race heals on the next
