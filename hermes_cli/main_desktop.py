@@ -1461,6 +1461,15 @@ def build_prepared_desktop(desktop_dir: Path, *, source_mode: bool, pnpm: str, e
     """Build prepared desktop sources, then publish the verified staged app."""
     from hermes_cli.source_build import run_in_custody  # pnpm writes the checkout: update custody
 
+    if not source_mode and sys.platform == "darwin":
+        # Fork: a CI-built, Developer-ID-signed app for HEAD (fork-desktop-signed.yml)
+        # is installed before any local compile or keychain signing is attempted.
+        from hermes_cli.desktop_prebuilt import fetch_prebuilt_desktop
+        from hermes_cli.main import PROJECT_ROOT
+        prebuilt = fetch_prebuilt_desktop(desktop_dir, Path(PROJECT_ROOT))
+        if prebuilt is not None:
+            return prebuilt
+
     if not source_mode and sys.platform == "win32" and (ancestor := _desktop_ancestor_in(desktop_dir)):
         # The Desktop running this build holds the exe lock the promotion rename needs,
         # and stopping it would kill this process first (#123499). Packing would only

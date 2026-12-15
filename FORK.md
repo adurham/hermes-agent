@@ -40,6 +40,14 @@ what is still not true.
 - **Still not true**: an SSH-run update that changes desktop inputs now fails its desktop build instead of
   signing, so run those from the logged-in session (in-app Update or the Mac's own terminal).
   `scripts/build-bundle.sh` local test artifacts stay deliberately unsigned.
+- **CI build + pull (follow-up)**: `.github/workflows/fork-desktop-signed.yml` builds `Hermes.app` on a
+  GitHub-hosted `macos-15` (arm64) runner with `hermes desktop --build-only`, signing with the Developer ID
+  certificate in repo secrets `CSC_LINK` (base64 PKCS#12 — must be legacy-encrypted or `security import` fails
+  MAC verification) / `CSC_KEY_PASSWORD`, asserts Team ID `486RRY789Y`, and publishes `Hermes-darwin-arm64.zip`
+  plus `desktop-ci.json` (commit, sha256) to the rolling `desktop-ci` release. `hermes_cli/desktop_prebuilt.py`
+  lets `build_prepared_desktop` install that app for HEAD (sha256, strict codesign, Team ID, install-stamp
+  commit) via stage-and-swap before any local compile or keychain signing; any miss falls back to the local
+  build. `tests/hermes_cli/test_desktop_prebuilt.py` covers the gates.
 
 ### 2026-12-15 — synced fork onto upstream v1.0.4
 
