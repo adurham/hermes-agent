@@ -1,0 +1,96 @@
+name: Fork Desktop Signed Build
+
+# Fork-only (never upstream): build the macOS desktop app on a GitHub-hosted
+# arm64 runner and sign it with the Developer ID certificate in the repo
+# secrets CSC_LINK (base64 .p12) / CSC_KEY_PASSWORD. The signed Hermes.app zip
+# and a small manifest (commit, sha256) are published to the rolling
+# `desktop-ci` GitHub release, which the Mac pulls from instead of building
+# locally.
+#
+# The fork's signing rule in hermes_cli/main_desktop.py refuses any ad-hoc
+# fallback when desktop.macos_signing_identity is configured; this workflow is
+# the certificate-anchored build that rule points at.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/desktop/**'
+      - 'ui-tui/**'
+      - 'web/**'
+      - 'scripts/build/**'
+      - 'hermes_cli/main_desktop.py'
+      - 'hermes_cli/source_build.py'
+      - 'hermes_cli/desktop_prebuilt.py'
+      - '.github/workflows/fork-desktop-signed.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-desktop-signed-main
+  cancel-in-progress: true
+
+jobs:
+  build-darwin-arm64:
+    if: github.repository == 'adurham/hermes-agent'
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build and sign Hermes.app
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          xcode="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -n "$xcode" ]; then
+            echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+          source ./activate
+          hermes desktop --build-only
+
+      - name: Verify the Developer ID signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$(find apps/desktop/release -maxdepth 2 -name 'Hermes.app' -type d | head -1)"
+          test -n "$app"
+          echo "app: $app"
+          codesign --verify --deep --strict "$app"
+          sig="$(codesign -dvv "$app" 2>&1 || true)"
+          printf '%s\n' "$sig" | grep -q 'Authority=Developer ID Application: ADAM MICHAEL DURHAM (486RRY789Y)'
+          printf '%s\n' "$sig" | grep -q 'TeamIdentifier=486RRY789Y'
+          printf '%s\n' "$sig" | grep -E '^(Identifier|Authority|TeamIdentifier)=' | head -4
+
+      - name: Package and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          app="$(find apps/desktop/release -maxdepth 2 -name 'Hermes.app' -type d | head -1)"
+          out="$RUNNER_TEMP/dist"
+          mkdir -p "$out"
+          /usr/bin/ditto -c -k --keepParent "$app" "$out/Hermes-darwin-arm64.zip"
+          sha="$(shasum -a 256 "$out/Hermes-darwin-arm64.zip" | awk '{print $1}')"
+          size="$(stat -f%z "$out/Hermes-darwin-arm64.zip")"
+          cat > "$out/desktop-ci.json" <<EOF
+          {"commit":"$GITHUB_SHA","asset":"Hermes-darwin-arm64.zip","sha256":"$sha","size":$size,"teamId":"486RRY789Y","builtAt":"$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
+          EOF
+          cat "$out/desktop-ci.json"
+          if ! gh release view desktop-ci >/dev/null 2>&1; then
+            gh release create desktop-ci --target "$GITHUB_SHA" --prerelease \
+              --title "Desktop CI builds" \
+              --notes "Rolling signed Hermes.app builds for the Mac (fork-only)."
+          fi
+          gh release upload desktop-ci "$out/Hermes-darwin-arm64.zip" --clobber
+          gh release upload desktop-ci "$out/desktop-ci.json" --clobber
