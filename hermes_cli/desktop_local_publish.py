@@ -144,16 +144,53 @@ def _package(app: Path, out_dir: Path, commit: str) -> tuple[Path, dict]:
     return zip_path, manifest
 
 
+def _gh_binary() -> Optional[str]:
+    found = shutil.which("gh")
+    if found:
+        return found
+    for candidate in ("/opt/homebrew/bin/gh", "/usr/local/bin/gh"):
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
 def _gh(*args: str, check: bool = True) -> subprocess.CompletedProcess:
-    gh = shutil.which("gh")
+    gh = _gh_binary()
     if not gh:
         raise RuntimeError("the gh CLI is required to publish the desktop-ci release")
     return subprocess.run([gh, *args], check=check, timeout=600)
 
 
+def can_publish_local(project_root: Path) -> bool:
+    """True when this host can build/sign/publish: the fork's Apple Silicon Mac, logged-in
+    session (signing identity in the unlocked login keychain), ``gh`` authenticated."""
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        return False
+    remote = desktop_prebuilt._git(project_root, "remote", "get-url", "origin") or ""
+    if REPO not in remote:
+        return False
+    from hermes_cli.main_desktop import _desktop_macos_local_signing_identity
+
+    identity = _desktop_macos_local_signing_identity()
+    if not identity or not _identity_in_keychain(identity):
+        return False
+    gh = _gh_binary()
+    if not gh:
+        return False
+    try:
+        auth = subprocess.run(
+            [gh, "auth", "status"], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", check=False, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return auth.returncode == 0
+
+
 def _publish_release(out_dir: Path, manifest: dict, commit: str) -> None:
+    gh = _gh_binary() or "gh"
     view = subprocess.run(
-        [shutil.which("gh") or "gh", "release", "view", TAG, "-R", REPO],
+        [gh, "release", "view", TAG, "-R", REPO],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
         check=False, timeout=120,
     )

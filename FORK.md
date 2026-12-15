@@ -42,8 +42,14 @@ what is still not true.
     `fetch_prebuilt_desktop(..., force=True)` (new `force` skips the on-disk-app reuse) and
     `_refresh_installed_desktop_apps`, so `apps/desktop/release` holds the verified GitHub release
     download and `/Applications/Hermes.app` is refreshed from it (or by the quit watcher when running).
+  - `hermes update` needs no manual step: `source_build._build_desktop_product` asks
+    `can_publish_local` (fork Mac, signing identity in the unlocked login keychain, `gh` authenticated)
+    and, when no published release covers HEAD, runs `publish_local_desktop` instead of a local
+    build (falling back to `build_prepared_desktop` on any miss). A docs/Python-only commit is
+    still a no-op: `fetch_prebuilt_desktop` reuses the staged release app whose stamp covers HEAD.
 - **Evidence**: `tests/hermes_cli/test_desktop_prebuilt.py` + `tests/hermes_cli/test_desktop_local_publish.py`
-  — 13 passed on the workstation and on the Mac (the macOS-lane flow test included). Live run on the Mac at
+  — 16 passed on the Mac (the macOS-lane flow test included), 15 passed + 1 platform-skipped on the
+  workstation, `test_desktop_build_reuse.py` 2 passed (update path unchanged for non-Mac hosts). Live run on the Mac at
   `db5cfc4b8887`: build and packaging passed, `codesign -dv --verbose=4` shows `Authority=Developer ID
   Application: ADAM MICHAEL DURHAM (486RRY789Y)` / `TeamIdentifier=486RRY789Y`, strict requirement verify
   OK; the released manifest `{"commit":"db5cfc4b888751c8ae76b3da35cb4dc4db409f3d","asset":"Hermes-darwin-arm64-db5cfc4b8887.zip","sha256":"6a2b8dbe4504e5f6bf43f93b742c9533b17490cc51daf4e099e67a3377d696c7","size":150190343,"teamId":"486RRY789Y"}`
