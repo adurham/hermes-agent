@@ -33,7 +33,7 @@ Both are configured through a single backend selection. Providers are chosen via
 | **Keenable** | `KEENABLE_API_KEY` (optional) | ✔ | ✔ | ✔ Keyless ring member · paid with key |
 | **xAI (Grok)** | `XAI_API_KEY` or `hermes auth add xai-oauth` | ✔ | — | Paid (SuperGrok or per-token) |
 | **OpenAI Native (Codex)** | `hermes auth add openai-codex` | ✔ | — | Requires a ChatGPT/Codex subscription |
-| **Claude Code (Claude's own tools)** | — (uses your Claude login via the `claude` CLI) | ✔ | ✔ (page summaries) | Uses your Claude seat; queries and URLs go only to Anthropic |
+| **Claude Code (Claude's own tools)** | — (uses your Claude login via the `claude` CLI) | ✔ | ✔ (page summaries) | Uses your Claude seat; queries and URLs go only to Anthropic with `keyless_rescue: false` (see the caution below) |
 
 Brave Search, DDGS, xAI, and OpenAI Native are **search-only** — pair any of them with Firecrawl/Tavily/Perplexity/Keenable/Exa/Parallel when you also need `web_extract`. DDGS uses the [`ddgs` Python package](https://pypi.org/project/ddgs/) under the hood; if it isn't already installed, run `python -c "import pm; pm.sync_venv(['ddgs'], explicit=True)"` (or let Hermes lazy-install it on first use). xAI runs Grok's server-side `web_search` tool on the Responses API — results are LLM-generated rather than index-backed, so titles, descriptions, and URL choice are all model output (see the [trust-model caveat](#xai-grok) below). OpenAI Native declares the same kind of provider-executed tool on the Codex Responses endpoint (see [below](#openai-native)).
 
@@ -417,8 +417,8 @@ web:
 - **Explicit only.** Having `claude` on PATH never selects this backend; a `web.*backend` key must name `claude-code`, and the provider never spawns the CLI just to check availability.
 - **Search** returns the WebSearch link list (title and URL) plus Claude's synthesized `summary` of the results, not per-link snippets.
 - **Extract returns a summary of each page**, not the raw page: WebFetch summarizes with a small model. Use a terminal fetch when you need the verbatim page. At most 10 URLs per call.
-- **The child is locked down** (one tool, no MCP, no settings sources, empty temp working directory, no API keys, telemetry off, query and URLs on stdin) because it reads untrusted web text.
-- **One child at a time** per machine, killed as a process group on timeout. An "Unable to verify organization" failure (often a broken proxy auto-config) opens a 5-minute circuit breaker instead of retrying against your login.
+- **The child is locked down** (one tool, no MCP, no settings sources, empty temp working directory, `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_FOUNDRY_API_KEY` removed from its environment, telemetry off, query and URLs on stdin) because it reads untrusted web text. The rest of your environment reaches it, so a `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CONFIG_DIR` or `ANTHROPIC_BASE_URL` you set for Hermes also applies to the child.
+- **One child at a time** per Hermes home (a file lock under it, so two profiles can each run one), killed as a process group on timeout. An "Unable to verify organization" failure (often a broken proxy auto-config) opens a 5-minute circuit breaker instead of retrying against your login.
 - Each call costs a Claude request against your seat and takes a few seconds.
 
 :::caution[Set `web.keyless_rescue: false` for the Anthropic-only guarantee]

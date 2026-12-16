@@ -27,29 +27,41 @@ what is still not true.
 - **Cause**: the v1.0 cutover audit classed it PLUGIN (`NOTES-S7.md:10`, `:69-202`, `:275-278`) and it was never installed.
   Nothing in the gate or the launcher required it, so the loss merged cleanly, as the managed-scope loss did.
 - **Fix**: `plugins/web/claude_code/` is restored from `0d7bdade7f5`. The v1.0.x provider interface (`plugins/web/_common.py`,
-  `agent/web_search_provider.py`) is byte-identical to the one it was written against, so the provider ports with three
-  changes. The lock file is opened with `encoding="utf-8"`. The child is started with `spawn_owned` (new session and process
-  group, registered with the owner-death supervisor) and killed with `kill_process_tree`, because the repo's footgun and
-  detached-spawn checks now reject a bare `start_new_session`, `os.killpg` and `signal.SIGKILL`; a SIGKILLed hermes no longer
-  leaves a `claude` child behind either. Three `hermes_cli` imports go into `scripts/boundary_lint_baseline.json` beside the
-  provider's `plugins.web._common` ones. `MANAGED_SCOPE_CAPABILITIES` gains `web-provider-claude-code` (eleven names), and
-  `CONTRACT_TEST_PATHS`, `lefthook.yml` and the workflow run eighteen paths. The `claude` argv is unchanged, and the old
+  `agent/web_search_provider.py`) is byte-identical to the one it was written against, so only the process handling changed.
+  The lock file is opened with `encoding="utf-8"`. The child is started with `spawn_owned` (new session and process group,
+  registered with the owner-death supervisor) and, on every exit path, stopped with `kill_process_tree` and
+  `stop_owned_group_survivors`, which also releases the registration. The repo's footgun and detached-spawn checks now reject
+  a bare `start_new_session`, `os.killpg` and `signal.SIGKILL`; a SIGKILLed hermes no longer leaves a `claude` child behind
+  either. Releasing on every path matters: the first version released only on a timeout, and a group left registered after
+  its leader is gone can have its number recycled by a stranger that the supervisor would signal when hermes dies. Three
+  `hermes_cli` imports go into `scripts/boundary_lint_baseline.json` beside the provider's `plugins.web._common` ones.
+  `MANAGED_SCOPE_CAPABILITIES` gains `web-provider-claude-code` (eleven names), and `CONTRACT_TEST_PATHS`, `lefthook.yml` and the
+  workflow run eighteen paths. The `claude` argv and the child's environment handling are unchanged, and the old
   `web.search_chain` setting is not ported.
-- **Guard**: the provider's own suite (20 tests, real subprocess against a fake `claude`) and
-  `tests/plugins/web/test_claude_code_web_dispatch.py` are in the gate. The dispatch test shows a failed claude-code search is
-  not re-sent to another vendor when `web.keyless_rescue` is false, which polaris pins, with a positive control showing the
-  rescue does re-send when it is on. The timeout test now asserts the child is dead and led its own process group.
-  `test_declared_entry_points_exist` checks `plugins/web/claude_code/plugin.yaml` for the new capability.
-- **Evidence**: `tests/plugins/web/` plus the capability and gate-drift suites, 74 passed; a 52-file web, capability, gate and
-  `plugins.web` set, 1260 passed with signing turned off for that test process only (the signer was down, and
-  `tests/agent/test_context_references.py` runs `git commit` in a throwaway repo); `run_contract_gate('.')` 18 paths green;
-  `scripts/check` 25 ok; the boundary lint `--check` is clean. Mutants: no `kill_process_tree` call fails the
-  timeout test, and a missing `plugin.yaml` fails the capability and discovery tests.
+- **Guard**: the provider's own suite (23 tests, real subprocess against a fake `claude`) and
+  `tests/plugins/web/test_claude_code_web_dispatch.py` (4 tests) are in the gate. The dispatch tests show a failed claude-code
+  search, and a failed claude-code extract, is not re-sent to another vendor when `web.keyless_rescue` is false, which polaris
+  pins, each with a positive control showing the rescue does re-send when it is on. The provider tests assert that a timeout
+  kills the child and everything it started, and that the supervisor no longer holds the group after a normal exit, a failed
+  exit or a timeout. `test_declared_entry_points_exist` checks `plugins/web/claude_code/plugin.yaml` for the new capability.
+- **Evidence**: `tests/plugins/web/` plus the capability and gate-drift suites, 74 passed before the review fixes. After them, a
+  52-file web, capability, gate and `plugins.web` set: 1265 passed, with commit signing turned off for that test process only
+  (the signer was down, and `tests/agent/test_context_references.py` runs `git commit` in a throwaway repo).
+  `run_contract_gate('.')`: 18 paths green. `scripts/check`: 25 ok. The boundary lint `--check` is clean. Mutants: skipping
+  the stop on exit fails four provider tests; dropping every group cleanup fails the grandchild test; deleting `plugin.yaml`
+  fails the capability and discovery tests. polaris's container probe suite against this tree (at the commit before the review
+  fixes) ended with 56 GREEN and 7 INFO, exit 0.
 - **Still not true**: the provider has not been run against a live `claude`. `--max-turns` is absent from `claude --help` on
   2.1.345, the stream-json shape is verified only against a fixture recorded on 2.1.311, and `polaris doctor --web-shim` is
   the live check. polaris does not require `web-provider-claude-code` yet; that lands once this is on `main`, or its
   pre-update check would refuse the update. With `web.keyless_rescue` left on (the default, outside polaris), a failed
-  claude-code call can be re-sent to another configured vendor.
+  claude-code call is re-sent to the keyless free-tier ring (Exa, Parallel, Firecrawl, Keenable). The child's environment
+  drops only `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_FOUNDRY_API_KEY`: `ANTHROPIC_BASE_URL`,
+  `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CONFIG_DIR` and the Bedrock/Vertex switches set for Hermes reach it, so the "Anthropic
+  only" premise assumes none of them points elsewhere (`CLAUDE_CONFIG_DIR` is how Hermes points at its own Claude login, so stripping it would change which login the child uses). The
+  cross-process lock is under the Hermes home, so two profiles can each run one child against the same login at once. A web
+  extract's outer 120 s timeout can fire before the child's own 120 s deadline plus the lock wait, leaving the child
+  running in an abandoned thread until it finishes.
 
 ### 2026-12-16 — managed-scope follow-ups: strict mode is launch-only, the ACP warm-up honours plugin policy, the gate covers every capability
 

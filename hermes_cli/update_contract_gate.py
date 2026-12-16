@@ -42,12 +42,14 @@ from pathlib import Path
 #: step with ``lefthook.yml`` / ``.github/workflows/fork-contract-gate.yml``
 #: (ported by S7) — the drift test below checks every layer that exists.
 #:
-#: Everything after the first three, bar the last two, guards the managed-scope capabilities the polaris launcher
+#: Everything after the first three, bar the two ``claude_code`` web provider suites at the end, guards the managed-scope capabilities the polaris launcher
 #: requires (``REQUIRED_FORK_CAPABILITIES``), one suite per declared name or more: the declaration itself, strict
 #: mode (and its launch-only switch), layered managed dirs and the ConfigStore surface, ``save_config``
 #: keeping the user's values, the raw-config policy readers, blocked features, ``plugins.disabled`` globs,
 #: the user-directory allowlist, the toolsets opt-in, and the dashboard plugin API's plugin policy. The
-#: declaration test alone guards the names, not the behaviours, so each behaviour has its own suite here.
+#: declaration test alone guards the names, not the behaviours, so each behaviour has its own suite here. The two
+#: web suites guard ``web-provider-claude-code``: the provider, its discovery, and that a failed call (search or
+#: extract) is not re-sent to another vendor.
 #:
 #: The last two guard the ``web-provider-claude-code`` capability: the provider's hardening, parsing, breaker and
 #: discovery (``test_claude_code_web_provider.py``), and its behaviour behind the real ``web_search`` dispatcher
