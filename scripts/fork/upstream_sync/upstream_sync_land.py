@@ -80,7 +80,7 @@ def check_keys() -> str | None:
 
 def write_allowed() -> Path:
     tmp = Path(tempfile.mkdtemp(prefix="upstream-land-"))
-    pub = SIGNING_PUB.read_text(encoding="utf-8").strip()
+    pub = SIGNING_PUB.read_text(encoding="utf-8-sig").strip()
     (tmp / "allowed_signers").write_text(f"* {pub}\n", encoding="utf-8")
     return tmp
 
