@@ -81,8 +81,9 @@ def check_keys() -> str | None:
 def write_allowed() -> Path:
     tmp = Path(tempfile.mkdtemp(prefix="upstream-land-"))
     pub = SIGNING_PUB.read_text(encoding="utf-8-sig").strip()
-    (tmp / "allowed_signers").write_text(f"* {pub}\n", encoding="utf-8")
-    return tmp
+    allowed = tmp / "allowed_signers"
+    allowed.write_text(f"* {pub}\n", encoding="utf-8")
+    return allowed
 
 
 def verify_signed(repo: Path, sha: str, allowed: Path) -> bool:
@@ -146,7 +147,7 @@ def op_sign_commit(args: argparse.Namespace) -> int:
         if not verify_signed(repo, signed, allowed):
             return die("signed commit failed local verification")
     finally:
-        shutil.rmtree(allowed, ignore_errors=True)
+        shutil.rmtree(allowed.parent, ignore_errors=True)
     upd = git(repo, "update-ref", "refs/heads/main", signed, args.source)
     if upd.returncode != 0:
         return die(f"update-ref failed: {upd.stderr.strip()}")
@@ -172,7 +173,7 @@ def op_push(args: argparse.Namespace) -> int:
         if not verify_signed(repo, args.sha, allowed):
             return 1
     finally:
-        shutil.rmtree(allowed, ignore_errors=True)
+        shutil.rmtree(allowed.parent, ignore_errors=True)
     env = ssh_env()
     if args.ref == "refs/heads/main":
         parents = git(repo, "rev-list", "--parents", "-n", "1", args.sha).stdout.split()
@@ -242,7 +243,7 @@ def op_sign_tag(args: argparse.Namespace) -> int:
         print(f"promoted {args.name} -> {args.sha}")
         return 0
     finally:
-        shutil.rmtree(allowed, ignore_errors=True)
+        shutil.rmtree(allowed.parent, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:
