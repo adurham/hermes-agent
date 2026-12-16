@@ -794,13 +794,18 @@ class Sync:
         record.update({"sha": sha, "tag": tag})
         return None
 
-    def _pre_merge_wait(self, tag: str, record: dict, sha: str, base: str) -> int | None:
-        prev_tip = self.state.get("last_origin_tip")
-        if prev_tip and prev_tip != base:
-            if git(self.repo, "merge-base", "--is-ancestor", prev_tip, base).returncode != 0:
-                self.disarm("origin history rewritten")
-                return self._error("origin-rewritten", tag)
+    def _check_origin_history(self, tag: str) -> int | None:
+        base = git(self.repo, "rev-parse", f"origin/{self.args.branch}").stdout.strip()
+        if not base:
+            return None
+        prev = self.state.get("last_origin_tip")
+        if prev and prev != base and git(self.repo, "merge-base", "--is-ancestor", prev, base).returncode != 0:
+            self.disarm("origin history rewritten")
+            return self._error("origin-rewritten", tag)
         self.state["last_origin_tip"] = base
+        return None
+
+    def _pre_merge_wait(self, tag: str, record: dict, sha: str, base: str) -> int | None:
         if git(self.repo, "merge-base", "--is-ancestor", sha, base).returncode == 0:
             record.update({"status": "merged", "updated": now()})
             self.log(f"{tag} already merged in origin/{self.args.branch}")
@@ -874,6 +879,9 @@ class Sync:
         if not self.fetch_origin():
             return self._error("fetch-origin")
         self.check_driver_freshness()
+        handled = self._check_origin_history("")
+        if handled is not None:
+            return handled
         status, tag = self.resolve_tag()
         if status == "wait":
             self.mark_success()
