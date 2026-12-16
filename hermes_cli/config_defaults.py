@@ -139,10 +139,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # turn), "cold" (first turn of a session only).
         "service_tier": "",
         "fast_auto_seconds": 60,
-        # Turn-close contract (agent/end_turn.py): a turn that used a tool must end by calling
-        # end_turn(status, summary, open_items) instead of prose. Off until a full session reads
-        # closed > 0, rejected = 0, escaped = 0 in ~/.hermes/state/turn_contract.json.
+        # Turn-close contract (agent/end_turn.py): tool-using turns close with end_turn; see turn_contract.json.
         "turn_contract": False,
+        "done_claim_gate": True,  # judge a `done` close that admits open work; turn-contract path only
+        "done_claim_max_refusals": 1,  # per-turn done refusals before the close is delivered as-is
         # Hard ceiling on how many times a turn is handed back to the model because it closed
         # with agent-owned work (open_items entries whose owner is "agent"). It is a runaway
         # stop, not a per-item budget: re-entries that actually run tools are legitimate and

@@ -19,6 +19,43 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-16 — a `done` close that admits open work is refused and handed back
+
+- **Symptom**: desktop chat (`deepseek-v4.1-flash:1214`, session `local-c287f0fc22fd7160fe33be21c79557e1bc03d5cd42b520e4f5a4d8628cadca72`, 2026-12-16
+  13:09:21) called `end_turn(status="done", open_items=[])` with a summary saying "Homebrew ELF rung: DONE. fPKG rung: installed, but
+  launch fails with CE-100096-6 ... Next: build the test fPKG with a different builder". The harness accepted it
+  (`{"accepted": true, "status": "done"}`) although the acceptance criterion (install AND launch) was unmet, and the turn ended.
+  The model stopped at every rung checkpoint; only after the owner pushed ("I DO NOT UNDERSTAND WHY YOU REFUSE TO CONTINUE ON YOUR
+  OWN") did it continue. Once, `end_turn(status="deferred", open_items=[{owner:agent}])` handed the turn back via
+  `close_verdict` WORK_OPEN and it finished the rung immediately.
+- **Cause**: `agent/end_turn.py::close_verdict` only refuses what the model admits: agent-owned open items, `deferred`, a user item
+  without `needs`, or a terminal status without a blocker. `done` with empty `open_items` is always STOP, and the harness held no
+  criterion to check it against: `state_meta` has no `goal:*` row for this session (the `/goal` loop in
+  `tui_gateway/prompt_turn.py` — which does run on desktop turns — only runs when a GoalState exists), and `desktop.auto_continue`
+  only resumes turns killed by a process/machine crash. Compaction handoff text ("do not resume ... from '## Historical Task
+  Snapshot'") and the "report what's left" identity made checkpoints read as the deliverable, but the structural gap is the
+  self-certified `done`.
+- **Fix**: new stop gate `agent/done_claim_stop.py`, called from the turn-contract CLOSE branch in
+  `agent/turn_final_response_contract.py`. For a `done` STOP close after real tool activity it asks the `auxiliary.goal_judge`
+  model one narrow question: does the close summary itself say a requested outcome is unfinished/failing and that the agent is
+  taking (or leaving) it for itself to do next? The verdict only counts when its `evidence` quote is a whitespace-normalized
+  substring of the summary; a refusal reuses the CONTINUE hand-back path (`final_msg` + `[harness check, not from the user]` nudge
+  quoting the evidence, `_turn_contract_nudge` row) and offers a neutral exit (keep working / need_input / blocked / deferred /
+  re-close done with why the check misread). Fail-open on any judge error/timeout/parse miss; capped at 1 refusal per turn
+  (`agent.done_claim_max_refusals`); skipped for active goals, subagents, cron/kanban workers, interrupted turns, low iteration
+  budget (`remaining < 3`), or a missing turn-start request. `agent/turn_context.py` captures `_current_turn_user_request` from the
+  clean turn-opening message (never a nudge/summary) and resets `_done_claim_refusals`; `hermes_cli/config_defaults.py` adds
+  `agent.done_claim_gate: true` (turn-contract path only) and `agent.done_claim_max_refusals: 1`.
+- **Evidence**: `scripts/run_tests.sh tests/agent/test_done_claim_stop.py tests/agent/test_turn_contract.py tests/agent/test_turn_context.py`
+  green (14 new gate tests incl. the 13:09:21 fixture, 72 existing contract tests, 84 turn-context tests). Replayed the real
+  `goal_judge` over the 23 `done` closes of that session: refused all 6 closes whose summary admits unfinished requested work
+  (12-15 15:47, 12-15 16:19, 12-16 10:19, 12:43, 13:09, 13:35) and none of the 17 legitimate closes on the final replay; one
+  earlier replay missed the 12:43 close.
+- **Still not true**: the judge is an auxiliary model and varies between runs (one of four replays accepted the 12:43 close); the
+  refusal is bounded to once per turn, so an immediate re-close is delivered (the nudge permits re-closing done with a reason);
+  it does not replace `/goal` for a hard persistent completion contract; the running gateway/desktop process keeps the old code
+  until the next `hermes update`.
+
 ### 2026-12-16 — the managed-scope policy-reader test is checkout-location independent
 
 - **Symptom**: `hermes update` on the MacBook pulled v1.0.5, ran the fork contract gate and rolled

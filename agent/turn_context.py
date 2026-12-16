@@ -696,6 +696,7 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
     # Turn-close contract: a payload left by a turn that ended some other way must never be
     # delivered as the next turn's answer, and the rejection/continuation budgets restart.
     ("_end_turn_payload", None), ("_turn_contract_rejections", 0), ("_turn_continuations", 0),
+    ("_done_claim_refusals", 0), ("_current_turn_user_request", ""),
     ("_finite_completion_rounds", 0), ("_finite_completion_timed_out", False), ("_finite_completion_deadline", None),
 )
 
@@ -1387,6 +1388,9 @@ def build_turn_context(
 
     # Preserve the original user message (no nudge injection).
     original_user_message = persist_user_message if persist_user_message is not None else user_message
+    # The request that OPENED this turn, for the done-claim stop gate: never a nudge row, a
+    # compaction handoff, or a later synthetic user message.
+    agent._current_turn_user_request = _memory_query_text(original_user_message).strip()
     should_review_memory = _tick_memory_nudge(agent)
     _emit_reaction(agent, original_user_message, persist_user_display_kind)
 

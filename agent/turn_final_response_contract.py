@@ -82,6 +82,38 @@ def apply_turn_contract(
         max_continuations=turn_continuation_budget(agent),
     )
     if decision == CLOSE:
+        # A `done` close that still admits open work in its own summary is not a completion;
+        # the stop gate asks a narrow auxiliary judge and hands the turn back on a verified
+        # quote (agent/done_claim_stop.py). Fail-open: any judge failure accepts the close.
+        from agent.done_claim_stop import (
+            DONE_CLAIM_UNMET,
+            done_claim_max_refusals,
+            done_claim_nudge,
+            done_claim_refusal,
+        )
+        refusal = done_claim_refusal(
+            agent, payload or {}, messages=messages, tool_calls_this_turn=tool_calls_this_turn,
+        )
+        if refusal is not None:
+            refusals = int(getattr(agent, "_done_claim_refusals", 0) or 0) + 1
+            agent._done_claim_refusals = refusals
+            record_turn_contract_event("done_claim_refused")
+            logger.warning(
+                "turn-contract: DONE_CLAIM_REFUSED — close says %r — handing the turn back "
+                "(refusal %d/%d, model=%s provider=%s)",
+                refusal.evidence[:160], refusals, done_claim_max_refusals(agent),
+                agent.model, agent.provider,
+            )
+            agent._emit_diagnostic_status("↻ done refused — the close still names open work; continuing")
+            clear_end_turn(agent)
+            final_msg["content"] = render_summary(payload or {})
+            append_message(messages, final_msg)
+            append_message(messages, {
+                "role": "user",
+                "content": done_claim_nudge(refusal.evidence, refusal.reason),
+                "_turn_contract_nudge": True,
+            })
+            return ContractVerdict(True, DONE_CLAIM_UNMET, reprompt=True)
         # Closed properly: the payload IS the reply. Trailing prose, if any, is ignored —
         # the summary is what the model committed to and what the operator reads.
         reply = render_summary(payload or {})
