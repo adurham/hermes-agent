@@ -42,9 +42,12 @@ from pathlib import Path
 #: step with ``lefthook.yml`` / ``.github/workflows/fork-contract-gate.yml``
 #: (ported by S7) — the drift test below checks every layer that exists.
 #:
-#: The last four paths guard the managed-scope capabilities the polaris launcher requires
-#: (``REQUIRED_FORK_CAPABILITIES``): the declaration itself, strict mode, ``save_config`` keeping
-#: the user's values, and the dashboard plugin API's plugin policy.
+#: Everything after the first three guards the managed-scope capabilities the polaris launcher requires
+#: (``REQUIRED_FORK_CAPABILITIES``), one suite per declared name or more: the declaration itself, strict
+#: mode (and its launch-only switch), layered managed dirs and the ConfigStore surface, ``save_config``
+#: keeping the user's values, the raw-config policy readers, blocked features, ``plugins.disabled`` globs,
+#: the user-directory allowlist, the toolsets opt-in, and the dashboard plugin API's plugin policy. The
+#: declaration test alone guards the names, not the behaviours, so each behaviour has its own suite here.
 CONTRACT_TEST_PATHS = (
     "tests/persistence_sqlite/core/test_queued_head_order_parity.py",
     "tests/contracts/authority",
@@ -55,6 +58,15 @@ CONTRACT_TEST_PATHS = (
     "tests/hermes_cli/test_managed_scope_strict.py",
     "tests/hermes_cli/test_managed_scope_save.py",
     "tests/hermes_cli/test_dashboard_plugin_user_dir_policy.py",
+    "tests/hermes_cli/test_managed_scope_layers.py",
+    "tests/hermes_cli/test_managed_scope_policy_readers.py",
+    "tests/hermes_cli/test_managed_scope_config_store.py",
+    "tests/hermes_cli/test_managed_strict_launch_only.py",
+    "tests/hermes_cli/test_plugins_disabled_globs.py",
+    "tests/hermes_cli/test_plugins_user_dir_allowlist.py",
+    "tests/hermes_cli/test_tools_config_plugin_toolsets_opt_in.py",
+    "tests/pm/test_blocked_features.py",
+    "tests/pm/test_blocked_features_platform_names.py",
 )
 
 #: Canonical runner: per-file isolation, hermetic env, provisions the test

@@ -71,7 +71,16 @@ jobs:
             tests/hermes_cli/test_managed_scope_capabilities.py \
             tests/hermes_cli/test_managed_scope_strict.py \
             tests/hermes_cli/test_managed_scope_save.py \
-            tests/hermes_cli/test_dashboard_plugin_user_dir_policy.py
+            tests/hermes_cli/test_dashboard_plugin_user_dir_policy.py \
+            tests/hermes_cli/test_managed_scope_layers.py \
+            tests/hermes_cli/test_managed_scope_policy_readers.py \
+            tests/hermes_cli/test_managed_scope_config_store.py \
+            tests/hermes_cli/test_managed_strict_launch_only.py \
+            tests/hermes_cli/test_plugins_disabled_globs.py \
+            tests/hermes_cli/test_plugins_user_dir_allowlist.py \
+            tests/hermes_cli/test_tools_config_plugin_toolsets_opt_in.py \
+            tests/pm/test_blocked_features.py \
+            tests/pm/test_blocked_features_platform_names.py
         env:
           # Hermetic like the fork lane in ci.yaml: a model key in the runner
           # environment must not turn a skipped network test into a live call.

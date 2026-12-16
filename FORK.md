@@ -19,6 +19,25 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-16 — managed-scope follow-ups: strict mode is launch-only, the ACP warm-up honours plugin policy, the gate covers every capability
+
+- **Symptom**: three gaps left by the 2026-12-15 port. (1) `HERMES_MANAGED_STRICT=0` in `~/.hermes/.env` switched strict mode
+  off for a process the launcher had started with it on, so a broken managed scope failed open again, and the kanban worker's
+  env allowlist dropped the key, so a worker's cold-started gateway ran without it. (2) `hermes acp` imported a memory provider
+  that `plugins.disabled` (a name, a glob, or the administrator's managed list) refuses, at startup, before any agent
+  existed to refuse it (`plugins/memory/__init__.py::import_memory_provider_module`). (3) Only four of the managed-scope
+  suites ran in the contract gate, so a merge could still drop layered dirs, the policy readers, blocked features, the
+  `plugins.disabled` globs, the user-dir allowlist or the toolsets opt-in with the gate green.
+- **Fix**: `HERMES_MANAGED_STRICT` joins `hermes_constants.LAUNCH_ONLY_ENV_KEYS` (every user-writable layer skips it, the
+  `.env` writers refuse it) and `kanban_worker_env._HOST_NAMES`. The warm-up import asks the same `_provider_dir_refusal` as
+  `load_memory_provider`. `CONTRACT_TEST_PATHS`, the `lefthook.yml` line and the workflow now run sixteen paths.
+- **Guard**: `tests/hermes_cli/test_managed_strict_launch_only.py` and `tests/acp_adapter/test_memory_warmup_policy.py` are new; the
+  first is in the contract gate. The warm-up test has a positive control, because without one its refusal cases pass for the
+  wrong reason (a provider directory that lacks the `MemoryProvider` marker is never found, so nothing imports it either way).
+- **Still not true**: `polaris` (a separate repo) still only checks the tree on disk, not the one `hermes update` is about to
+  fast-forward to; its pre-update target check is tracked in `polaris-bootstrap`. A few pm/diagnostic `plugins.disabled`
+  checks match exact names only, not globs. `toolsets_opt_in` does not cover an explicit session or cron toolset list.
+
 ### 2026-12-15 — the managed-scope hardening is back, and the contract gate keeps it
 
 - **Symptom**: the polaris launcher refused to start this tree. `polaris/launcher.py` requires
@@ -41,19 +60,20 @@ what is still not true.
   listing is `plugins/plugin_loader.py::PluginChoice`, and the MCP trust gate is `tools/mcp/policy.py`.
 - **Guard**: `CONTRACT_TEST_PATHS` (`hermes_cli/update_contract_gate.py`), the `lefthook.yml` "fork contract gate" line and
   `.github/workflows/fork-contract-gate.yml` now also run `test_managed_scope_capabilities.py`, `test_managed_scope_strict.py`,
-  `test_managed_scope_save.py` and `test_dashboard_plugin_user_dir_policy.py`; `test_update_contract_gate.py` keeps the three lists
-  identical. The capability test fails when a name is removed from the tuple, and the other three fail when the behaviour goes.
+  `test_managed_scope_save.py` and `test_dashboard_plugin_user_dir_policy.py` (extended to sixteen paths on 2026-12-16, below);
+  `test_update_contract_gate.py` keeps the three lists identical. The capability test fails when a name is removed from the tuple,
+  and the other three fail when the behaviour goes.
 - **Evidence**: 388 passed, 0 failed, 6 skipped over the 30 managed-scope, plugin-policy, blocked-features, config and
   contract-gate test files; the 7-path contract list is green (`run_contract_gate('.')` -> `(True, '7 path(s) green', '')`,
   978 tests); the polaris launcher's own `_read_fork_capabilities()` reads all nine names and `_check_fork_capabilities()`
   returns `None`. Tests moved to v1.0.3's seams, assertions unchanged: `get_managed_dir` -> `get_managed_dirs` in the cron, env-loader
   and dotenv tests, `url_safety` / `env_passthrough` imports, and the plugin-toolset fixture.
 - **Still not true**: the managed leaves in a live `~/.hermes/config.yaml` that the v56->v58 migration dropped are not restored
-  by this change (restore them from the dated backup once the fixed tree is live), and the `migration-worker` profile's config
-  shrank the same way. Seven provider/session tests that start a child process read the host's real `/etc/hermes/config.yaml`
-  (`plugins.allow_user_dir: false`) because `_under_pytest()` is only true inside pytest itself; they pass on a host without
-  one. The other capability tests (layered dirs, policy readers, blocked features, globs, user-dir allowlist, toolsets opt-in)
-  are not in the contract gate: the declaration test guards the names, not those behaviours.
+  by this change; they were restored by hand from each profile's dated backup after `polaris update` (the default profile and
+  `migration-worker`), eleven leaves each. Seven provider/session tests that start a child process read the host's real
+  `/etc/hermes/config.yaml` (`plugins.allow_user_dir: false`) because `_under_pytest()` is only true inside pytest itself; they
+  pass on a host without one. The other capability tests were not in the contract gate when this entry was written; they are
+  now (2026-12-16 entry).
 
 ### 2026-12-15 — the signed desktop build is produced locally and published to the desktop-ci release
 
