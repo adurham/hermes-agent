@@ -215,6 +215,17 @@ test('a named profile backend keeps the launch HERMES_MANAGED_DIR when the root 
   })
 })
 
+test('a named profile backend keeps the launch HERMES_MANAGED_STRICT when the root .env names it', () => {
+  withHermesRoot({ ...ROOT_SCOPE_FILES, '.env': 'HERMES_MANAGED_STRICT=0\n' }, root => {
+    const currentEnv = { ...ROOT_LAUNCHED_ENV, HERMES_MANAGED_STRICT: '1' }
+    const env = profileBackendParentEnv({ hermesHome: root, profile: 'urbot', currentEnv, platform: 'linux' })
+
+    // Launch-only like HERMES_MANAGED_DIR: the loader never took the .env line, so the value in
+    // Desktop's env is the administrator's fail-closed switch, not launch-profile residue.
+    assert.equal(env.HERMES_MANAGED_STRICT, '1')
+  })
+})
+
 test('the launch profile backend inherits the Desktop env unchanged', () => {
   withHermesRoot(ROOT_SCOPE_FILES, root => {
     for (const profile of ['default', null, undefined]) {

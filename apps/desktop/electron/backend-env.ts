@@ -95,6 +95,7 @@ const PROCESS_ENV_NAMES = new Set([
   'COMSPEC',
   'HERMES_HOME',
   'HERMES_MANAGED_DIR',
+  'HERMES_MANAGED_STRICT',
   'HOME',
   'LANG',
   'LC_ALL',
