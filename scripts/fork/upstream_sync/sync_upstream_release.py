@@ -571,9 +571,8 @@ class Sync:
         repo = str(self.repo.resolve())
         key = hashlib.sha256(repo.encode("utf-8")).hexdigest()[:16]
         install = real_home / ".hermes" / "installs" / key
-        # no-tmp: ok — bwrap needs the /tmp mount path literally; the sandbox gets a fresh empty tmpfs
         args = [bwrap, "--die-with-parent", "--unshare-net", "--unshare-pid", "--dev", "/dev", "--proc", "/proc",
-                "--ro-bind", "/", "/", "--tmpfs", "/tmp", "--tmpfs", str(real_home)]
+                "--ro-bind", "/", "/", "--tmpfs", "/tmp", "--tmpfs", str(real_home)]  # no-tmp: ok — bwrap mount path literal
         # Create parent dirs inside the empty home tmpfs, then bind only what the gate needs.
         parent = Path(repo).parent
         rel_parts = parent.relative_to(real_home).parts if parent.is_relative_to(real_home) else ()
