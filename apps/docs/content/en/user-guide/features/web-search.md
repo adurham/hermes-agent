@@ -33,6 +33,7 @@ Both are configured through a single backend selection. Providers are chosen via
 | **Keenable** | `KEENABLE_API_KEY` (optional) | ✔ | ✔ | ✔ Keyless ring member · paid with key |
 | **xAI (Grok)** | `XAI_API_KEY` or `hermes auth add xai-oauth` | ✔ | — | Paid (SuperGrok or per-token) |
 | **OpenAI Native (Codex)** | `hermes auth add openai-codex` | ✔ | — | Requires a ChatGPT/Codex subscription |
+| **Claude Code (Claude's own tools)** | — (uses your Claude login via the `claude` CLI) | ✔ | ✔ (page summaries) | Uses your Claude seat; queries and URLs go only to Anthropic |
 
 Brave Search, DDGS, xAI, and OpenAI Native are **search-only** — pair any of them with Firecrawl/Tavily/Perplexity/Keenable/Exa/Parallel when you also need `web_extract`. DDGS uses the [`ddgs` Python package](https://pypi.org/project/ddgs/) under the hood; if it isn't already installed, run `python -c "import pm; pm.sync_venv(['ddgs'], explicit=True)"` (or let Hermes lazy-install it on first use). xAI runs Grok's server-side `web_search` tool on the Responses API — results are LLM-generated rather than index-backed, so titles, descriptions, and URL choice are all model output (see the [trust-model caveat](#xai-grok) below). OpenAI Native declares the same kind of provider-executed tool on the Codex Responses endpoint (see [below](#openai-native)).
 
@@ -398,6 +399,32 @@ Requirements and scope:
 
 **One tool either way.** Selecting this backend swaps the client-side `web_search` function for the built-in 1:1 — it is not an additive grant. A session whose toolset has no `web_search` never gets server-side search injected.
 
+### Claude Code (Claude's own WebSearch / WebFetch) [#claude-code]
+
+For installs where Anthropic is the only vendor allowed to see queries and URLs. Each call runs one short-lived `claude -p` child restricted to exactly one built-in tool (`WebSearch` for search, `WebFetch` for extract), using your existing Claude login — no API key. The provider is the bundled plugin `plugins/web/claude_code`.
+
+```yaml
+# ~/.hermes/config.yaml
+web:
+  backend: "claude-code"        # or search_backend / extract_backend
+  keyless_rescue: false         # required for the Anthropic-only guarantee, see the caution below
+  claude_code:
+    model: haiku                # helper-child model alias (default haiku)
+    timeout_s: 60               # per call (extract gets 2x)
+    env: {}                     # extra env for the child, e.g. proxy workarounds
+```
+
+- **Explicit only.** Having `claude` on PATH never selects this backend; a `web.*backend` key must name `claude-code`, and the provider never spawns the CLI just to check availability.
+- **Search** returns the WebSearch link list (title and URL) plus Claude's synthesized `summary` of the results, not per-link snippets.
+- **Extract returns a summary of each page**, not the raw page: WebFetch summarizes with a small model. Use a terminal fetch when you need the verbatim page. At most 10 URLs per call.
+- **The child is locked down** (one tool, no MCP, no settings sources, empty temp working directory, no API keys, telemetry off, query and URLs on stdin) because it reads untrusted web text.
+- **One child at a time** per machine, killed as a process group on timeout. An "Unable to verify organization" failure (often a broken proxy auto-config) opens a 5-minute circuit breaker instead of retrying against your login.
+- Each call costs a Claude request against your seat and takes a few seconds.
+
+:::caution[Set `web.keyless_rescue: false` for the Anthropic-only guarantee]
+When a configured backend fails a call, `tools/web_tools_rescue.py` re-sends that one call (the same query or URLs) to the keyless free-tier ring (Exa, Parallel, Firecrawl, Keenable) unless `web.keyless_rescue` is `false`; it is also off whenever `web.keyless_fallback` is `false`. A failed `claude-code` call (the CLI exits non-zero, times out, or the organization breaker is open) is eligible like any other non-ring backend, so with the defaults the query leaves Anthropic for a third party. Selecting `claude-code` does not change that switch for you. A managed deployment that pins `claude-code` (the polaris launcher's managed policy) sets `web.keyless_rescue: false` itself.
+:::
+
 ---
 
 ## Configuration
@@ -453,6 +480,8 @@ If no shared backend has **ever** been selected (no `web.backend` written by you
 **One-shot keyless rescue for keyed backends:** when your chosen/keyed backend — including the Nous Tool Gateway route (`web.backend: nous`) — fails a call (bad key, outage, unreachable gateway, upstream 5xx), that single call automatically retries on the keyless free-tier ring instead of erroring — the result notes which vendor served it and why (`rescued_from` / `backend_error`). The failover is never sticky: the very next `web_search`/`web_extract` call attempts your chosen backend again. Disable with `web.keyless_rescue: false` (also off whenever `keyless_fallback` is off).
 
 xAI Web Search is **not** in the auto-detection chain — having `XAI_API_KEY` set (or being signed in via xAI Grok OAuth) does not automatically route web traffic through xAI, since those credentials are also used for inference / TTS / image gen and the user may want a different backend for web. Opt in explicitly with `web.backend: "xai"`.
+
+Claude Code is not in the chain either: it is selected only by a `web.*backend` key naming `claude-code`.
 
 ---
 
