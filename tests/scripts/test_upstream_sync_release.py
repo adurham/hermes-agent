@@ -370,3 +370,15 @@ def test_resolution_with_conflict_markers_is_rejected(tmp_path: Path) -> None:
     result = _run(tmp_path, fork_work, origin, upstream, "v9.9.0")
     assert result.returncode == 0, result.stderr
     assert "needs a hand merge" in result.stdout
+
+
+def test_land_writes_deploy_request_for_main(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(tmp_path, upstream_change={"docs/new.txt": "release\n"})
+    key = _signing_key(tmp_path)
+    result = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land",
+                  "--signing-key", key, "--gate-cmd", "true", *_arm_args(tmp_path))
+    assert result.returncode == 0, result.stderr
+    assert "merged v9.9.0" in result.stdout
+    req = json.loads((tmp_path / "state" / "deploy_request.json").read_text())
+    head = _git(origin, "rev-parse", "main").stdout.strip()
+    assert req["tag"] == "v9.9.0" and req["sha"] == head

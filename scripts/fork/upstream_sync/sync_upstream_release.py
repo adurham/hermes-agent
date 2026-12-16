@@ -40,6 +40,7 @@ DEFAULT_REPO = Path.home() / "repos" / "hermes-agent-upstream-sync"
 DEFAULT_LIVE_REPO = Path.home() / "repos" / "hermes-agent"
 DEFAULT_STATE_DIR = Path.home() / ".hermes" / "cache" / "upstream_sync"
 DEFAULT_SIGNING_KEY = Path.home() / ".ssh" / "hermes_upstream_sync_signing"
+DEFAULT_LANDING_HELPER = Path("/usr/local/sbin/upstream-sync-land")
 DEFAULT_UPSTREAM = "NousResearch/hermes-agent"
 DEFAULT_ORIGIN_URL = "https://github.com/adurham/hermes-agent.git"
 COMMIT_NAME = "Hermes Upstream Sync"
@@ -52,6 +53,7 @@ MAX_WAIT_HOURS = 240.0  # 10 days: stop waiting for a newer hotfix after this
 SOAK_HOURS_BY_BUMP = {"patch": 72.0, "minor": 7 * 24.0, "major": 14 * 24.0}
 GATE_TIMEOUT_SECONDS = 3600
 MAX_GATE_ATTEMPTS_PER_TRIPLE = 2
+PROMOTE_HOURS = float(os.environ.get("UPSTREAM_SYNC_PROMOTE_HOURS", "4"))
 
 # path -> resolver name. A conflict in a listed path is Tier 1: the land path
 # resolves it deterministically. Any other conflict makes the run Tier 2 (handoff).
@@ -687,6 +689,65 @@ class Sync:
     def _is_rehearsal(self) -> bool:
         return self._target_ref() != f"refs/heads/{self.args.branch}"
 
+    def _use_landing_helper(self) -> bool:
+        key = Path(self.args.signing_key).expanduser()
+        helper = Path(self.args.landing_helper)
+        return key == DEFAULT_SIGNING_KEY.expanduser() and not key.exists() and helper.exists()
+
+    def _run_landing_helper(self, *args: str, timeout: int = 900) -> subprocess.CompletedProcess[str]:
+        cmd = ["sudo", "-n", str(self.args.landing_helper), *args]
+        try:
+            return subprocess.run(  # health: allow HX006 -- every call passes an explicit timeout
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                check=False, timeout=timeout,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return subprocess.CompletedProcess(cmd, 127, "", f"landing helper failed to start: {exc}")
+
+    def _helper_sign_commit(self, tag: str, source: str, base: str, tag_sha: str) -> tuple[bool, str]:
+        proc = self._run_landing_helper(
+            "sign-commit", "--repo", str(self.repo), "--source", source,
+            "--base", base, "--tag", tag, "--tag-sha", tag_sha, timeout=180,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            self.log(f"landing helper sign-commit failed: {detail}")
+            return False, detail or "helper-sign-failed"
+        signed = ""
+        for line in reversed(proc.stdout.splitlines()):
+            if line.startswith("signed "):
+                signed = line.split()[1].strip()
+                break
+        if not re.fullmatch(r"[0-9a-f]{40}", signed):
+            self.log(f"landing helper sign-commit returned no sha: {proc.stdout.strip()}")
+            return False, "helper-sign-failed"
+        head = git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        if head != signed:
+            self.log(f"signed commit {signed[:12]} is not staging HEAD {head[:12]}")
+            return False, "helper-sign-failed"
+        return True, signed
+
+    def _helper_sign_tag(self, name: str, sha: str) -> tuple[bool, str]:
+        proc = self._run_landing_helper(
+            "sign-tag", "--repo", str(self.repo), "--name", name, "--sha", sha, timeout=300,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            self.log(f"landing helper sign-tag failed for {name}: {detail}")
+            return False, detail or "helper-tag-failed"
+        line = next((ln for ln in reversed(proc.stdout.splitlines()) if ln.startswith("promoted ")), "")
+        if not line:
+            self.log(f"landing helper sign-tag returned no confirmation: {proc.stdout.strip()}")
+            return False, "helper-tag-failed"
+        return True, line
+
+    def _push_commit(self, sha: str, target_ref: str) -> subprocess.CompletedProcess[str]:
+        if getattr(self, "_landing_helper", False):
+            return self._run_landing_helper(
+                "push", "--repo", str(self.repo), "--sha", sha, "--ref", target_ref, timeout=900,
+            )
+        return git(self.repo, "push", "origin", f"{sha}:{target_ref}", timeout=900)
+
     def _ident_args(self, key: Path) -> list[str]:
         return [
             "-c", "commit.gpgsign=true", "-c", "gpg.format=ssh", "-c", f"user.signingkey={key}",
@@ -706,12 +767,16 @@ class Sync:
             return False
         return True
 
-    def _merge_and_commit(self, tag: str, key: Path, base: str) -> str | None:
+    def _merge_and_commit(self, tag: str, key: Path, base: str, tag_sha: str) -> str | None:
         """Merge ``tag`` into staging, resolve deterministic conflicts/preserve .github, commit signed.
 
         Returns None on success, an error kind otherwise. Sets ``self._deferred_github``.
         """
-        ident = self._ident_args(key)
+        if getattr(self, "_landing_helper", False):
+            ident = ["-c", "commit.gpgsign=false", "-c", f"user.name={COMMIT_NAME}",
+                     "-c", f"user.email={COMMIT_EMAIL}"]
+        else:
+            ident = self._ident_args(key)
         resolution = getattr(self, "_resolution", None) or {}
         self._deferred_github: list[str] = self.preserve_paths(base, tag)
         proc = git(self.repo, *ident, "merge", "--no-ff", "--no-commit", f"refs/tags/{tag}", timeout=600)
@@ -752,6 +817,12 @@ class Sync:
             git(self.repo, "merge", "--abort")
             self.log(f"merge commit failed for {tag}: {proc.stdout.strip()} {proc.stderr.strip()}")
             return "commit-failed"
+        if getattr(self, "_landing_helper", False):
+            source = git(self.repo, "rev-parse", "HEAD").stdout.strip()
+            ok, detail = self._helper_sign_commit(tag, source, base, tag_sha)
+            if not ok:
+                return "sign-failed"
+            self.log(f"landing helper signed merge commit {detail[:12]} (source {source[:12]})")
         return None
 
     def _gate_triple(self, tag_sha: str, base: str) -> str:
@@ -765,9 +836,12 @@ class Sync:
         Returns 'landed' or an error kind.
         """
         key = Path(self.args.signing_key).expanduser()
-        if not key.exists():
-            self.log(f"signing key missing: {key}")
+        self._landing_helper = self._use_landing_helper()
+        if not self._landing_helper and not key.exists():
+            self.log(f"signing key missing: {key} (and landing helper {self.args.landing_helper} unavailable)")
             return "signing-key"
+        if self._landing_helper:
+            self.log("land mode uses the root landing helper for signing and push")
         gate_cmd = self.args.gate_cmd or os.environ.get("UPSTREAM_SYNC_GATE_CMD", "") or DEFAULT_GATE_CMD
         target_ref = self._target_ref()
         timeout = int(self.args.gate_timeout)
@@ -778,7 +852,7 @@ class Sync:
                 if self._resolution is None:
                     git(self.repo, "reset", "--hard", "-q", f"origin/{self.args.branch}")
                     return "resolution-stale"
-            err = self._merge_and_commit(tag, key, cur_base)
+            err = self._merge_and_commit(tag, key, cur_base, tag_sha)
             if err:
                 return err
             head = git(self.repo, "rev-parse", "HEAD").stdout.strip()
@@ -813,7 +887,7 @@ class Sync:
                     self.disarm("Foreman canary failed")
                 return "gate-failed"
             failures.pop(triple, None)
-            proc = git(self.repo, "push", "origin", f"HEAD:{target_ref}", timeout=900)
+            proc = self._push_commit(head, target_ref)
             if proc.returncode == 0:
                 remote = git(self.repo, "ls-remote", "origin", target_ref, timeout=120).stdout.split()
                 if not remote or remote[0] != head:
@@ -826,7 +900,7 @@ class Sync:
                 self.log(f"landed {tag} at {head[:12]} -> {target_ref} (attempt {attempt})")
                 return "landed"
             detail = proc.stderr.strip()
-            raced = any(s in detail.lower() for s in ("non-fast-forward", "fetch first", "rejected", "failed to push"))
+            raced = any(s in detail.lower() for s in ("non-fast-forward", "fetch first", "rejected", "failed to push", "remote main moved"))
             if raced and attempt < PUSH_ATTEMPTS:
                 self.log(f"push rejected on attempt {attempt}; refetching and re-gating")
                 if not self.fetch_origin():
@@ -1101,6 +1175,12 @@ class Sync:
         record = self.state["tags"][tag]
         record.update({"status": "landed", "updated": now(), "landed_sha": head, "deferred_github": deferred})
         self.state["last_land"] = {"tag": tag, "sha": head, "at": now()}
+        if not self._is_rehearsal() and self._target_ref() == f"refs/heads/{self.args.branch}":
+            request = {"tag": tag, "sha": head, "landed_at": now(), "requested_at": now()}
+            req_path = self.state_dir / "deploy_request.json"
+            tmp_req = req_path.with_suffix(".json.tmp")
+            tmp_req.write_text(json.dumps(request, indent=1, sort_keys=True), encoding="utf-8")
+            tmp_req.replace(req_path)
         self.state["notified"].pop(f"tag:{tag}", None)
         extra = f"; preserved .github ({len(deferred)} path(s) deferred)" if deferred else ""
         self.notify(
@@ -1156,6 +1236,42 @@ class Sync:
             repeat_hours=REALERT_HOURS,
         )
 
+    def maybe_promote(self) -> None:
+        """After the promotion soak, sign+push a promoted tag once the workstation deploy is verified."""
+        if self.args.mode != "land" or self._is_rehearsal():
+            return
+        last = self.state.get("last_land") or {}
+        tag, sha, at = str(last.get("tag") or ""), str(last.get("sha") or ""), str(last.get("at") or "")
+        if not tag or not sha or not at:
+            return
+        if (self.state.get("promoted") or {}).get("sha") == sha:
+            return
+        if time.time() - _ts(at) < PROMOTE_HOURS * 3600:
+            self.log(f"promotion: waiting soak after landing {sha[:12]} ({tag})")
+            return
+        try:
+            dep = json.loads((self.state_dir / "deploy_state.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            dep = {}
+        okdeploy = dep.get("last_success") or {}
+        if okdeploy.get("sha") != sha:
+            self.log(f"promotion: waiting for workstation deploy verification of {sha[:12]} ({tag})")
+            return
+        name = f"{tag}-promoted"
+        if not self._use_landing_helper():
+            self.log(f"promotion: landing helper unavailable for {name}")
+            return
+        ok, _detail = self._helper_sign_tag(name, sha)
+        if ok:
+            self.state["promoted"] = {"name": name, "sha": sha, "tag": tag, "at": now()}
+            self.notify(f"promotion:{name}", sha, f"upstream-sync: promoted {tag} at {sha[:11]} as {name}")
+        else:
+            self.notify(
+                "error:promotion", f"{name}:{sha[:12]}",
+                f"upstream-sync: promotion tag {name} failed for {sha[:11]} — see {self.log_path}",
+                repeat_hours=REALERT_HOURS,
+            )
+
     def _run(self) -> int:
         # ARMED latch: land mode only runs when ARMED matches the deployed MANIFEST.sha256.
         self._apply_arming_latch()
@@ -1174,6 +1290,7 @@ class Sync:
         handled = self._check_origin_history("")
         if handled is not None:
             return handled
+        self.maybe_promote()
         status, tag = self.resolve_tag()
         if status == "wait":
             self.mark_success()
@@ -1258,6 +1375,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="Override the soak hours (0 disables it); default is 72h patch / 7d minor / 14d major from first sighting.")
     parser.add_argument("--tag", default="", help="Override the releases/latest lookup (tests, re-runs).")
     parser.add_argument("--signing-key", default=os.environ.get("UPSTREAM_SYNC_SIGNING_KEY", str(DEFAULT_SIGNING_KEY)))
+    parser.add_argument("--landing-helper",
+                        default=os.environ.get("UPSTREAM_SYNC_LANDING_HELPER", str(DEFAULT_LANDING_HELPER)),
+                        help="Root-owned helper for signing/pushing with the machine-account keys.")
     parser.add_argument("--gate-cmd", default="", help="Shell command run in the staging tree; exit 0 = green.")
     parser.add_argument("--gate-timeout", type=int,
                         default=int(os.environ.get("UPSTREAM_SYNC_GATE_TIMEOUT", str(GATE_TIMEOUT_SECONDS))))
