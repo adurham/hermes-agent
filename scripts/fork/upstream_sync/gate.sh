@@ -17,10 +17,12 @@ echo "gate: pre-push guards over ${base}..HEAD"
 scripts/hermes-python scripts/pre_push.py --base "$base" --head HEAD || fail=1
 
 echo "gate: foreman content scan over fork-authored changes"
+foreman_py="${HOME}/.hermes/plugins/foreman"
+run_foreman() { PYTHONPATH="${foreman_py}${PYTHONPATH:+:$PYTHONPATH}" /usr/bin/python3 scripts/fork/upstream_sync/foreman_scan.py "$@"; }
 if [ -n "$tag" ]; then
-  scripts/hermes-python scripts/fork/upstream_sync/foreman_scan.py --repo . --base "$base" --head HEAD --upstream-tag "refs/tags/${tag}" || fail=1
+  run_foreman --repo . --base "$base" --head HEAD --upstream-tag "refs/tags/${tag}" || fail=1
 else
-  scripts/hermes-python scripts/fork/upstream_sync/foreman_scan.py --repo . --base "$base" --head HEAD || fail=1
+  run_foreman --repo . --base "$base" --head HEAD || fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then
