@@ -22,6 +22,7 @@ import { $backdrop, setBackdrop } from '@/store/backdrop'
 import { $chatTextScale, CHAT_TEXT_SCALE_PRESETS, setChatTextScale } from '@/store/chat-text-scale'
 import { $composerPopoutGesturesEnabled, setComposerPopoutGesturesEnabled } from '@/store/composer-popout'
 import { $desktopMetricsGate } from '@/store/desktop-metrics'
+import { $edgeHoverReveal, setEdgeHoverReveal } from '@/store/edge-hover-reveal'
 import { $embedAllowed, $embedMode, clearEmbedAllowed, type EmbedMode, setEmbedMode } from '@/store/embed-consent'
 import { recordIaAction } from '@/store/ia-metrics'
 import { themeModePick } from '@/store/ia-metrics-contract'
@@ -919,6 +920,7 @@ function AppearanceWindowLayoutSettings() {
         <SessionDensityRow />
       )}
       <WindowDeviceRows />
+      <EdgeHoverRevealRow />
     </>
   )
 }
@@ -1340,6 +1342,22 @@ function ToursRow() {
       id={settingElementId(ids.tours)}
       label={a.toursTitle}
       onChange={setToursEnabled}
+    />
+  )
+}
+
+function EdgeHoverRevealRow() {
+  const { t } = useI18n()
+  const a = t.settings.appearance
+  const enabled = useStore($edgeHoverReveal)
+
+  return (
+    <ToggleRow
+      checked={enabled}
+      description={a.edgeHoverRevealDesc}
+      id={settingElementId(ids.edgeHoverReveal)}
+      label={a.edgeHoverRevealTitle}
+      onChange={setEdgeHoverReveal}
     />
   )
 }

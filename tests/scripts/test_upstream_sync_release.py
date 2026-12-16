@@ -118,14 +118,31 @@ def test_tag_already_merged_is_silent(tmp_path: Path) -> None:
     assert _state(tmp_path)["tags"]["v9.9.0"]["status"] == "merged"
 
 
-def test_land_mode_without_gate_is_refused_once(tmp_path: Path) -> None:
+def test_land_mode_without_signing_key_is_refused_once(tmp_path: Path) -> None:
     upstream, fork_work, origin = _sandbox(tmp_path, upstream_change={"docs/keep.txt": "keep\nmore\n"})
-    first = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land")
+    missing = str(tmp_path / "no-such-key")
+    first = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land", "--signing-key", missing)
     assert first.returncode == 0, first.stderr
-    assert "no-gate" in first.stdout
-    assert _state(tmp_path)["tags"]["v9.9.0"].get("last_error") == "no-gate"
+    assert "signing-key" in first.stdout
+    assert _state(tmp_path)["tags"]["v9.9.0"].get("last_error") == "signing-key"
     assert _git(tmp_path / "staging", "rev-parse", "HEAD").stdout.strip() == _git(origin, "rev-parse", "main").stdout.strip()
 
-    second = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land")
+    second = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land", "--signing-key", missing)
     assert second.returncode == 0
     assert second.stdout == ""
+
+
+def test_fork_log_resolver_unions_entries_newest_first() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("sync_upstream_release", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    conflict = (
+        "## Log (newest first)\n\n"
+        "<<<<<<< HEAD\n### 2026-12-10 — ours\n- ours\n\n=======\n### 2026-12-11 — theirs\n- theirs\n\n>>>>>>> v9.9.0\n### 2026-01-01 — old\n- old\n"
+    )
+    out = module.resolve_fork_log(conflict)
+    assert "<<<<<<<" not in out and ">>>>>>>" not in out
+    assert out.index("2026-12-11 — theirs") < out.index("2026-12-10 — ours") < out.index("2026-01-01 — old")
+    assert "## Log (newest first)" in out

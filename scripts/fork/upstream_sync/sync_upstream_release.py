@@ -20,8 +20,8 @@ runs with the same state print nothing. Progress goes to
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -39,9 +39,15 @@ DEFAULT_ORIGIN_URL = "https://github.com/adurham/hermes-agent.git"
 COMMIT_NAME = "Adam Durham"
 COMMIT_EMAIL = "amdnative@gmail.com"
 
-# path -> resolver name. Empty until a conflict policy is proven; any conflict
-# not listed here makes the run Tier 2 (handoff).
-RESOLVERS: dict[str, str] = {}
+# path -> resolver name. A conflict in a listed path is Tier 1: the land path
+# resolves it deterministically. Any other conflict makes the run Tier 2 (handoff).
+RESOLVERS: dict[str, str] = {"FORK.md": "fork_log"}
+
+# Default gate for land mode: the fork's post-pull contract gate on the merged tree.
+DEFAULT_GATE_CMD = (
+    "scripts/hermes-python -c 'from hermes_cli.update_contract_gate import run_contract_gate; "
+    "ok, msg, _ = run_contract_gate(\".\"); print(msg); raise SystemExit(0 if ok else 1)'"
+)
 
 
 def now() -> str:
@@ -59,6 +65,50 @@ def upstream_url(upstream: str) -> str:
     return f"https://github.com/{upstream}.git"
 
 
+_ENTRY = re.compile(r"^### ", re.MULTILINE)
+_DATE = re.compile(r"^### (\d{4}-\d{2}-\d{2})", re.MULTILINE)
+
+
+def _entries(block: str) -> dict[str, str]:
+    """Map heading-line -> entry text for every `### ` block in *block*."""
+    starts = [m.start() for m in _ENTRY.finditer(block)]
+    out: dict[str, str] = {}
+    for i, start in enumerate(starts):
+        end = starts[i + 1] if i + 1 < len(starts) else len(block)
+        text = block[start:end]
+        out[text.splitlines()[0].strip()] = text
+    return out
+
+
+def resolve_fork_log(text: str) -> str:
+    """Resolve FORK.md conflict hunks by unioning both sides' dated `### ` entries, newest first."""
+    hunk = re.compile(r"<<<<<<< [^\n]*\n(.*?)=======\n(.*?)>>>>>>> [^\n]*\n", re.DOTALL)
+    while True:
+        m = hunk.search(text)
+        if not m:
+            return text
+        ours, theirs = m.group(1), m.group(2)
+        merged = dict(_entries(theirs))
+        merged.update(_entries(ours))
+        starts = [x.start() for x in _ENTRY.finditer(ours)]
+        prefix = ours[: starts[0]] if starts else ours
+        rest = ours[starts[-1] + len(ours[starts[-1]:]):] if starts else ""
+        ordered = sorted(merged.items(), key=lambda kv: (_DATE.match(kv[1]).group(1) if _DATE.match(kv[1]) else ""), reverse=True)
+        body = "".join(v if v.endswith("\n") else v + "\n" for _, v in ordered)
+        text = text[: m.start()] + prefix + body + rest + text[m.end():]
+
+
+def resolve_conflict(repo: Path, path: str) -> bool:
+    name = RESOLVERS.get(path)
+    if name == "fork_log":
+        file = repo / path
+        raw = file.read_text(encoding="utf-8-sig")
+        resolved = resolve_fork_log(raw)
+        file.write_text(resolved, encoding="utf-8")
+        return "<<<<<<<" not in resolved
+    return False
+
+
 class Sync:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -73,7 +123,7 @@ class Sync:
     # -- state / log -----------------------------------------------------
     def load_state(self) -> None:
         try:
-            self.state = json.loads(self.state_path.read_text())
+            self.state = json.loads(self.state_path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             self.state = {}
         self.state.setdefault("tags", {})
@@ -82,7 +132,7 @@ class Sync:
     def save_state(self) -> None:
         self.state["last_run"] = now()
         tmp = self.state_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self.state, indent=1, sort_keys=True))
+        tmp.write_text(json.dumps(self.state, indent=1, sort_keys=True), encoding="utf-8")
         tmp.replace(self.state_path)
 
     def log(self, message: str) -> None:
@@ -110,7 +160,8 @@ class Sync:
                 cmd = ["git", "clone", "--local", "--no-tags", str(self.live_repo), str(self.repo)]
             else:
                 cmd = ["git", "clone", "--no-tags", self.args.origin_url, str(self.repo)]
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=dict(os.environ, LC_ALL="C"), timeout=600)
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+                                  env=dict(os.environ, LC_ALL="C"), timeout=600)
             if proc.returncode != 0:
                 self.log(f"bootstrap clone failed: {proc.stderr.strip()}")
                 return False
@@ -136,7 +187,7 @@ class Sync:
         try:
             proc = subprocess.run(
                 ["gh", "api", f"repos/{self.args.upstream}/releases/latest", "--jq", ".tag_name // empty"],
-                capture_output=True, text=True, check=False, timeout=60,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=60,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             self.log(f"gh api failed: {exc}")
@@ -217,22 +268,32 @@ class Sync:
         if not key.exists():
             self.log(f"signing key missing: {key}")
             return "signing-key"
-        gate_cmd = self.args.gate_cmd or os.environ.get("UPSTREAM_SYNC_GATE_CMD", "")
-        if not gate_cmd:
-            self.log("land mode refused: no gate command (--gate-cmd / UPSTREAM_SYNC_GATE_CMD)")
-            return "no-gate"
-        merge_cmd = [
+        gate_cmd = self.args.gate_cmd or os.environ.get("UPSTREAM_SYNC_GATE_CMD", "") or DEFAULT_GATE_CMD
+        ident = [
             "-c", "commit.gpgsign=true", "-c", "gpg.format=ssh", "-c", f"user.signingkey={key}",
             "-c", f"user.name={COMMIT_NAME}", "-c", f"user.email={COMMIT_EMAIL}",
-            "merge", "--no-ff", "--no-edit", "-m", f"merge upstream release {tag}", f"refs/tags/{tag}",
         ]
-        proc = git(self.repo, *merge_cmd, timeout=600)
+        proc = git(self.repo, *ident, "merge", "--no-ff", "--no-commit", f"refs/tags/{tag}", timeout=600)
+        if proc.returncode != 0:
+            unmerged = git(self.repo, "diff", "--name-only", "--diff-filter=U").stdout.split()
+            if not unmerged or not all(path in RESOLVERS for path in unmerged):
+                git(self.repo, "merge", "--abort")
+                self.log(f"merge {tag} failed: {proc.stdout.strip()} {proc.stderr.strip()} unmerged={unmerged}")
+                return "merge-failed"
+            for path in unmerged:
+                if not resolve_conflict(self.repo, path):
+                    git(self.repo, "merge", "--abort")
+                    self.log(f"resolver failed for {path} in {tag}")
+                    return "resolve-failed"
+                git(self.repo, "add", "--", path)
+        proc = git(self.repo, *ident, "commit", "--no-edit", "-m", f"merge upstream release {tag}", timeout=600)
         if proc.returncode != 0:
             git(self.repo, "merge", "--abort")
-            self.log(f"merge {tag} failed: {proc.stdout.strip()} {proc.stderr.strip()}")
-            return "merge-failed"
+            self.log(f"merge commit failed for {tag}: {proc.stdout.strip()} {proc.stderr.strip()}")
+            return "commit-failed"
         # --gate-cmd is an operator-configured command line; split it, never hand it to a shell.
-        proc = subprocess.run(shlex.split(gate_cmd), cwd=self.repo, capture_output=True, text=True, check=False, timeout=3600)
+        proc = subprocess.run(shlex.split(gate_cmd), cwd=self.repo, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", check=False, timeout=3600)
         if proc.returncode != 0:
             git(self.repo, "reset", "--hard", "-q", f"origin/{self.args.branch}")
             self.log(f"gate failed for {tag}: {proc.stdout[-2000:]} {proc.stderr[-2000:]}")
@@ -252,7 +313,10 @@ class Sync:
     # -- main flow -------------------------------------------------------
     def run(self) -> int:
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        lock_fh = (self.state_dir / "lock").open("w")
+        import fcntl  # POSIX-only: imported lazily so the module imports on Windows
+
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        lock_fh = (self.state_dir / "lock").open("w", encoding="utf-8")
         try:
             fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
