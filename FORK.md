@@ -19,6 +19,36 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-16 — upstream sync hardened after the Fable review (report-only, pinned driver, real gate, dedicated keys)
+
+- **Symptom**: Fable's review of the auto-land pipeline called it unsafe to trust unattended: the
+  land path had only run against fake repos, and a real clean merge would likely fail at the
+  staging pre-commit hook (needs `source ./activate`), the gate (no venv, contract gate only) or
+  the push (gh OAuth token lacks `workflow` scope for `.github/workflows` changes). Errors exited 0
+  and alerted once, so a broken pipeline would look identical to a no-op; the driver ran from the
+  staging clone it resets; a reverted merge would be recorded "merged" forever; the Tier 1 block
+  still emitted a "resolver not implemented" alert before landing.
+- **Fix** (`scripts/fork/upstream_sync/`): cron wrapper now runs `--mode report` from a pinned copy
+  deployed by `deploy.sh` to `~/.hermes/scripts/upstream_sync/`; `git()` always passes
+  `-c core.hooksPath=/dev/null`; staging is cleaned unconditionally; only non-draft releases ≥24h old
+  and semver-newer than the last merged release are considered; a moved tag is refused; incoming
+  diffs touching sensitive paths (`scripts/fork/**`, the gate, `.github/workflows/**`, home-io
+  guard) force handoff; `land()` retries a rejected push up to 3 times; the gate is now `gate.sh`
+  (contract gate + `scripts/pre_push.py` over the merged range + `foreman_scan.py` restricted to
+  fork-authored content); bot identity `Hermes Upstream Sync <amdnative@gmail.com>` signs with
+  `~/.ssh/hermes_upstream_sync_signing` (registered on GitHub); pushes go over SSH with the
+  write deploy key `~/.ssh/hermes_upstream_sync_deploy` (`core.sshCommand`, origin now
+  `git@github.com:adurham/hermes-agent.git`); unresolved states/errors re-alert every 24h, success
+  clears errors, and a 26h `last_success` watchdog runs; driver logs its SHA-256 and alerts on
+  drift from origin/main; `upstream-plugins-merge` cron paused (conflict every 6h since 2026-12-15).
+- **Evidence**: `tests/scripts/test_upstream_sync_release.py` 11 passed (clean report, 24h re-alert,
+  sensitive-path handoff, rehearsal land to `--target-ref` with a failing pre-commit hook, signed
+  bot commit, gate failure reset, push-race retry landing on attempt 2, watchdog, missing key).
+- **Still not true**: land mode stays disabled (report-only) until the scheduler-driven rehearsal
+  (env capture, synthetic tier-0 land to a throwaway branch, fault injection, v1.0.5 replay) passes;
+  `upstream-plugins-merge` conflicts still need a hand resolution; the revert-trap rollback is a
+  documented manual step in the sync README, not automated.
+
 ### 2026-12-16 — the sealed-payload manifest probe tolerates the real-home guard
 
 - **Symptom**: the MacBook's update to `70bdd1fc9db` rolled back at the fork contract gate:

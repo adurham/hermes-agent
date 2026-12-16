@@ -146,3 +146,112 @@ def test_fork_log_resolver_unions_entries_newest_first() -> None:
     assert "<<<<<<<" not in out and ">>>>>>>" not in out
     assert out.index("2026-12-11 — theirs") < out.index("2026-12-10 — ours") < out.index("2026-01-01 — old")
     assert "## Log (newest first)" in out
+
+
+def _signing_key(tmp_path: Path) -> str:
+    key = tmp_path / "id_ed25519_test"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    return str(key)
+
+
+def test_sensitive_path_forces_handoff(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(
+        tmp_path, upstream_change={".github/workflows/ci.yml": "name: ci\non: push\n"})
+    result = _run(tmp_path, fork_work, origin, upstream, "v9.9.0")
+    assert result.returncode == 0, result.stderr
+    assert "sensitive path" in result.stdout
+    tag_state = _state(tmp_path)["tags"]["v9.9.0"]
+    assert tag_state["tier"] == 2 and tag_state["status"] == "handoff"
+    assert ".github/workflows/ci.yml" in tag_state["sensitive"]
+    assert "Sensitive paths" in (tmp_path / "state" / "handoff" / "v9.9.0.md").read_text()
+
+
+def test_land_mode_to_rehearsal_ref_signs_and_skips_hooks(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(tmp_path, upstream_change={"docs/keep.txt": "keep\nmore\n"})
+    # First run bootstraps the staging clone; install a failing hook to prove land mode does not rely on hooks.
+    first = _run(tmp_path, fork_work, origin, upstream, "v9.9.0")
+    assert first.returncode == 0, first.stderr
+    hook = tmp_path / "staging" / ".git" / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    key = _signing_key(tmp_path)
+    ref = "refs/heads/upstream-sync/rehearsal"
+    landed = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land",
+                  "--signing-key", key, "--gate-cmd", "true", "--target-ref", ref)
+    assert landed.returncode == 0, landed.stderr
+    assert "merged v9.9.0" in landed.stdout
+    remote_sha = _git(origin, "rev-parse", ref).stdout.strip()
+    raw = _git(tmp_path / "staging", "cat-file", "commit", remote_sha).stdout
+    assert "gpgsig " in raw
+    assert "Hermes Upstream Sync <amdnative@gmail.com>" in raw
+    assert _state(tmp_path)["tags"]["v9.9.0"]["status"] == "landed"
+
+
+def test_land_gate_failure_resets_and_keeps_origin(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(tmp_path, upstream_change={"docs/keep.txt": "keep\nmore\n"})
+    before = _git(origin, "rev-parse", "main").stdout.strip()
+    key = _signing_key(tmp_path)
+    failed = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land",
+                  "--signing-key", key, "--gate-cmd", "false")
+    assert failed.returncode == 0, failed.stderr
+    assert "gate-failed" in failed.stdout
+    assert _git(origin, "rev-parse", "main").stdout.strip() == before
+    staging = tmp_path / "staging"
+    assert _git(staging, "status", "--porcelain").stdout == ""
+    assert _git(staging, "rev-parse", "HEAD").stdout.strip() == before
+
+
+def test_land_retries_when_origin_moves_during_gate(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(tmp_path, upstream_change={"docs/keep.txt": "keep\nmore\n"})
+    marker = tmp_path / "meddled"
+    meddle = tmp_path / "gate-meddle.sh"
+    meddle.write_text(f"""#!/usr/bin/env bash
+set -e
+if [ ! -f "{marker}" ]; then
+  touch "{marker}"
+  rm -rf "{tmp_path}/meddler"
+  git clone -q "{origin}" "{tmp_path}/meddler"
+  git -C "{tmp_path}/meddler" config user.name Meddler
+  git -C "{tmp_path}/meddler" config user.email meddler@example.invalid
+  git -C "{tmp_path}/meddler" config commit.gpgsign false
+  echo meddle > "{tmp_path}/meddler/meddle.txt"
+  git -C "{tmp_path}/meddler" add meddle.txt
+  git -C "{tmp_path}/meddler" commit -q -m meddle
+  git -C "{tmp_path}/meddler" push -q origin main
+fi
+exit 0
+""")
+    meddle.chmod(0o755)
+    key = _signing_key(tmp_path)
+    result = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land",
+                  "--signing-key", key, "--gate-cmd", str(meddle))
+    assert result.returncode == 0, result.stderr
+    assert "merged v9.9.0" in result.stdout
+    main_sha = _git(origin, "rev-parse", "main").stdout.strip()
+    parents = _git(origin, "rev-list", "--parents", "-n", "1", main_sha).stdout.split()
+    assert len(parents) == 3  # merge commit
+    assert "meddle.txt" in _git(origin, "ls-tree", "--name-only", main_sha).stdout
+    log = (tmp_path / "state" / "sync.log").read_text()
+    assert "push rejected on attempt 1" in log and "attempt 2" in log
+
+
+def test_unresolved_state_realerts_after_24h(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(tmp_path, upstream_change={"docs/keep.txt": "keep\nmore\n"})
+    first = _run(tmp_path, fork_work, origin, upstream, "v9.9.0")
+    assert "clean merge" in first.stdout
+    state_path = tmp_path / "state" / "state.json"
+    state = json.loads(state_path.read_text())
+    state["notified"]["tag:v9.9.0"]["ts"] = 0
+    state_path.write_text(json.dumps(state))
+    again = _run(tmp_path, fork_work, origin, upstream, "v9.9.0")
+    assert "clean merge" in again.stdout
+
+
+def test_watchdog_alerts_when_last_success_is_stale(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(tmp_path, upstream_change=None)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "state.json").write_text(json.dumps({"last_success": "2026-01-01T00:00:00Z", "tags": {}, "notified": {}}))
+    result = _run(tmp_path, fork_work, origin, upstream, "v9.9.0")
+    assert result.returncode == 0, result.stderr
+    assert "no successful run since" in result.stdout
