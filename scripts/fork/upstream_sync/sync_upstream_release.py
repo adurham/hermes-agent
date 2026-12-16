@@ -20,7 +20,6 @@ runs with the same state print nothing. Progress goes to
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 import shutil
@@ -73,7 +72,7 @@ class Sync:
     # -- state / log -----------------------------------------------------
     def load_state(self) -> None:
         try:
-            self.state = json.loads(self.state_path.read_text())
+            self.state = json.loads(self.state_path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             self.state = {}
         self.state.setdefault("tags", {})
@@ -82,7 +81,7 @@ class Sync:
     def save_state(self) -> None:
         self.state["last_run"] = now()
         tmp = self.state_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self.state, indent=1, sort_keys=True))
+        tmp.write_text(json.dumps(self.state, indent=1, sort_keys=True), encoding="utf-8")
         tmp.replace(self.state_path)
 
     def log(self, message: str) -> None:
@@ -110,7 +109,8 @@ class Sync:
                 cmd = ["git", "clone", "--local", "--no-tags", str(self.live_repo), str(self.repo)]
             else:
                 cmd = ["git", "clone", "--no-tags", self.args.origin_url, str(self.repo)]
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=dict(os.environ, LC_ALL="C"), timeout=600)
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+                                  env=dict(os.environ, LC_ALL="C"), timeout=600)
             if proc.returncode != 0:
                 self.log(f"bootstrap clone failed: {proc.stderr.strip()}")
                 return False
@@ -136,7 +136,7 @@ class Sync:
         try:
             proc = subprocess.run(
                 ["gh", "api", f"repos/{self.args.upstream}/releases/latest", "--jq", ".tag_name // empty"],
-                capture_output=True, text=True, check=False, timeout=60,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=60,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             self.log(f"gh api failed: {exc}")
@@ -232,7 +232,8 @@ class Sync:
             self.log(f"merge {tag} failed: {proc.stdout.strip()} {proc.stderr.strip()}")
             return "merge-failed"
         # --gate-cmd is an operator-configured command line; split it, never hand it to a shell.
-        proc = subprocess.run(shlex.split(gate_cmd), cwd=self.repo, capture_output=True, text=True, check=False, timeout=3600)
+        proc = subprocess.run(shlex.split(gate_cmd), cwd=self.repo, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", check=False, timeout=3600)
         if proc.returncode != 0:
             git(self.repo, "reset", "--hard", "-q", f"origin/{self.args.branch}")
             self.log(f"gate failed for {tag}: {proc.stdout[-2000:]} {proc.stderr[-2000:]}")
@@ -252,7 +253,10 @@ class Sync:
     # -- main flow -------------------------------------------------------
     def run(self) -> int:
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        lock_fh = (self.state_dir / "lock").open("w")
+        import fcntl  # POSIX-only: imported lazily so the module imports on Windows
+
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        lock_fh = (self.state_dir / "lock").open("w", encoding="utf-8")
         try:
             fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
