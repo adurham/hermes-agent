@@ -29,6 +29,7 @@ def emit(obj):
     print(json.dumps(obj), flush=True)
 def finish(extra=None):
     rec["t_end"] = time.time()
+    rec.update(extra or {{}})
     with open(os.environ["FAKE_CLAUDE_RECORD"], "a") as fh:
         fh.write(json.dumps(rec) + "\n")
 if mode == "orgfail":
@@ -37,6 +38,12 @@ if mode == "orgfail":
     sys.exit(1)
 if mode == "sleep":
     finish()
+    time.sleep(60)
+    sys.exit(0)
+if mode == "sleep_tree":
+    import subprocess
+    grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    finish({{"grandchild": grandchild.pid}})
     time.sleep(60)
     sys.exit(0)
 emit({{"type": "system", "subtype": "init"}})
@@ -80,10 +87,12 @@ def provider(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-must-not-reach-the-child")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "tok-must-not-reach-the-child")
+    real_selected = mod._selected
     monkeypatch.setattr(mod, "_settings", dict)
     monkeypatch.setattr(mod, "_selected", lambda: True)
     mod._reset_state()
     inst = mod.ClaudeCodeWebProvider()
+    inst.real_selected = real_selected  # type: ignore[attr-defined]
     inst.record = record  # type: ignore[attr-defined]
     inst.mod = mod  # type: ignore[attr-defined]
     yield inst
@@ -114,7 +123,7 @@ def test_is_available_needs_the_binary_and_an_explicit_selection_and_never_spawn
 def test_selected_reads_any_web_backend_key(provider, monkeypatch, key):
     import hermes_cli.config as cfg
 
-    monkeypatch.undo()  # the real _selected, not the fixture's stub
+    monkeypatch.setattr(provider.mod, "_selected", provider.real_selected)  # the real one, not the fixture's stub
     monkeypatch.setattr(cfg, "load_config", lambda: {"web": {key: " Claude-Code "}})
     assert provider.mod._selected() is True
     monkeypatch.setattr(cfg, "load_config", lambda: {"web": {key: "brave-free"}})
@@ -129,7 +138,7 @@ def test_never_auto_selected_by_the_registry_when_unconfigured(provider, monkeyp
     from hermes_cli.plugins import _ensure_plugins_discovered
 
     _ensure_plugins_discovered()
-    monkeypatch.undo()
+    monkeypatch.setattr(provider.mod, "_selected", provider.real_selected)
     monkeypatch.setenv("PATH", f"{Path(provider.record).parent / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setattr(cfg, "load_config", dict)
     from agent.web_search_registry import get_active_extract_provider, get_active_search_provider
@@ -242,19 +251,66 @@ def test_org_verification_failure_opens_the_breaker_and_stops_spawning(provider,
     assert provider.search("recovered")["success"] is True
 
 
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _gone(pid: int, wait_s: float = 5.0) -> bool:
+    """True once *pid* is gone (a killed process is reaped by its parent or init a moment after the signal)."""
+    from tests.waiting import wait_until
+
+    try:
+        wait_until(lambda: not _alive(pid), timeout=wait_s, what=f"process {pid} to exit")
+    except AssertionError:
+        return False
+    return True
+
+
+def _released(pgid: int) -> bool:
+    from hermes_cli import process_identity
+
+    return pgid not in process_identity._supervised_pgids
+
+
 def test_timeout_kills_the_child_and_reports(provider, monkeypatch):
     monkeypatch.setenv("FAKE_CLAUDE_MODE", "sleep")
-    monkeypatch.setattr(provider.mod, "_timeout", lambda settings, factor=1: 1.0)
+    # Long enough that the fake has started Python and written its record before the kill, even on a loaded machine.
+    monkeypatch.setattr(provider.mod, "_timeout", lambda settings, factor=1: 3.0)
     started = time.monotonic()
     out = provider.search("q")
     assert out["success"] is False and "timed out" in out["error"]
-    assert time.monotonic() - started < 20
-    # The child was really killed (not just abandoned), and it led its own process group so nothing it started
-    # can survive in hermes' group.
+    assert time.monotonic() - started < 25
     (rec,) = _records(provider)
-    assert rec["pgid"] == rec["pid"] != os.getpgid(0)
-    with pytest.raises(ProcessLookupError):
-        os.kill(rec["pid"], 0)
+    assert rec["pgid"] == rec["pid"] != os.getpgid(0)  # it led its own group, apart from hermes'
+    assert _gone(rec["pid"])
+    assert _released(rec["pgid"])
+
+
+def test_timeout_kills_everything_the_child_started(provider, monkeypatch):
+    """The group is killed, not just its leader: claude starts helpers (MCP servers, shells) that must not outlive it."""
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "sleep_tree")
+    monkeypatch.setattr(provider.mod, "_timeout", lambda settings, factor=1: 3.0)
+    out = provider.search("q")
+    assert out["success"] is False and "timed out" in out["error"]
+    (rec,) = _records(provider)
+    assert _gone(rec["pid"])
+    assert _gone(rec["grandchild"]), "the child's own child survived the timeout"
+    assert _released(rec["pgid"])
+
+
+@pytest.mark.parametrize("mode", ["search", "orgfail"])
+def test_the_group_is_released_after_a_normal_exit_and_a_failed_one(provider, monkeypatch, mode):
+    """spawn_owned registers the group with the owner-death supervisor; a group still registered after its
+    leader is gone could have its number recycled by an unrelated process that the supervisor then signals."""
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", mode)
+    provider.search("q")
+    (rec,) = _records(provider)
+    assert _gone(rec["pid"])
+    assert _released(rec["pgid"])
 
 
 def test_missing_binary_is_a_clean_failure(provider, monkeypatch, tmp_path):

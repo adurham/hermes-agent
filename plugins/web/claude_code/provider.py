@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from hermes_cli._subprocess_compat import kill_process_tree
-from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned
+from hermes_cli.process_identity import spawn_owned, stop_owned_group_survivors
 from plugins.web._common import BaseWebSearchProvider, document, extract_fail, search_fail, search_ok, setup_schema
 
 logger = logging.getLogger(__name__)
@@ -180,13 +180,17 @@ def _serialized(wait_s: float) -> Iterator[None]:
 
 
 # --- running the child --------------------------------------------------------------------------------
-def _kill_group(proc: subprocess.Popen) -> None:
-    """Kill the child and everything it started, then reap it and let the owner-death supervisor forget the group."""
-    kill_process_tree(proc)
+def _stop_child(proc: subprocess.Popen) -> None:
+    """Run on every exit path of a call: stop the child if it still runs (a timeout, or an interrupt inside
+    ``communicate``), stop whatever it left in its process group, and let the owner-death supervisor forget the
+    group. A group left registered after its leader is gone can have its number recycled by an unrelated process
+    that the supervisor would then signal when this process dies."""
+    if proc.poll() is None:
+        kill_process_tree(proc)
+        with contextlib.suppress(Exception):
+            proc.communicate(timeout=5)
     with contextlib.suppress(Exception):
-        proc.communicate(timeout=5)
-    with contextlib.suppress(Exception):
-        release_process_group_once_empty(proc.pid, proc=proc)
+        stop_owned_group_survivors(proc.pid, proc=proc)
 
 
 def _breaker_open() -> Optional[str]:
@@ -239,8 +243,9 @@ def _run(tool: str, system_prompt: str, stdin_text: str, max_turns: int, timeout
         try:
             stdout, stderr = proc.communicate(stdin_text, timeout=timeout)
         except subprocess.TimeoutExpired:
-            _kill_group(proc)
             raise ClaudeCodeError(f"claude-code {tool} timed out after {int(timeout)}s") from None
+        finally:
+            _stop_child(proc)
     combined = f"{stdout}\n{stderr}"
     if ORG_VERIFY_MARKER in combined:
         _trip_breaker()
