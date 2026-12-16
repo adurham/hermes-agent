@@ -192,10 +192,12 @@ what is still not true.
   the stop on exit fails four provider tests; dropping every group cleanup fails the grandchild test; deleting `plugin.yaml`
   fails the capability and discovery tests. polaris's container probe suite against this tree (at the commit before the review
   fixes) ended with 56 GREEN and 7 INFO, exit 0.
-- **Still not true**: only `WebSearch` has run live. On 2026-12-16 `polaris doctor --web-shim` ran one real `claude -p`
-  WebSearch on `claude` 2.1.345 through this provider and its parser and passed (5 links, first `www.python.org`, 8.7 s,
-  exit 0), and a second run recorded the stream as polaris's web fixture, which replaces the 2.1.311 one. `WebFetch`, the
-  extract path, has not run live: its parser is checked only against a synthetic stream. `--max-turns` is absent from
+- **Still not true**: each tool has run live once, and only once. On 2026-12-16 `polaris doctor --web-shim` ran one real
+  `claude -p` WebSearch on `claude` 2.1.345 through this provider and its parser and passed (5 links, first `www.python.org`,
+  8.7 s, exit 0), and a second run recorded the stream as polaris's web fixture, which replaces the 2.1.311 one. The same day
+  one `provider.extract(["https://www.python.org/"])` ran WebFetch live and returned one page with a 3.8k-character summary
+  in 10.5 s, but that stream was not saved: the extract parser's tests, and polaris's P1-16 extract case, still replay a
+  synthetic one, and `doctor --web-shim` checks search only. `--max-turns` is absent from
   `claude --help` on 2.1.345, but the call was accepted and exited 0. polaris requires `web-provider-claude-code` on its
   `polaris/probe-v1-integration` branch, which is not on polaris's `main` yet; a polaris from before that does not check
   for the provider. With `web.keyless_rescue` left on (the default, outside polaris), a failed
