@@ -429,8 +429,7 @@ class Sync:
                 UPSTREAM_SYNC_GATE_TAG=tag,
             )
             # --gate-cmd is an operator-configured command line; split it, never hand it to a shell.
-            proc = subprocess.run(shlex.split(gate_cmd), cwd=self.repo, env=env, capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", check=False, timeout=3600)
+            proc = subprocess.run(shlex.split(gate_cmd), cwd=self.repo, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=3600)
             if proc.returncode != 0:
                 git(self.repo, "reset", "--hard", "-q", f"origin/{self.args.branch}")
                 self.log(f"gate failed for {tag}: {proc.stdout[-2000:]} {proc.stderr[-2000:]}")
