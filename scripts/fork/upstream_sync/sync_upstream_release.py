@@ -352,26 +352,26 @@ class Sync:
         def line_ok(ver: tuple[int, int, int]) -> bool:
             return _lines_apart(merged_max, ver) <= 1
 
-        newest_v, newest_t = newer[-1]
-        if line_ok(newest_v):
-            cand_v, cand_t = newest_v, newest_t
-        else:
-            # Cross at most one minor line per land: pick the lowest eligible release.
-            eligible = [(v, t) for v, t in newer if line_ok(v)]
-            if not eligible:
+        eligible = [(v, t) for v, t in newer if line_ok(v)]
+        if not eligible:
+            # Ignore non-release date tags (e.g. v2026.9.24); only alert on a plausible jump.
+            near = [(v, t) for v, t in newer if _lines_apart(merged_max, v) <= 2]
+            if near:
                 self.notify(
-                    "line-jump", newest_t,
-                    f"upstream-sync: {newest_t} is more than one release line past {merged_max} — waiting for an intermediate release",
+                    "line-jump", near[-1][1],
+                    f"upstream-sync: {near[-1][1]} is more than one release line past {merged_max} — waiting for an intermediate release",
                     repeat_hours=REALERT_HOURS,
                 )
-                return "wait", ""
-            cand_v, cand_t = eligible[0]
+            else:
+                self.log("no release within one line of the last merged one — waiting")
+            return "wait", ""
+        cand_v, cand_t = eligible[-1]
 
-        # Hotfix rule: wait for a newer release that was first seen within 72h, capped at
+        # Hotfix rule: wait for a newer eligible release first seen within 72h, capped at
         # 10 days since the candidate was first seen.
         cand_seen = _ts(releases_seen.get(cand_t, {}).get("first_seen", now()))
         cand_age_h = (time.time() - cand_seen) / 3600 if cand_seen else 0.0
-        for ver, tag in newer:
+        for ver, tag in eligible:
             if ver <= cand_v:
                 continue
             seen = _ts(releases_seen.get(tag, {}).get("first_seen", now()))
@@ -843,6 +843,8 @@ class Sync:
             return
         ok, why = self.armed_state()
         if ok:
+            self.state["notified"].pop("unarmed", None)
+            self.state["notified"].pop("disarmed", None)
             return
         self.args.mode = "report"
         if why == "ARMED stale for this manifest":  # disarm() already alerted
