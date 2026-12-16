@@ -102,8 +102,10 @@ def resolve_conflict(repo: Path, path: str) -> bool:
     name = RESOLVERS.get(path)
     if name == "fork_log":
         file = repo / path
-        file.write_text(resolve_fork_log(file.read_text(encoding="utf-8-sig")), encoding="utf-8")
-        return "<<<<<<<" not in file.read_text(encoding="utf-8-sig")
+        raw = file.read_text(encoding="utf-8-sig")
+        resolved = resolve_fork_log(raw)
+        file.write_text(resolved, encoding="utf-8")
+        return "<<<<<<<" not in resolved
     return False
 
 
