@@ -25,12 +25,13 @@ what is still not true.
   back: `tests/hermes_cli/test_managed_scope_policy_readers.py::test_passive_update_check_honors_a_managed_opt_out`
   failed with `TEST BUG: file I/O against the REAL hermes home: /Users/adam.durham/.hermes/manifest.json`
   — while the same file passes on the workstation and in a detached worktree outside the home.
-- **Cause**: the test calls `check_for_updates(install_root=tmp, home=tmp)`, but `read_install_stamp`
-  resolves its manifest from the checkout's grandparent; the Mac's live checkout sits at
-  `~/.hermes/hermes-agent`, so the grandparent is the real hermes home and `tests/home_io_guard.py`
-  refuses the read. A checkout outside `~/.hermes` never trips it.
-- **Fix**: the test monkeypatches `hermes_cli.steward.read_install_stamp` to return `{}` (no stamp) for
-  the duration of the test, so it touches only its tmp tree.
+- **Cause**: the Mac's live checkout sits at `~/.hermes/hermes-agent`, so the real hermes home is the
+  checkout's own home. Two readers resolve their manifest there: `hermes_cli.steward.read_install_stamp`
+  (called by the check under test) and `pm.environments.own_cli_command_name` (called by the
+  live-system test guard when the test runs `git init`), and `tests/home_io_guard.py` refuses both.
+  A checkout outside `~/.hermes` never trips either.
+- **Fix**: the test monkeypatches `hermes_cli.steward.read_install_stamp` to `{}` and
+  `pm.environments.own_cli_command_name` to `"hermes"` for its duration, so it touches only its tmp tree.
 - **Evidence**: `scripts/run_tests.sh tests/hermes_cli/test_managed_scope_policy_readers.py` 6
   passed.
 - **Still not true**: the stubbed read means the stamp-version branch of `check_for_updates` is not

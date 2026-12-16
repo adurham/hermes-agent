@@ -46,6 +46,9 @@ def test_passive_update_check_honors_a_managed_opt_out(homes, tmp_path, monkeypa
     # ~/.hermes (the Mac's ~/.hermes/hermes-agent) that is the user's real home and
     # home_io_guard refuses it. Stub it so the test reads only its own tmp tree.
     monkeypatch.setattr("hermes_cli.steward.read_install_stamp", lambda *args, **kwargs: {})
+    # The live-system test guard asks pm/environments who the CLI launcher is; that resolves the
+    # install manifest beside the checkout (again the real ~/.hermes when the checkout lives there).
+    monkeypatch.setattr("pm.environments.own_cli_command_name", lambda: "hermes")
 
     home, managed, reset = homes
     root = tmp_path / "checkout"
