@@ -283,6 +283,8 @@ class Sync:
                 f"upstream-sync: deployed driver {own[:12]} differs from origin/{self.args.branch} {theirs[:12]} — redeploy with scripts/fork/upstream_sync/deploy.sh",
                 repeat_hours=REALERT_HOURS,
             )
+            if self.args.mode == "land" and not self._is_rehearsal():
+                self.disarm("deployed driver drifted from origin/main")
 
     def _releases(self) -> list[dict] | None:
         try:
@@ -712,6 +714,8 @@ class Sync:
                     return "gate-timeout"
                 failures[triple] = int(failures.get(triple, 0)) + 1
                 self.log(f"gate failed for {tag} (triple {triple}, attempt {failures[triple]}): {out[-2000:]} {errout[-2000:]}")
+                if "foreman canary FAILED" in f"{out}\n{errout}":
+                    self.disarm("Foreman canary failed")
                 return "gate-failed"
             failures.pop(triple, None)
             proc = git(self.repo, "push", "origin", f"HEAD:{target_ref}", timeout=900)
