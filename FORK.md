@@ -19,6 +19,38 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-16 — the `claude-code` web provider is back as a bundled plugin, and the gate keeps it
+
+- **Symptom**: under polaris's managed policy (`web.search_backend` / `extract_backend` set to `claude-code`, every other
+  vendor untrusted) `web_search` and `web_extract` failed closed on a v1.0.x tree: no provider was registered under that name, so
+  `agent/web_search_registry._resolve()` had nothing to hand back. `polaris doctor` did not notice.
+- **Cause**: the v1.0 cutover audit classed it PLUGIN (`NOTES-S7.md:10`, `:69-202`, `:275-278`) and it was never installed.
+  Nothing in the gate or the launcher required it, so the loss merged cleanly, as the managed-scope loss did.
+- **Fix**: `plugins/web/claude_code/` is restored from `0d7bdade7f5`. The v1.0.x provider interface (`plugins/web/_common.py`,
+  `agent/web_search_provider.py`) is byte-identical to the one it was written against, so the provider ports with three
+  changes. The lock file is opened with `encoding="utf-8"`. The child is started with `spawn_owned` (new session and process
+  group, registered with the owner-death supervisor) and killed with `kill_process_tree`, because the repo's footgun and
+  detached-spawn checks now reject a bare `start_new_session`, `os.killpg` and `signal.SIGKILL`; a SIGKILLed hermes no longer
+  leaves a `claude` child behind either. Three `hermes_cli` imports go into `scripts/boundary_lint_baseline.json` beside the
+  provider's `plugins.web._common` ones. `MANAGED_SCOPE_CAPABILITIES` gains `web-provider-claude-code` (eleven names), and
+  `CONTRACT_TEST_PATHS`, `lefthook.yml` and the workflow run eighteen paths. The `claude` argv is unchanged, and the old
+  `web.search_chain` setting is not ported.
+- **Guard**: the provider's own suite (20 tests, real subprocess against a fake `claude`) and
+  `tests/plugins/web/test_claude_code_web_dispatch.py` are in the gate. The dispatch test shows a failed claude-code search is
+  not re-sent to another vendor when `web.keyless_rescue` is false, which polaris pins, with a positive control showing the
+  rescue does re-send when it is on. The timeout test now asserts the child is dead and led its own process group.
+  `test_declared_entry_points_exist` checks `plugins/web/claude_code/plugin.yaml` for the new capability.
+- **Evidence**: `tests/plugins/web/` plus the capability and gate-drift suites, 74 passed; a 52-file web, capability, gate and
+  `plugins.web` set, 1260 passed with signing turned off for that test process only (the signer was down, and
+  `tests/agent/test_context_references.py` runs `git commit` in a throwaway repo); `run_contract_gate('.')` 18 paths green;
+  `scripts/check` 25 ok; the boundary lint `--check` is clean. Mutants: no `kill_process_tree` call fails the
+  timeout test, and a missing `plugin.yaml` fails the capability and discovery tests.
+- **Still not true**: the provider has not been run against a live `claude`. `--max-turns` is absent from `claude --help` on
+  2.1.345, the stream-json shape is verified only against a fixture recorded on 2.1.311, and `polaris doctor --web-shim` is
+  the live check. polaris does not require `web-provider-claude-code` yet; that lands once this is on `main`, or its
+  pre-update check would refuse the update. With `web.keyless_rescue` left on (the default, outside polaris), a failed
+  claude-code call can be re-sent to another configured vendor.
+
 ### 2026-12-16 — managed-scope follow-ups: strict mode is launch-only, the ACP warm-up honours plugin policy, the gate covers every capability
 
 - **Symptom**: three gaps left by the 2026-12-15 port. (1) `HERMES_MANAGED_STRICT=0` in `~/.hermes/.env` switched strict mode
@@ -616,16 +648,21 @@ what is still not true.
   mode, layered managed dirs, `save_config` keeping the user's own values, overlay-aware raw config readers,
   `security.blocked_features`, `plugins.disabled` globs, `plugins.allow_user_dir` / `user_dir_allowlist`,
   `plugins.toolsets_opt_in`, and the dashboard plugin API's plugin policy. The fork keeps it because the polaris launcher's
-  `REQUIRED_FORK_CAPABILITIES` refuses to start a tree whose `hermes_cli/managed_scope.py` does not declare all nine
-  `MANAGED_SCOPE_CAPABILITIES`; the v1.0 cutover dropped it and 2026-12-15 put it back. New code lives in fork-only
-  modules where it can (`hermes_cli/config_managed_save.py`).
+  `REQUIRED_FORK_CAPABILITIES` refuses to start a tree whose `hermes_cli/managed_scope.py` does not declare every name it
+  requires in `MANAGED_SCOPE_CAPABILITIES` (eleven are declared; the launcher requires ten of them today); the v1.0
+  cutover dropped it and 2026-12-15 put it back. New code lives in fork-only modules where it can
+  (`hermes_cli/config_managed_save.py`).
+- **Web search**: `plugins/web/claude_code`, a bundled web provider that serves `web.*backend: claude-code` through one
+  restricted `claude -p` child per call, so an install whose only trusted vendor is Anthropic has working `web_search` /
+  `web_extract`. polaris's managed policy pins that backend; the capability `web-provider-claude-code` and the contract
+  gate keep it from being dropped again (2026-12-16 entry).
 
 ## What lives outside the tree (plugins)
 
 Agent plugins, `~/.hermes/plugins/` (enabled): `consult`, `skill-pitfalls`, `delegate-context`
 (persona briefs + cwd-collision warning), `content-filter-scrub`, `api-call-telemetry`, `gc-tuning`,
 `workspace-path-warning`, `s4-kanban-retire`, `s4-kanban-board-pin`; installed but not enabled:
-`memory-extraction`, `claude-code`. Built copies and their tests are in
+`memory-extraction`. Built copies and their tests are in
 `~/sandbox/v1.0.0/plugins-out/`.
 
 Desktop plugins, `~/.hermes/desktop-plugins/`: `battery-animation-gate`, `statusbar-plan-gauge`
