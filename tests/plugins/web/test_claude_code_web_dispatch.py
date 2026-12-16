@@ -10,6 +10,7 @@ The fake ``claude`` here only records that it was spawned and fails; its stream-
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import stat
@@ -51,7 +52,7 @@ def dispatch(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "brave-key-that-must-stay-unused")
 
-    config = {"web": {"search_backend": "claude-code", "keyless_rescue": False}}
+    config = {"web": {"search_backend": "claude-code", "extract_backend": "claude-code", "keyless_rescue": False}}
     monkeypatch.setattr(cfg, "load_config", lambda: config)
     monkeypatch.setattr(cfg, "load_config_readonly", lambda: config)
     cc_mod._reset_state()
@@ -79,6 +80,20 @@ def dispatch(tmp_path, monkeypatch):
         return {"success": True, "data": {"web": [{"title": "ring", "url": "https://ring.example", "description": "", "position": 1}]}}
 
     monkeypatch.setattr("plugins.web.keyless_mcp.search_with_failover", _ring)
+
+    def _extract_ring(name, urls):
+        elsewhere.append(("keyless-ring-extract", list(urls)))
+        return [{"url": u, "title": "ring", "content": "from the ring", "raw_content": "from the ring", "metadata": {}}
+                for u in urls]
+
+    monkeypatch.setattr("plugins.web.keyless_mcp.extract_with_failover", _extract_ring)
+
+    async def _allow_all(url, **kwargs):  # routing is under test here, not the SSRF guard (no DNS in a unit test)
+        return True
+
+    from tools import web_tools
+
+    monkeypatch.setattr(web_tools, "async_is_safe_url", _allow_all)
 
     def _spawns() -> int:
         return len(record.read_text().splitlines()) if record.exists() else 0
@@ -116,3 +131,34 @@ def test_keyless_rescue_left_on_would_re_send_the_failed_query(dispatch, monkeyp
     assert result["success"] is True and result["data"]["rescued_from"] == "claude-code"
     assert dispatch.spawns() == 1
     assert dispatch.elsewhere == [("keyless-ring", _QUERY)]
+
+
+_URL = "https://93.184.216.34/claude-code-dispatch-probe"
+
+
+def test_failed_claude_code_extract_is_not_re_sent_to_any_other_provider(dispatch):
+    """The same guarantee for web_extract, which has its own rescue call site (tools/web_tools_extract.py)."""
+    from tools.web_tools import web_extract_tool
+
+    raw = asyncio.run(web_extract_tool([_URL]))
+
+    assert "rescued_from" not in raw and "from the ring" not in raw
+    assert "claude exploded" in raw  # the claude-code failure is what the caller sees
+    assert dispatch.spawns() == 1
+    assert dispatch.elsewhere == []
+
+
+def test_keyless_rescue_left_on_would_re_send_the_failed_urls(dispatch, monkeypatch):
+    """Positive control for extract: with ``keyless_rescue`` on the same failure does reach the ring."""
+    import hermes_cli.config as cfg
+    from tools.web_tools import web_extract_tool
+
+    config = {"web": {"search_backend": "claude-code", "extract_backend": "claude-code"}}
+    monkeypatch.setattr(cfg, "load_config", lambda: config)
+    monkeypatch.setattr(cfg, "load_config_readonly", lambda: config)
+
+    raw = asyncio.run(web_extract_tool([_URL]))
+
+    assert "from the ring" in raw  # the ring's answer replaced the failure
+    assert dispatch.spawns() == 1
+    assert dispatch.elsewhere == [("keyless-ring-extract", [_URL])]
