@@ -18,6 +18,7 @@ EXPECTED = {
     "plugins-user-dir-allowlist",
     "plugins-toolsets-opt-in",
     "dashboard-plugin-api-honors-plugin-policy",
+    "strict-mode-launch-only",
 }
 
 
@@ -52,3 +53,7 @@ def test_declared_entry_points_exist():
     assert callable(managed_scope.strict_mode)
     assert callable(managed_scope.get_managed_dirs)
     assert callable(managed_scope.apply_managed_overlay)
+    # strict-mode-launch-only: the behaviour lives in hermes_constants and is pinned by
+    # test_managed_strict_launch_only.py, which is in the contract gate.
+    from hermes_constants import is_launch_only_env_key
+    assert is_launch_only_env_key(managed_scope.STRICT_ENV)

@@ -29,14 +29,22 @@ what is still not true.
   suites ran in the contract gate, so a merge could still drop layered dirs, the policy readers, blocked features, the
   `plugins.disabled` globs, the user-dir allowlist or the toolsets opt-in with the gate green.
 - **Fix**: `HERMES_MANAGED_STRICT` joins `hermes_constants.LAUNCH_ONLY_ENV_KEYS` (every user-writable layer skips it, the
-  `.env` writers refuse it) and `kanban_worker_env._HOST_NAMES`. The warm-up import asks the same `_provider_dir_refusal` as
-  `load_memory_provider`. `CONTRACT_TEST_PATHS`, the `lefthook.yml` line and the workflow now run sixteen paths.
+  `.env` writers refuse it), `kanban_worker_env._HOST_NAMES`, and the desktop app's `PROCESS_ENV_NAMES`
+  (`apps/desktop/electron/backend-env.ts`, which deleted the launch value from a named profile's backend whenever the root
+  `.env` named the key). The warm-up import asks the same `_provider_dir_refusal` as `load_memory_provider`.
+  `CONTRACT_TEST_PATHS`, the `lefthook.yml` line and the workflow now run sixteen paths. `MANAGED_SCOPE_CAPABILITIES` gains
+  `strict-mode-launch-only` (ten names), so a launcher can refuse a tree where a `.env` still switches strict mode off; no name
+  was added for the warm-up, which is a plugin-policy gap in an ACP path, not something the launcher's policy depends on.
 - **Guard**: `tests/hermes_cli/test_managed_strict_launch_only.py` and `tests/acp_adapter/test_memory_warmup_policy.py` are new; the
   first is in the contract gate. The warm-up test has a positive control, because without one its refusal cases pass for the
   wrong reason (a provider directory that lacks the `MemoryProvider` marker is never found, so nothing imports it either way).
 - **Still not true**: `polaris` (a separate repo) still only checks the tree on disk, not the one `hermes update` is about to
   fast-forward to; its pre-update target check is tracked in `polaris-bootstrap`. A few pm/diagnostic `plugins.disabled`
-  checks match exact names only, not globs. `toolsets_opt_in` does not cover an explicit session or cron toolset list.
+  checks match exact names only, not globs. `toolsets_opt_in` does not cover an explicit session or cron toolset list. Pip
+  entry-point memory providers ignore `plugins.disabled` in `load_memory_provider`, the warm-up and
+  `discover_memory_providers`, and the last imports them in-process even under `plugins.isolation: host`. The desktop
+  `PROCESS_ENV_NAMES` still omits `GATEWAY_STATUS_REPORT_URL`, `HERMES_INSTALL_STATE_DIR` and `HERMES_POOL_CLAIM_SECRET`, the
+  other launch-only keys, so a named profile's backend loses them when the root `.env` names them.
 
 ### 2026-12-15 — the managed-scope hardening is back, and the contract gate keeps it
 

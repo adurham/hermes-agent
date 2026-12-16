@@ -1,9 +1,10 @@
 """The ACP startup warm-up must not import a memory provider the plugin policy refuses.
 
 ``import_memory_provider_module`` exists so ``hermes acp`` can pay a provider's heavy import on the
-main thread. It used to skip the checks ``load_memory_provider`` makes, so a provider listed in
-``plugins.disabled`` (a glob, or the administrator's managed policy) or closed out by
-``plugins.allow_user_dir: false`` still had its module-level code run at ACP startup.
+main thread. It used to skip the ``plugins.disabled`` check ``load_memory_provider`` makes, so a provider
+listed there (by name, by glob, or in the administrator's managed policy) still had its module-level code
+run at ACP startup. The ``plugins.allow_user_dir: false`` cases were already refused by the plugin loader
+(``plugin_loader.load_plugin_module``); they are here as a regression guard, not as a fix.
 """
 
 import json
