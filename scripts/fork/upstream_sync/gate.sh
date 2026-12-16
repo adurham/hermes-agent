@@ -2,22 +2,21 @@
 # Fork gate for the upstream-release sync: run inside the staging checkout after the merge
 # commit is made and before anything is pushed. Exit 0 only when every step is green.
 #
+# The gate is pinned:
+#   * gate.sh, foreman_scan.py and foreman_plugin are the deployed copies (not the merged tree);
+#   * contract gate and pre_push run from a hybrid "judge" commit built from the pre-merge base
+#     tree for scripts/, tests/, configs and CI, with the merged source layered on top, never
+#     from the merged tree's own checks/tests.
 # Env (set by the driver): UPSTREAM_SYNC_GATE_BASE (pre-merge origin/<branch> sha),
 # UPSTREAM_SYNC_GATE_BRANCH (branch, default main), UPSTREAM_SYNC_GATE_TAG.
 set -uo pipefail
 
 base="${UPSTREAM_SYNC_GATE_BASE:-origin/${UPSTREAM_SYNC_GATE_BRANCH:-main}}"
 tag="${UPSTREAM_SYNC_GATE_TAG:-}"
+repo="$(pwd)"
+gate_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fail=0
 
-echo "gate: fork contract gate"
-scripts/hermes-python -c 'from hermes_cli.update_contract_gate import run_contract_gate; ok, msg, _ = run_contract_gate("."); print(msg); raise SystemExit(0 if ok else 1)' || fail=1
-
-echo "gate: pre-push guards over ${base}..HEAD"
-scripts/hermes-python scripts/pre_push.py --base "$base" --head HEAD || fail=1
-
-echo "gate: foreman content scan over fork-authored changes"
-gate_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 scan="$gate_dir/foreman_scan.py"
 [ -f "$scan" ] || scan="scripts/fork/upstream_sync/foreman_scan.py"
 if [ -d "$gate_dir/foreman_plugin/foreman" ]; then
@@ -28,11 +27,65 @@ else
   foreman_py="${HOME}/.hermes/plugins/foreman"
 fi
 run_foreman() { PYTHONPATH="${foreman_py}${PYTHONPATH:+:$PYTHONPATH}" /usr/bin/python3 "$scan" "$@"; }
+
+# 1. Foreman content scan on the real merged HEAD, before any judge checkout.
+echo "gate: foreman content scan over fork-authored changes"
 if [ -n "$tag" ]; then
   run_foreman --repo . --base "$base" --head HEAD --upstream-tag "refs/tags/${tag}" || fail=1
 else
   run_foreman --repo . --base "$base" --head HEAD || fail=1
 fi
+
+# 2. Build the pinned judge commit: base tree for judge paths, merged tree for everything else.
+merged="$(git -C "$repo" rev-parse HEAD)"
+orig_ref="$(git -C "$repo" rev-parse --abbrev-ref HEAD)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/upstream-sync-judge.XXXXXX")"
+wt="$tmp/wt"
+cleanup() {
+  git -C "$repo" -c core.hooksPath=/dev/null worktree remove --force "$wt" >/dev/null 2>&1 || true
+  rm -rf "$tmp" >/dev/null 2>&1 || true
+  if [ -n "$orig_ref" ] && [ "$orig_ref" != "HEAD" ]; then
+    git -C "$repo" -c core.hooksPath=/dev/null checkout -q -f "$orig_ref" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+judge_ok=1
+git -C "$repo" -c core.hooksPath=/dev/null worktree add -q --detach "$wt" "$base" || judge_ok=0
+if [ "$judge_ok" = 1 ]; then
+  judge_paths=(
+    -- . ':(exclude)scripts' ':(exclude)tests' ':(exclude)hermes_cli/update_contract_gate.py'
+    ':(exclude)ruff.toml' ':(exclude)pyproject.toml' ':(exclude)uv.lock' ':(exclude)setup-hermes.sh'
+    ':(exclude)activate' ':(exclude)activate.fish' ':(exclude)lefthook.yml' ':(exclude).github'
+  )
+  # Existing/changed non-judge files come from the merged tree; deletions are applied there.
+  git -C "$repo" diff --name-only -z --diff-filter=ACMRT "$base" "$merged" "${judge_paths[@]}" \
+    | xargs -0 -r -n 200 git -C "$wt" checkout -q "$merged" -- || judge_ok=0
+  git -C "$repo" diff --name-only -z --diff-filter=D "$base" "$merged" "${judge_paths[@]}" \
+    | xargs -0 -r -n 200 git -C "$wt" rm -f -q --ignore-unmatch -- || judge_ok=0
+  git -C "$wt" add -A >/dev/null 2>&1 || judge_ok=0
+  git -C "$wt" -c core.hooksPath=/dev/null -c user.name="Gate Judge" -c user.email="gate@example.invalid" \
+    -c commit.gpgsign=false commit -q -m "gate judge: merged source with pinned base judge paths" || judge_ok=0
+  judge_sha="$(git -C "$wt" rev-parse HEAD 2>/dev/null || true)"
+fi
+if [ "$judge_ok" != 1 ] || [ -z "${judge_sha:-}" ]; then
+  echo "gate: FAILED — could not build the pinned judge tree"
+  exit 1
+fi
+
+# 3. Run the pinned judge checks in the staging checkout at the judge commit (same repo path so
+#    the checkout's dev environment stays valid; worktree restored by the trap).
+echo "gate: checkout pinned judge tree ${judge_sha:0:12} (base ${base:0:12})"
+git -C "$repo" -c core.hooksPath=/dev/null checkout -q -f --detach "$judge_sha" || {
+  echo "gate: FAILED — judge checkout failed"
+  exit 1
+}
+
+echo "gate: fork contract gate (pinned)"
+scripts/hermes-python -c 'from hermes_cli.update_contract_gate import run_contract_gate; ok, msg, _ = run_contract_gate("."); print(msg); raise SystemExit(0 if ok else 1)' || fail=1
+
+echo "gate: pre-push guards over ${base}..${judge_sha:0:12} (pinned)"
+scripts/hermes-python scripts/pre_push.py --repo . --base "$base" --head HEAD || fail=1
 
 if [ "$fail" -ne 0 ]; then
   echo "gate: FAILED"

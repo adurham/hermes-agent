@@ -75,3 +75,18 @@ tag/sha/base match, every packaged path is in the conflict set, hashes match, en
 and no conflict markers remain; the normal gate still runs before any push. If the base moves,
 the resolution is revalidated for the new base or rejected (`resolution-stale`) and re-requested.
 Sensitive fork-controlled path changes are held and never sent to the worker.
+
+## Pinned judge and gate sandbox
+
+`gate.sh` runs Foreman on the real merged HEAD with the deployed pinned `foreman_scan.py` and
+`foreman_plugin`. It then builds a hybrid "judge" commit from `$PRE` (base) keeping judge paths
+(`scripts/`, `tests/`, `hermes_cli/update_contract_gate.py`, `ruff.toml`, `pyproject.toml`,
+`uv.lock`, `setup-hermes.sh`, `activate*`, `lefthook.yml`, `.github`) at base and overlaying the
+merged source elsewhere, checks it out detached in the staging checkout, runs the contract gate
+and `scripts/pre_push.py --repo . --base $base --head HEAD` on it, then restores the branch.
+The driver runs the default pinned gate under `bwrap --unshare-net --unshare-pid`: home is a
+tmpfs exposing only the staging repo (rw), a fresh gate work dir, the pinned deploy dir (ro),
+`~/.hermes/tools` (ro) and the checkout's `~/.hermes/installs/<key>` (ro); no `~/.ssh`, no
+`~/.hermes` config/plugins, no tokens, no network. `--sandbox auto|on|off` overrides (auto
+sandboxes the default pinned gate only; custom `--gate-cmd` test commands run unsandboxed).
+Dependency-changing releases may fail the sandboxed gate closed and go to handoff.

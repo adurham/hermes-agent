@@ -514,14 +514,29 @@ class Sync:
         return True
 
     def gate_env(self, base: str, tag: str) -> tuple[dict[str, str], Path]:
-        tmp = Path(tempfile.mkdtemp(prefix="upsync-gate-"))
+        tmp = Path(tempfile.mkdtemp(prefix="upstream-sync-gate-", dir="/var/tmp"))
+        home = tmp / "home"
+        hermes = tmp / "hermes"
+        tdir = tmp / "tmp"
         xdg = tmp / "xdg"
-        for sub in ("config", "cache", "data", "state"):
-            (xdg / sub).mkdir(parents=True, exist_ok=True)
+        for d in (home, hermes, tdir, xdg / "config", xdg / "cache", xdg / "data", xdg / "state"):
+            d.mkdir(parents=True, exist_ok=True)
+        real_home = Path(os.environ.get("HOME", str(Path.home())))
+        tool_bins: list[str] = []
+        tools = real_home / ".hermes" / "tools"
+        if tools.is_dir():
+            for entry in sorted(tools.iterdir()):
+                if entry.is_dir() and (entry / "bin").is_dir():
+                    tool_bins.append(str(entry / "bin"))
+        existing_path = os.environ.get("PATH", "/usr/bin:/bin")
+        path_value = existing_path + (":" + ":".join(tool_bins) if tool_bins else "")
         env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": str(tmp),
-            "HERMES_HOME": str(tmp / "hermes"),
+            "PATH": path_value,
+            "HOME": str(home),
+            "HERMES_HOME": str(hermes),
+            "TMPDIR": str(tdir),
+            "TMP": str(tdir),
+            "TEMP": str(tdir),
             "XDG_CONFIG_HOME": str(xdg / "config"),
             "XDG_CACHE_HOME": str(xdg / "cache"),
             "XDG_DATA_HOME": str(xdg / "data"),
@@ -531,20 +546,77 @@ class Sync:
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_TERMINAL_PROMPT": "0",
-            "UPSTREAM_SYNC_FOREMAN_PLUGIN": str(Path(os.environ.get("HOME", str(Path.home()))) / ".hermes" / "plugins" / "foreman"),
+            "UPSTREAM_SYNC_FOREMAN_PLUGIN": str(real_home / ".hermes" / "plugins" / "foreman"),
             "UPSTREAM_SYNC_GATE_BASE": base,
             "UPSTREAM_SYNC_GATE_BRANCH": self.args.branch,
             "UPSTREAM_SYNC_GATE_TAG": tag,
         }
+        key = hashlib.sha256(str(self.repo.resolve()).encode("utf-8")).hexdigest()[:16]
+        install = real_home / ".hermes" / "installs" / key
+        facts = install / "facts.json"
+        if facts.is_file():
+            env["__HERMES_ACTIVATED"] = str(facts)
+            pys = sorted((install / "test-environment").glob("*/venv/bin/python"),
+                         key=lambda q: q.stat().st_mtime, reverse=True)
+            if pys:
+                env["__HERMES_TEST_PYTHON"] = str(pys[0])
         return env, tmp
 
+    def _sandbox_argv(self, argv: list[str], env: dict[str, str], tmp: Path) -> list[str] | None:
+        bwrap = shutil.which("bwrap")
+        if not bwrap:
+            return None
+        real_home = Path(os.environ.get("HOME", str(Path.home())))
+        pinned = Path(__file__).resolve().parent
+        repo = str(self.repo.resolve())
+        key = hashlib.sha256(repo.encode("utf-8")).hexdigest()[:16]
+        install = real_home / ".hermes" / "installs" / key
+        args = [bwrap, "--die-with-parent", "--unshare-net", "--unshare-pid", "--dev", "/dev", "--proc", "/proc",
+                "--ro-bind", "/", "/", "--tmpfs", "/tmp", "--tmpfs", str(real_home)]
+        # Create parent dirs inside the empty home tmpfs, then bind only what the gate needs.
+        parent = Path(repo).parent
+        rel_parts = parent.relative_to(real_home).parts if parent.is_relative_to(real_home) else ()
+        cur = real_home
+        for part in rel_parts:
+            cur = cur / part
+            args += ["--dir", str(cur)]
+        args += ["--bind", repo, repo,
+                 "--dir", str(real_home / ".hermes"),
+                 "--dir", str(real_home / ".hermes" / "scripts"),
+                 "--ro-bind", str(pinned), str(pinned)]
+        tools = real_home / ".hermes" / "tools"
+        if tools.is_dir():
+            args += ["--ro-bind", str(tools), str(tools)]
+        if install.is_dir():
+            args += ["--dir", str(real_home / ".hermes" / "installs"),
+                     "--ro-bind", str(install), str(install)]
+        args += ["--bind", str(tmp), str(tmp)]
+        args += ["--clearenv"]
+        for k, v in env.items():
+            args += ["--setenv", k, v]
+        return args + ["--", *argv]
+
     def run_gate(self, gate_cmd: str, env: dict[str, str], timeout: int) -> tuple[int, str, str, bool]:
-        """Run the gate in its own process group so a timeout kills every child."""
-        proc = subprocess.Popen(  # health: allow HX006 -- communicate(timeout) bounds the wait; the process group is killed on expiry
-            shlex.split(gate_cmd), cwd=self.repo, env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-            start_new_session=True,
-        )
+        """Run the gate in its own process group (optionally under bwrap) so a timeout kills everything."""
+        argv = shlex.split(gate_cmd)
+        use_sandbox = self.args.sandbox == "on" or (self.args.sandbox == "auto" and gate_cmd == DEFAULT_GATE_CMD)
+        tmp = Path(env.get("TMPDIR", "/var/tmp")).parent.parent if env.get("TMPDIR", "").startswith("/var/tmp/") else None
+        if use_sandbox:
+            if tmp is None or not tmp.is_dir():
+                return 127, "", "gate sandbox: gate work dir missing", False
+            sandboxed = self._sandbox_argv(argv, env, tmp)
+            if sandboxed is None:
+                return 127, "", "gate sandbox: bwrap not available", False
+            argv = sandboxed
+            self.log("gate: running under bwrap sandbox (no network, no ~/.ssh, no home secrets)")
+        try:
+            proc = subprocess.Popen(  # health: allow HX006 -- communicate(timeout) bounds the wait; the process group is killed on expiry
+                argv, cwd=self.repo, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return 127, "", f"gate could not start: {exc}", False
         try:
             out, err = proc.communicate(timeout=timeout)
             return proc.returncode, out, err, False
@@ -1189,6 +1261,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--gate-cmd", default="", help="Shell command run in the staging tree; exit 0 = green.")
     parser.add_argument("--gate-timeout", type=int,
                         default=int(os.environ.get("UPSTREAM_SYNC_GATE_TIMEOUT", str(GATE_TIMEOUT_SECONDS))))
+    parser.add_argument("--sandbox", choices=["auto", "on", "off"],
+                        default=os.environ.get("UPSTREAM_SYNC_SANDBOX", "auto"),
+                        help="auto: bwrap for the default pinned gate only; on: always; off: never.")
     parser.add_argument("--manifest", default=os.environ.get("UPSTREAM_SYNC_MANIFEST", ""),
                         help="Pinned MANIFEST.sha256 checked by the ARMED latch (default: beside this script).")
     parser.add_argument("--armed-file", default=os.environ.get("UPSTREAM_SYNC_ARMED_FILE", ""),

@@ -19,6 +19,31 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-16 — pinned gate judge (hybrid base/merged tree) and bwrap sandbox around the gate
+
+- **Why**: the gate ran contract gate and `scripts/pre_push.py` from the merged tree, so a release
+  (or anything upstream touched among the checks/tests/configs) could weaken its own judge; and
+  the gate ran with the user's home visible.
+- **Pinned judge** (`gate.sh`): Foreman still scans the real merged HEAD with the deployed pinned
+  `foreman_scan.py` + `foreman_plugin`. Then the gate builds a hybrid judge commit in a temporary
+  worktree from `$PRE` (base): judge paths (`scripts/`, `tests/`,
+  `hermes_cli/update_contract_gate.py`, `ruff.toml`, `pyproject.toml`, `uv.lock`,
+  `setup-hermes.sh`, `activate*`, `lefthook.yml`, `.github`) stay at base while every other
+  changed path is overlaid from the merged tree; commits it detached, checks it out in the
+  staging checkout (same repo path so the dev env stamps stay valid), runs contract gate +
+  `pre_push.py --repo . --base $base --head HEAD` there, and restores the branch via trap.
+- **Sandbox** (`sync_upstream_release.py`): `--sandbox auto|on|off` (default auto = bwrap for the
+  default pinned gate only; custom `--gate-cmd` tests/rehearsals stay unsandboxed). `bwrap
+  --unshare-net --unshare-pid --tmpfs HOME` exposes only the staging repo (rw), a fresh gate work
+  dir (rw, HOME/HERMES_HOME/XDG/TMPDIR), the pinned deploy dir (ro), `~/.hermes/tools` (ro) and
+  the checkout's `~/.hermes/installs/<key>` (ro); no `~/.ssh`, no `~/.hermes` config/plugins, no
+  tokens, no network. `gate_env` supplies the checkout's existing dev env sentinel/test Python
+  so activation does not try to install inside the sandbox.
+- **Evidence**: unit tests 16 passed (custom gate paths unsandboxed); live rehearsal under the
+  pinned driver/sandbox pending (see conflict/auto detail files); real upstream gate replay pending.
+- **Still not true**: dependency-changing releases may fail the sandboxed gate closed (no network
+  to provision a new env), going to handoff; machine-account signing key and canary deploy remain.
+
 ### 2026-12-16 — automatic Tier-2 conflict resolution worker during the soak window
 
 - **Why**: automatic landing was on, but non-deterministic conflicts fell back to a Tier-2 handoff.
