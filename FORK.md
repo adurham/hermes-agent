@@ -39,8 +39,13 @@ what is still not true.
   the checkout's `~/.hermes/installs/<key>` (ro); no `~/.ssh`, no `~/.hermes` config/plugins, no
   tokens, no network. `gate_env` supplies the checkout's existing dev env sentinel/test Python
   so activation does not try to install inside the sandbox.
-- **Evidence**: unit tests 16 passed (custom gate paths unsandboxed); live rehearsal under the
-  pinned driver/sandbox pending (see conflict/auto detail files); real upstream gate replay pending.
+- **Evidence**: landed on fork main (4c3f8242fe7, f4b0656e243, 6db086591ca, 822e39bbeaf); unit
+  tests 16 passed; live rehearsal of synthetic `v1.0.5-rehearsal4` (docs note + `.github` workflow
+  touch) through the pinned driver ran Foreman on the merged HEAD, built the hybrid judge commit
+  and ran contract gate + pre_push inside bwrap with no network and no `~/.ssh`/home secrets
+  (35s gate), landed `a89a05a50502` to a throwaway ref, GitHub `verified: true`, `.github`
+  preserved, then cleaned up; sandbox probe confirmed `~/.ssh` absent and DNS/network blocked.
+  Current tree gate green; armed wrapper silent.
 - **Still not true**: dependency-changing releases may fail the sandboxed gate closed (no network
   to provision a new env), going to handoff; machine-account signing key and canary deploy remain.
 
