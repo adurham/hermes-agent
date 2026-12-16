@@ -24,7 +24,7 @@ what is still not true.
 - **Symptom**: `hermes update` on the MacBook pulled v1.0.5, ran the fork contract gate and rolled
   back: `tests/hermes_cli/test_managed_scope_policy_readers.py::test_passive_update_check_honors_a_managed_opt_out`
   failed with `TEST BUG: file I/O against the REAL hermes home: /Users/adam.durham/.hermes/manifest.json`
-  — while the same file passes on the workstation and in a /tmp worktree.
+  — while the same file passes on the workstation and in a detached worktree outside the home.
 - **Cause**: the test calls `check_for_updates(install_root=tmp, home=tmp)`, but `read_install_stamp`
   resolves its manifest from the checkout's grandparent; the Mac's live checkout sits at
   `~/.hermes/hermes-agent`, so the grandparent is the real hermes home and `tests/home_io_guard.py`
