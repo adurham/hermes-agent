@@ -121,13 +121,13 @@ def test_tag_already_merged_is_silent(tmp_path: Path) -> None:
 def test_land_mode_without_signing_key_is_refused_once(tmp_path: Path) -> None:
     upstream, fork_work, origin = _sandbox(tmp_path, upstream_change={"docs/keep.txt": "keep\nmore\n"})
     missing = str(tmp_path / "no-such-key")
-    first = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land", "--signing-key", missing)
+    first = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land", "--signing-key", missing, *_arm_args(tmp_path))
     assert first.returncode == 0, first.stderr
     assert "signing-key" in first.stdout
     assert _state(tmp_path)["tags"]["v9.9.0"].get("last_error") == "signing-key"
     assert _git(tmp_path / "staging", "rev-parse", "HEAD").stdout.strip() == _git(origin, "rev-parse", "main").stdout.strip()
 
-    second = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land", "--signing-key", missing)
+    second = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land", "--signing-key", missing, *_arm_args(tmp_path))
     assert second.returncode == 0
     assert second.stdout == ""
 
@@ -148,6 +148,16 @@ def test_fork_log_resolver_unions_entries_newest_first() -> None:
     assert "## Log (newest first)" in out
 
 
+def _arm_args(tmp_path: Path) -> list[str]:
+    import hashlib
+
+    manifest = tmp_path / "MANIFEST.sha256"
+    armed = tmp_path / "ARMED"
+    manifest.write_text("test-manifest\n")
+    armed.write_text(hashlib.sha256(manifest.read_bytes()).hexdigest() + "\n")
+    return ["--manifest", str(manifest), "--armed-file", str(armed)]
+
+
 def _signing_key(tmp_path: Path) -> str:
     key = tmp_path / "id_ed25519_test"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
@@ -156,13 +166,13 @@ def _signing_key(tmp_path: Path) -> str:
 
 def test_sensitive_path_forces_handoff(tmp_path: Path) -> None:
     upstream, fork_work, origin = _sandbox(
-        tmp_path, upstream_change={".github/workflows/ci.yml": "name: ci\non: push\n"})
+        tmp_path, upstream_change={"scripts/fork/upstream_sync/gate.sh": "tampered\n"})
     result = _run(tmp_path, fork_work, origin, upstream, "v9.9.0")
     assert result.returncode == 0, result.stderr
     assert "sensitive path" in result.stdout
     tag_state = _state(tmp_path)["tags"]["v9.9.0"]
     assert tag_state["tier"] == 2 and tag_state["status"] == "handoff"
-    assert ".github/workflows/ci.yml" in tag_state["sensitive"]
+    assert "scripts/fork/upstream_sync/gate.sh" in tag_state["sensitive"]
     assert "Sensitive paths" in (tmp_path / "state" / "handoff" / "v9.9.0.md").read_text()
 
 
@@ -192,7 +202,7 @@ def test_land_gate_failure_resets_and_keeps_origin(tmp_path: Path) -> None:
     before = _git(origin, "rev-parse", "main").stdout.strip()
     key = _signing_key(tmp_path)
     failed = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land",
-                  "--signing-key", key, "--gate-cmd", "false")
+                  "--signing-key", key, "--gate-cmd", "false", *_arm_args(tmp_path))
     assert failed.returncode == 0, failed.stderr
     assert "gate-failed" in failed.stdout
     assert _git(origin, "rev-parse", "main").stdout.strip() == before
@@ -224,7 +234,7 @@ exit 0
     meddle.chmod(0o755)
     key = _signing_key(tmp_path)
     result = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land",
-                  "--signing-key", key, "--gate-cmd", str(meddle))
+                  "--signing-key", key, "--gate-cmd", str(meddle), *_arm_args(tmp_path))
     assert result.returncode == 0, result.stderr
     assert "merged v9.9.0" in result.stdout
     main_sha = _git(origin, "rev-parse", "main").stdout.strip()
@@ -255,3 +265,37 @@ def test_watchdog_alerts_when_last_success_is_stale(tmp_path: Path) -> None:
     result = _run(tmp_path, fork_work, origin, upstream, "v9.9.0")
     assert result.returncode == 0, result.stderr
     assert "no successful run since" in result.stdout
+
+
+def test_github_changes_are_preserved_not_taken(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(
+        tmp_path,
+        upstream_change={".github/workflows/ci.yml": "name: ci\non: push\n", "docs/keep.txt": "keep\nmore\n"},
+    )
+    key = _signing_key(tmp_path)
+    ref = "refs/heads/upstream-sync/rehearsal"
+    result = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land",
+                  "--signing-key", key, "--gate-cmd", "true", "--target-ref", ref)
+    assert result.returncode == 0, result.stderr
+    assert "merged v9.9.0" in result.stdout and "preserved .github" in result.stdout
+    tree = _git(origin, "ls-tree", "-r", "--name-only", ref).stdout.split()
+    assert ".github/workflows/ci.yml" not in tree
+    assert "docs/keep.txt" in tree
+    state = _state(tmp_path)["tags"]["v9.9.0"]
+    assert state["deferred_github"] == [".github/workflows/ci.yml"]
+
+
+def test_unarmed_land_runs_report_mode(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(tmp_path, upstream_change={"docs/keep.txt": "keep\nmore\n"})
+    missing_armed = tmp_path / "NO_ARMED"
+    unarmed = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land",
+                   "--armed-file", str(missing_armed))
+    assert unarmed.returncode == 0, unarmed.stderr
+    assert "disarmed" in unarmed.stdout and "clean merge" in unarmed.stdout
+    before = _git(origin, "rev-parse", "main").stdout.strip()
+
+    armed = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land",
+                 "--signing-key", _signing_key(tmp_path), "--gate-cmd", "true", *_arm_args(tmp_path))
+    assert armed.returncode == 0, armed.stderr
+    assert "merged v9.9.0" in armed.stdout
+    assert _git(origin, "rev-parse", "main").stdout.strip() != before

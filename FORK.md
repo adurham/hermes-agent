@@ -19,6 +19,38 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-16 — upstream sync goes automatic: soak from first sighting, .github preserved, armed latch, pinned judge, out-of-band watchdog
+
+- **Why**: the owner rejected report-only/per-release "go" — automatic landing is the point; Fable's
+  follow-up said automatic patch landings are shippable once the following guardrails exist.
+- **Driver** (`scripts/fork/upstream_sync/sync_upstream_release.py`): soak counted from first
+  sighting of the (tag, SHA) pair — 72h patch, 7d minor, 14d major; draft/prerelease refused;
+  semver-newer only; at most one minor line per land; one land per 24h; newer-hotfix wait capped at
+  10 days. `.github/**` is never taken from upstream: the merge restores the pre-merge `.github`
+  tree, asserts no diff, reports the deferred delta; only fork-controlled tooling
+  (`scripts/fork/**`, `scripts/check`, `scripts/pre_push.py`, `update_contract_gate.py`) and
+  non-deterministic conflicts go to handoff. Tag moved during soak restarts the clock and alerts;
+  after landing it disarms. ARMED latch: land mode only runs when `ARMED` equals
+  sha256(`MANIFEST.sha256`), otherwise falls back to report-only and alerts. Breakers disarm on
+  manifest drift, rewritten origin history, unsigned first-parent commit, post-push verification
+  failure (ls-remote + GitHub `verified`), canary failure, tag moved after landing. Push checks:
+  merge descends from just-fetched origin and contains the tag SHA; new first-parent commits verify
+  against the bot key; gate failures cached per (tag SHA, main tip, manifest) with max two attempts.
+  Gate runs in a scrubbed env (throwaway HOME/HERMES_HOME/XDG, GIT_CONFIG_GLOBAL=/dev/null,
+  GIT_CONFIG_NOSYSTEM=1, no tokens/ssh-agent) with a process-group timeout.
+- **Judge**: `gate.sh` runs pinned `foreman_scan.py` beside itself (deployed copies pin the Foreman
+  plugin too); `foreman_scan.py` scans a known-bad canary every run and fails closed on import
+  errors, canary miss, scanner errors or report errors.
+- **Out-of-band**: systemd user timer `upstream-sync-watchdog.timer` (hourly, Persistent) runs
+  `~/.local/bin/upstream-sync-watchdog.sh` (bash/git/jq/curl, its own Discord cred file) checking
+  manifest, ARMED, state freshness/error/handoff age, origin ancestry/unsigned tip, weekly alive.
+  Cron wrapper now runs `--mode land` under `flock -n` + `timeout -k 60 9000`.
+- **Evidence**: tests 13 passed (including `.github` preservation, unarmed fallback, signed
+  rehearsal land, gate-failure reset, push-race retry); gate scrub smoke green; synthetic-tier-0
+  and negative suite run next; `arm.sh` re-arms after review.
+- **Still not true**: automatic resolution of non-deterministic conflicts is not built — those
+  still produce a handoff; the gate sandbox (bwrap/uid) and machine-account signing key are later.
+
 ### 2026-12-16 — upstream sync hardened after the Fable review (report-only, pinned driver, real gate, dedicated keys)
 
 - **Symptom**: Fable's review of the auto-land pipeline called it unsafe to trust unattended: the

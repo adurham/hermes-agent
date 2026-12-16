@@ -45,3 +45,19 @@ Rollback note (revert trap): reverting a landed release merge does not remove th
 `main`'s ancestry, so the sync would keep recording it as `merged` and later merges would omit
 the reverted changes. If a landed release is ever reverted, record it in `state.json` under
 `tags.<tag>.reverted` and resolve it by hand before the next release.
+
+## Automatic landing policy (2026-12-16)
+
+The cron wrapper runs `--mode land`. Land only happens when the pinned directory's `ARMED` file
+equals sha256(`MANIFEST.sha256`) — redeploying disarms; re-arm with `scripts/fork/upstream_sync/arm.sh`.
+Eligibility: stable semver Releases only; soak from the first sighting of the (tag, SHA) pair —
+72h patch / 7d minor / 14d major; at most one minor line per land; one land per 24h; newer hotfix
+wait capped at 10 days. `.github/**` is restored to the pre-merge tree inside every merge (deferred
+delta reported); fork-controlled tooling (`scripts/fork/**`, `scripts/check`, `scripts/pre_push.py`,
+`hermes_cli/update_contract_gate.py`) is held for handoff; other conflicts and sensitive hits go to
+Tier 2 handoff. Every push is signed with the bot key, verified locally (first-parent commits
+against the bot public key), ancestry-checked, and checked on GitHub (`verified: true`). Gate
+failures are cached per (tag SHA, main tip, manifest) with at most two attempts. The gate runs in a
+scrubbed environment with a process-group timeout and a Foreman canary. A systemd user timer
+(`upstream-sync-watchdog.timer`) checks state freshness, manifest, ARMED, origin ancestry and
+signature hourly and alerts directly to Discord; breakers disarm landing until re-armed.

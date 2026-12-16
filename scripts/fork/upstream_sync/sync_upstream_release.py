@@ -28,8 +28,10 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -42,10 +44,14 @@ DEFAULT_UPSTREAM = "NousResearch/hermes-agent"
 DEFAULT_ORIGIN_URL = "https://github.com/adurham/hermes-agent.git"
 COMMIT_NAME = "Hermes Upstream Sync"
 COMMIT_EMAIL = "amdnative@gmail.com"
-DEFAULT_MIN_AGE_HOURS = 24.0
 REALERT_HOURS = 24.0
 WATCHDOG_HOURS = 26.0
 PUSH_ATTEMPTS = 3
+LAND_GAP_HOURS = 24.0
+MAX_WAIT_HOURS = 240.0  # 10 days: stop waiting for a newer hotfix after this
+SOAK_HOURS_BY_BUMP = {"patch": 72.0, "minor": 7 * 24.0, "major": 14 * 24.0}
+GATE_TIMEOUT_SECONDS = 3600
+MAX_GATE_ATTEMPTS_PER_TRIPLE = 2
 
 # path -> resolver name. A conflict in a listed path is Tier 1: the land path
 # resolves it deterministically. Any other conflict makes the run Tier 2 (handoff).
@@ -53,15 +59,17 @@ RESOLVERS: dict[str, str] = {"FORK.md": "fork_log"}
 
 # Incoming upstream changes touching these paths always go to a human, even when
 # the merge itself is clean: they change the gate, the fork's own tooling, or CI.
+# Fork-controlled tooling: upstream changing it is an anomaly -> hold and alert.
 SENSITIVE_PREFIXES = (
     "scripts/fork/",
     "scripts/check",
     "scripts/pre_push.py",
     "hermes_cli/update_contract_gate.py",
-    "tests/home_io_guard.py",
-    "tests/_fixtures/live_system_guard.py",
-    ".github/workflows/",
 )
+
+# CI config: never take upstream's changes automatically. The merge restores the
+# pre-merge .github tree, asserts no diff, and reports the deferred delta.
+PRESERVE_PREFIXES = (".github/",)
 
 # Default gate: the pinned gate script deployed beside this driver.
 DEFAULT_GATE_CMD = f"bash {Path(__file__).resolve().parent / 'gate.sh'}"
@@ -73,7 +81,15 @@ def now() -> str:
 
 def git(repo: Path, *args: str, check: bool = False, timeout: int = 120) -> subprocess.CompletedProcess:
     """Run git with hooks disabled: the gate command owns every check explicitly."""
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", str(Path.home())),
+        "LANG": "C",
+        "LC_ALL": "C",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
     return subprocess.run(
         ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
         capture_output=True, text=True, check=check, env=env, timeout=timeout,
@@ -96,6 +112,23 @@ def _ts(iso: object) -> float:
 def _semver(tag: str) -> tuple[int, int, int] | None:
     m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag)
     return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def _lines_apart(base: tuple[int, int, int], cand: tuple[int, int, int]) -> int:
+    """How many release lines (minor/major) separate *base* from *cand*."""
+    if cand[0] == base[0]:
+        return max(0, cand[1] - base[1])
+    if cand[0] == base[0] + 1 and cand[1] == 0:
+        return 1
+    return 99
+
+
+def _bump_kind(base: tuple[int, int, int] | None, cand: tuple[int, int, int]) -> str:
+    if base is None or cand[0] != base[0]:
+        return "major"
+    if cand[1] != base[1]:
+        return "minor"
+    return "patch"
 
 
 _ENTRY = re.compile(r"^### ", re.MULTILINE)
@@ -251,48 +284,102 @@ class Sync:
                 repeat_hours=REALERT_HOURS,
             )
 
-    def resolve_tag(self) -> tuple[str, str]:
-        """Return (status, tag): status is 'ok', 'wait' (healthy skip) or 'error'."""
-        if self.args.tag:
-            return "ok", self.args.tag
+    def _releases(self) -> list[dict] | None:
         try:
             proc = subprocess.run(
-                ["gh", "api", f"repos/{self.args.upstream}/releases/latest"],
+                ["gh", "api", f"repos/{self.args.upstream}/releases?per_page=50"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=60,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            self.log(f"gh api failed: {exc}")
-            return "error", ""
+            self.log(f"gh api releases failed: {exc}")
+            return None
         if proc.returncode != 0:
-            self.log(f"could not resolve latest release: {proc.stderr.strip()}")
-            return "error", ""
+            self.log(f"could not list releases: {proc.stderr.strip()}")
+            return None
         try:
-            rel = json.loads(proc.stdout)
+            data = json.loads(proc.stdout)
         except ValueError as exc:
-            self.log(f"releases/latest is not json: {exc}")
-            return "error", ""
-        tag = (rel.get("tag_name") or "").strip()
-        if not tag:
-            self.log("releases/latest has no tag_name")
-            return "error", ""
-        if rel.get("draft") or rel.get("prerelease"):
-            self.log(f"{tag}: draft/prerelease — waiting")
-            return "wait", tag
-        published = _ts(str(rel.get("published_at") or "").replace("+00:00", "Z"))
-        if self.args.min_age_hours > 0 and published:
-            age_h = (time.time() - published) / 3600
-            if age_h < self.args.min_age_hours:
-                self.log(f"{tag}: only {age_h:.1f}h old (< {self.args.min_age_hours:g}h soak) — waiting")
-                return "wait", tag
-        merged_versions = [
+            self.log(f"releases list is not json: {exc}")
+            return None
+        if not isinstance(data, list):
+            self.log("releases list is not a JSON array")
+            return None
+        return data
+
+    def _merged_max(self) -> tuple[int, int, int] | None:
+        versions = [
             v for r in self.state.get("tags", {}).values()
             if r.get("status") in ("merged", "landed") and (v := _semver(str(r.get("tag", ""))))
         ]
-        cand = _semver(tag)
-        if cand and merged_versions and cand <= max(merged_versions):
-            self.log(f"{tag}: not newer than the last merged release — waiting")
-            return "wait", tag
-        return "ok", tag
+        return max(versions) if versions else None
+
+    def resolve_tag(self) -> tuple[str, str]:
+        """Return (status, tag): status is 'ok', 'wait' (healthy skip) or 'error'.
+
+        Automatic eligibility: stable semver releases only (no draft/prerelease), newer
+        than the last merged/landed release, crossing at most one minor line per land.
+        Soak is counted later from the first sighting of the (tag, SHA) pair.
+        """
+        if self.args.tag:
+            return "ok", self.args.tag
+        rels = self._releases()
+        if rels is None:
+            return "error", ""
+        stable: list[tuple[tuple[int, int, int], str]] = []
+        releases_seen = self.state.setdefault("releases", {})
+        for rel in rels:
+            tag = str(rel.get("tag_name") or "").strip()
+            ver = _semver(tag)
+            if not tag or ver is None:
+                continue
+            if rel.get("draft") or rel.get("prerelease"):
+                continue
+            releases_seen.setdefault(tag, {}).setdefault("first_seen", now())
+            stable.append((ver, tag))
+        if not stable:
+            self.log("no stable semver release found")
+            return "wait", ""
+        stable.sort()
+        merged_max = self._merged_max()
+        if merged_max is None:
+            # First ever sync: take the newest stable release (soak still applies).
+            return "ok", stable[-1][1]
+        newer = [(v, t) for v, t in stable if v > merged_max]
+        if not newer:
+            self.log("no release newer than the last merged one — waiting")
+            return "wait", ""
+
+        def line_ok(ver: tuple[int, int, int]) -> bool:
+            return _lines_apart(merged_max, ver) <= 1
+
+        newest_v, newest_t = newer[-1]
+        if line_ok(newest_v):
+            cand_v, cand_t = newest_v, newest_t
+        else:
+            # Cross at most one minor line per land: pick the lowest eligible release.
+            eligible = [(v, t) for v, t in newer if line_ok(v)]
+            if not eligible:
+                self.notify(
+                    "line-jump", newest_t,
+                    f"upstream-sync: {newest_t} is more than one release line past {merged_max} — waiting for an intermediate release",
+                    repeat_hours=REALERT_HOURS,
+                )
+                return "wait", ""
+            cand_v, cand_t = eligible[0]
+
+        # Hotfix rule: wait for a newer release that was first seen within 72h, capped at
+        # 10 days since the candidate was first seen.
+        cand_seen = _ts(releases_seen.get(cand_t, {}).get("first_seen", now()))
+        cand_age_h = (time.time() - cand_seen) / 3600 if cand_seen else 0.0
+        for ver, tag in newer:
+            if ver <= cand_v:
+                continue
+            seen = _ts(releases_seen.get(tag, {}).get("first_seen", now()))
+            newer_age_h = (time.time() - seen) / 3600 if seen else 0.0
+            if newer_age_h < 72.0 and cand_age_h < MAX_WAIT_HOURS:
+                self.log(f"{cand_t}: newer {tag} sighted {newer_age_h:.1f}h ago (<72h) — waiting (cap {MAX_WAIT_HOURS / 24:.0f}d)")
+                return "wait", ""
+        return "ok", cand_t
 
     def ensure_tag(self, tag: str) -> bool:
         if git(self.repo, "rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}").returncode == 0:
@@ -321,6 +408,153 @@ class Sync:
                 return False
         return True
 
+    # -- safety latches / verification ----------------------------------
+    def _manifest_path(self) -> Path:
+        if self.args.manifest:
+            return Path(self.args.manifest).expanduser()
+        return Path(__file__).resolve().parent / "MANIFEST.sha256"
+
+    def _armed_path(self) -> Path:
+        if self.args.armed_file:
+            return Path(self.args.armed_file).expanduser()
+        return Path(__file__).resolve().parent / "ARMED"
+
+    def disarm(self, reason: str) -> None:
+        armed = self._armed_path()
+        try:
+            if armed.exists():
+                armed.unlink()
+        except OSError:
+            pass
+        self.log(f"DISARMED: {reason}")
+        self.notify(
+            "disarmed", reason,
+            f"upstream-sync: DISARMED ({reason}) — land mode falls back to report-only until re-armed",
+            repeat_hours=REALERT_HOURS,
+        )
+
+    def armed_state(self) -> tuple[bool, str]:
+        manifest = self._manifest_path()
+        armed = self._armed_path()
+        if not manifest.exists():
+            return False, "MANIFEST.sha256 missing"
+        if not armed.exists():
+            return False, "ARMED missing"
+        want = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        try:
+            got = armed.read_text(encoding="utf-8").strip()
+        except OSError:
+            return False, "ARMED unreadable"
+        if got != want:
+            self.disarm("ARMED does not match MANIFEST.sha256")
+            return False, "ARMED stale for this manifest"
+        return True, "armed"
+
+    def verify_first_parent(self, base: str, head: str, key: Path) -> str | None:
+        """The new first-parent commits must be signed by the bot key and descend from base."""
+        if git(self.repo, "merge-base", "--is-ancestor", base, head).returncode != 0:
+            return "base-ancestry"
+        pub = Path(str(key) + ".pub")
+        if not pub.exists():
+            return "signing-pub-missing"
+        tmpdir = Path(tempfile.mkdtemp(prefix="upsync-signers-"))
+        try:
+            allowed = tmpdir / "allowed_signers"
+            allowed.write_text(f"* {pub.read_text(encoding='utf-8').strip()}\n", encoding="utf-8")
+            revs = git(self.repo, "rev-list", "--first-parent", f"{base}..{head}").stdout.split()
+            if not revs:
+                return "no-commit"
+            for rev in revs:
+                proc = git(self.repo, "-c", f"gpg.ssh.allowedSignersFile={allowed}", "verify-commit", rev, timeout=60)
+                if proc.returncode != 0:
+                    self.log(f"verify-commit failed for {rev[:12]}: {proc.stderr.strip()}")
+                    return "unsigned-commit"
+            return None
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def github_verified(self, head: str) -> str | None:
+        """When origin is GitHub, confirm GitHub reports the pushed commit verified."""
+        m = re.search(r"github\.com[:/]([^/]+)/([^/.]+)", self.args.origin_url)
+        if not m:
+            return None  # local bare origin (tests/rehearsal)
+        repo = f"{m.group(1)}/{m.group(2)}"
+        try:
+            proc = subprocess.run(
+                ["gh", "api", f"repos/{repo}/commits/{head}", "--jq", ".commit.verification.verified"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.log(f"github verification unavailable: {exc}")
+            return "github-verify-unavailable"
+        if proc.returncode != 0:
+            self.log(f"github verification failed: {proc.stderr.strip()}")
+            return "github-verify-unavailable"
+        if proc.stdout.strip().lower() != "true":
+            return "github-unverified"
+        return None
+
+    def preserve_paths(self, base: str, tag: str) -> list[str]:
+        proc = git(self.repo, "diff", "--name-only", base, tag, "--", *PRESERVE_PREFIXES, timeout=120)
+        return sorted(path for path in proc.stdout.splitlines() if path.strip())
+
+    def restore_from_base(self, base: str, paths: list[str]) -> bool:
+        for path in paths:
+            if git(self.repo, "cat-file", "-e", f"{base}:{path}").returncode == 0:
+                proc = git(self.repo, "checkout", base, "--", path)
+            else:
+                proc = git(self.repo, "rm", "-f", "-q", "--ignore-unmatch", "--", path)
+            if proc.returncode != 0:
+                self.log(f"restore {path} from {base[:12]} failed: {proc.stderr.strip()}")
+                return False
+            git(self.repo, "add", "--", path)
+        return True
+
+    def gate_env(self, base: str, tag: str) -> tuple[dict[str, str], Path]:
+        tmp = Path(tempfile.mkdtemp(prefix="upsync-gate-"))
+        xdg = tmp / "xdg"
+        for sub in ("config", "cache", "data", "state"):
+            (xdg / sub).mkdir(parents=True, exist_ok=True)
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(tmp),
+            "HERMES_HOME": str(tmp / "hermes"),
+            "XDG_CONFIG_HOME": str(xdg / "config"),
+            "XDG_CACHE_HOME": str(xdg / "cache"),
+            "XDG_DATA_HOME": str(xdg / "data"),
+            "XDG_STATE_HOME": str(xdg / "state"),
+            "LANG": "C",
+            "LC_ALL": "C",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "UPSTREAM_SYNC_FOREMAN_PLUGIN": str(Path(os.environ.get("HOME", str(Path.home()))) / ".hermes" / "plugins" / "foreman"),
+            "UPSTREAM_SYNC_GATE_BASE": base,
+            "UPSTREAM_SYNC_GATE_BRANCH": self.args.branch,
+            "UPSTREAM_SYNC_GATE_TAG": tag,
+        }
+        return env, tmp
+
+    def run_gate(self, gate_cmd: str, env: dict[str, str], timeout: int) -> tuple[int, str, str, bool]:
+        """Run the gate in its own process group so a timeout kills every child."""
+        proc = subprocess.Popen(
+            shlex.split(gate_cmd), cwd=self.repo, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+            start_new_session=True,
+        )
+        try:
+            out, err = proc.communicate(timeout=timeout)
+            return proc.returncode, out, err, False
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, 15)
+                time.sleep(2)
+                os.killpg(proc.pid, 9)
+            except OSError:
+                pass
+            out, err = proc.communicate()
+            return 124, out or "", err or "", True
+
     # -- classification --------------------------------------------------
     def classify(self, base: str, tag: str) -> tuple[int, list[str]] | None:
         proc = git(self.repo, "merge-tree", "--write-tree", "--name-only", "--no-messages", base, tag, timeout=300)
@@ -331,7 +565,8 @@ class Sync:
             return None
         lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
         conflicts = lines[1:] if len(lines) > 1 else []
-        tier = 1 if conflicts and all(path in RESOLVERS for path in conflicts) else 2
+        deterministic = all(path in RESOLVERS or path.startswith(PRESERVE_PREFIXES) for path in conflicts)
+        tier = 1 if conflicts and deterministic else 2
         return tier, conflicts
 
     def sensitive_diff(self, base: str, tag: str) -> list[str]:
@@ -383,22 +618,42 @@ class Sync:
             "-c", f"user.name={COMMIT_NAME}", "-c", f"user.email={COMMIT_EMAIL}",
         ]
 
-    def _merge_and_commit(self, tag: str, key: Path) -> str | None:
-        """Merge ``tag`` into the staging checkout and commit signed; None on success, error kind otherwise."""
+    def _merge_and_commit(self, tag: str, key: Path, base: str) -> str | None:
+        """Merge ``tag`` into staging, resolve deterministic conflicts/preserve .github, commit signed.
+
+        Returns None on success, an error kind otherwise. Sets ``self._deferred_github``.
+        """
         ident = self._ident_args(key)
+        self._deferred_github: list[str] = self.preserve_paths(base, tag)
         proc = git(self.repo, *ident, "merge", "--no-ff", "--no-commit", f"refs/tags/{tag}", timeout=600)
         if proc.returncode != 0:
             unmerged = git(self.repo, "diff", "--name-only", "--diff-filter=U").stdout.split()
-            if not unmerged or not all(path in RESOLVERS for path in unmerged):
+            deterministic = all(path in RESOLVERS or path.startswith(PRESERVE_PREFIXES) for path in unmerged)
+            if not unmerged or not deterministic:
                 git(self.repo, "merge", "--abort")
                 self.log(f"merge {tag} failed: {proc.stdout.strip()} {proc.stderr.strip()} unmerged={unmerged}")
                 return "merge-failed"
             for path in unmerged:
-                if not resolve_conflict(self.repo, path):
+                if path in RESOLVERS:
+                    ok = resolve_conflict(self.repo, path)
+                else:
+                    self._deferred_github = sorted(set(self._deferred_github) | {path})
+                    ok = self.restore_from_base(base, [path])
+                if not ok:
                     git(self.repo, "merge", "--abort")
-                    self.log(f"resolver failed for {path} in {tag}")
+                    self.log(f"deterministic resolution failed for {path} in {tag}")
                     return "resolve-failed"
                 git(self.repo, "add", "--", path)
+        if self._deferred_github:
+            if not self.restore_from_base(base, self._deferred_github):
+                git(self.repo, "merge", "--abort")
+                return "preserve-failed"
+        # Policy assertion: the merged tree carries the pre-merge .github tree exactly.
+        chk = git(self.repo, "diff", "--cached", "--quiet", base, "--", *PRESERVE_PREFIXES)
+        if chk.returncode != 0:
+            git(self.repo, "merge", "--abort")
+            self.log(f"preserve assertion failed: .github differs from {base[:12]} for {tag}")
+            return "preserve-failed"
         proc = git(self.repo, *ident, "commit", "--no-edit", "-m", f"merge upstream release {tag}", timeout=600)
         if proc.returncode != 0:
             git(self.repo, "merge", "--abort")
@@ -406,8 +661,13 @@ class Sync:
             return "commit-failed"
         return None
 
-    def land(self, tag: str, base: str) -> str:
-        """Merge commit, gate, push (retrying a lost race up to PUSH_ATTEMPTS times).
+    def _gate_triple(self, tag_sha: str, base: str) -> str:
+        manifest = self._manifest_path()
+        mh = hashlib.sha256(manifest.read_bytes()).hexdigest()[:12] if manifest.exists() else "no-manifest"
+        return f"{tag_sha[:12]}:{base[:12]}:{mh}"
+
+    def land(self, tag: str, base: str, tag_sha: str) -> str:
+        """Merge commit, verify, gate, push (retrying a lost race up to PUSH_ATTEMPTS times).
 
         Returns 'landed' or an error kind.
         """
@@ -417,32 +677,54 @@ class Sync:
             return "signing-key"
         gate_cmd = self.args.gate_cmd or os.environ.get("UPSTREAM_SYNC_GATE_CMD", "") or DEFAULT_GATE_CMD
         target_ref = self._target_ref()
+        timeout = int(self.args.gate_timeout)
         cur_base = base
         for attempt in range(1, PUSH_ATTEMPTS + 1):
-            err = self._merge_and_commit(tag, key)
+            err = self._merge_and_commit(tag, key, cur_base)
             if err:
                 return err
-            env = dict(
-                os.environ,
-                UPSTREAM_SYNC_GATE_BASE=cur_base,
-                UPSTREAM_SYNC_GATE_BRANCH=self.args.branch,
-                UPSTREAM_SYNC_GATE_TAG=tag,
-            )
-            # --gate-cmd is an operator-configured command line; split it, never hand it to a shell.
-            proc = subprocess.run(shlex.split(gate_cmd), cwd=self.repo, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=3600)
-            if proc.returncode != 0:
+            head = git(self.repo, "rev-parse", "HEAD").stdout.strip()
+            if git(self.repo, "merge-base", "--is-ancestor", tag_sha, head).returncode != 0:
                 git(self.repo, "reset", "--hard", "-q", f"origin/{self.args.branch}")
-                self.log(f"gate failed for {tag}: {proc.stdout[-2000:]} {proc.stderr[-2000:]}")
+                self.log(f"merge result does not contain tag sha {tag_sha[:12]}")
+                return "tag-not-ancestor"
+            verr = self.verify_first_parent(cur_base, head, key)
+            if verr:
+                git(self.repo, "reset", "--hard", "-q", f"origin/{self.args.branch}")
+                self.disarm(f"unsigned first-parent commit on {target_ref} ({verr})")
+                return "unsigned-commit"
+            triple = self._gate_triple(tag_sha, cur_base)
+            failures = self.state.setdefault("gate_failures", {})
+            if int(failures.get(triple, 0)) >= MAX_GATE_ATTEMPTS_PER_TRIPLE:
+                git(self.repo, "reset", "--hard", "-q", f"origin/{self.args.branch}")
+                self.log(f"gate cache: {triple} already failed {failures[triple]} times; not retrying until main/manifest/tag changes")
+                return "gate-blocked"
+            env, tmp = self.gate_env(cur_base, tag)
+            try:
+                rc, out, errout, timed = self.run_gate(gate_cmd, env, timeout)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            if timed or rc != 0:
+                git(self.repo, "reset", "--hard", "-q", f"origin/{self.args.branch}")
+                if timed:
+                    self.log(f"gate timed out after {timeout}s for {tag}")
+                    return "gate-timeout"
+                failures[triple] = int(failures.get(triple, 0)) + 1
+                self.log(f"gate failed for {tag} (triple {triple}, attempt {failures[triple]}): {out[-2000:]} {errout[-2000:]}")
                 return "gate-failed"
+            failures.pop(triple, None)
             proc = git(self.repo, "push", "origin", f"HEAD:{target_ref}", timeout=900)
             if proc.returncode == 0:
-                head = git(self.repo, "rev-parse", "HEAD").stdout.strip()
                 remote = git(self.repo, "ls-remote", "origin", target_ref, timeout=120).stdout.split()
-                if remote and remote[0] == head:
-                    self.log(f"landed {tag} at {head[:12]} -> {target_ref} (attempt {attempt})")
-                    return "landed"
-                self.log(f"push verify failed: HEAD={head} remote={remote[:1]} ref={target_ref}")
-                return "push-verify"
+                if not remote or remote[0] != head:
+                    self.disarm(f"post-push verification failed: HEAD={head[:12]} remote={remote[:1]}")
+                    return "push-verify"
+                ghv = self.github_verified(head)
+                if ghv:
+                    self.disarm(f"post-push verification failed: {ghv}")
+                    return "push-verify"
+                self.log(f"landed {tag} at {head[:12]} -> {target_ref} (attempt {attempt})")
+                return "landed"
             detail = proc.stderr.strip()
             raced = any(s in detail.lower() for s in ("non-fast-forward", "fetch first", "rejected", "failed to push"))
             if raced and attempt < PUSH_ATTEMPTS:
@@ -488,6 +770,17 @@ class Sync:
         return 0
 
     def _run(self) -> int:
+        # ARMED latch: land mode only runs when ARMED matches the deployed MANIFEST.sha256.
+        if self.args.mode == "land" and not self._is_rehearsal():
+            ok, why = self.armed_state()
+            if not ok:
+                self.args.mode = "report"
+                if why != "ARMED stale for this manifest":  # stale path alerts inside disarm()
+                    self.notify(
+                        "unarmed", why,
+                        f"upstream-sync: land mode is disarmed ({why}) — running report-only; re-arm with scripts/fork/upstream_sync/arm.sh",
+                        repeat_hours=REALERT_HOURS,
+                    )
         last_ok = self.state.get("last_success")
         if last_ok and time.time() - _ts(str(last_ok)) > WATCHDOG_HOURS * 3600:
             self.notify(
@@ -516,14 +809,59 @@ class Sync:
         record = self.state["tags"].setdefault(tag, {})
         prior_sha = record.get("sha")
         if prior_sha and prior_sha != sha:
-            self.log(f"{tag}: tag moved {prior_sha[:12]} -> {sha[:12]}; refusing to continue")
-            return self._error("tag-moved", tag)
+            if record.get("status") in ("landed", "merged"):
+                self.disarm(f"tag {tag} moved after landing ({prior_sha[:12]} -> {sha[:12]})")
+                return self._error("tag-moved", tag)
+            self.log(f"{tag}: tag moved {prior_sha[:12]} -> {sha[:12]} during soak; restarting the soak clock")
+            record.clear()
+            record.update({"tag": tag, "sha": sha, "first_seen": now(), "status": "soaking"})
+            self.notify(
+                f"tagmoved:{tag}", sha[:12],
+                f"upstream-sync: {tag} tag moved to {sha[:12]} during soak — clock restarted",
+                repeat_hours=REALERT_HOURS,
+            )
+            self.mark_success()
+            return 0
         record.update({"sha": sha, "tag": tag})
+
+        prev_tip = self.state.get("last_origin_tip")
+        if prev_tip and prev_tip != base:
+            if git(self.repo, "merge-base", "--is-ancestor", prev_tip, base).returncode != 0:
+                self.disarm("origin history rewritten")
+                return self._error("origin-rewritten", tag)
+        self.state["last_origin_tip"] = base
+
         if git(self.repo, "merge-base", "--is-ancestor", sha, base).returncode == 0:
             record.update({"status": "merged", "updated": now()})
             self.log(f"{tag} already merged in origin/{self.args.branch}")
             self.mark_success()
             return 0
+
+        # Soak from the first sighting of this (tag, SHA) pair: 72h patch, 7d minor, 14d major.
+        record.setdefault("first_seen", now())
+        if not self.args.tag and not self._is_rehearsal():
+            merged_max = self._merged_max()
+            ver = _semver(tag)
+            bump = _bump_kind(merged_max, ver) if ver else "major"
+            if self.args.min_age_hours is not None:
+                soak_hours = float(self.args.min_age_hours)
+            else:
+                soak_hours = SOAK_HOURS_BY_BUMP[bump]
+            age_h = (time.time() - _ts(str(record["first_seen"]))) / 3600
+            if age_h < soak_hours:
+                record.update({"status": "soaking", "soak_hours": soak_hours, "bump": bump, "updated": now()})
+                self.log(f"{tag}: soaked {age_h:.1f}h of {soak_hours:g}h ({bump}) — waiting")
+                self.mark_success()
+                return 0
+
+        if self.args.mode == "land" and not self._is_rehearsal() and not self.args.tag:
+            last_land = self.state.get("last_land") or {}
+            if last_land.get("at"):
+                gap_h = (time.time() - _ts(str(last_land["at"]))) / 3600
+                if gap_h < LAND_GAP_HOURS:
+                    self.log(f"{tag}: last land {gap_h:.1f}h ago (< {LAND_GAP_HOURS:g}h gap) — waiting")
+                    self.mark_success()
+                    return 0
 
         if not self.clean_staging():
             return self._error("staging-prep", tag)
@@ -534,11 +872,12 @@ class Sync:
         sensitive = self.sensitive_diff(base, sha) if (not self._is_rehearsal() and not self.args.allow_sensitive) else []
         if sensitive and tier < 2:
             tier = 2
-        status = "clean" if tier == 0 else "handoff"
+        preserved = self.preserve_paths(base, sha)
+        status = "clean" if tier == 0 else ("clean" if tier == 1 else "handoff")
         first_sighting = record.get("status") != status or record.get("sha") != sha
         record.update({
             "status": status, "tier": tier, "conflicts": conflicts, "sensitive": sensitive,
-            "base": base, "updated": now(), "mode": self.args.mode,
+            "deferred_github": preserved, "base": base, "updated": now(), "mode": self.args.mode,
         })
 
         if tier == 2:
@@ -562,20 +901,27 @@ class Sync:
             return 0
 
         if self.args.mode == "land":
-            outcome = self.land(tag, base)
+            outcome = self.land(tag, base, sha)
             if outcome == "landed":
-                record.update({"status": "landed", "updated": now()})
+                head = git(self.repo, "rev-parse", "HEAD").stdout.strip()
+                deferred = list(getattr(self, "_deferred_github", []) or preserved)
+                record.update({"status": "landed", "updated": now(), "landed_sha": head, "deferred_github": deferred})
+                self.state["last_land"] = {"tag": tag, "sha": head, "at": now()}
                 self.state["notified"].pop(f"tag:{tag}", None)
-                self.notify(f"tag:{tag}", "landed",
-                            f"upstream-sync: merged {tag} ({sha[:11]}) into {self._target_ref()} and pushed")
+                extra = f"; preserved .github ({len(deferred)} path(s) deferred)" if deferred else ""
+                self.notify(
+                    f"tag:{tag}", "landed",
+                    f"upstream-sync: merged {tag} ({sha[:11]}) into {self._target_ref()} and pushed{extra}",
+                )
                 self.mark_success()
                 return 0
             record["last_error"] = outcome
             return self._error(outcome, tag)
 
+        deferred_note = f" (preserves fork .github: {len(preserved)} deferred path(s))" if preserved else ""
         self.notify(
             f"tag:{tag}", "clean",
-            f"upstream-sync: {tag} is a clean merge into {self.args.branch} — ready to land (report-only; run --mode land with a gate)",
+            f"upstream-sync: {tag} is a clean merge into {self.args.branch} — ready to land (report-only; run --mode land with a gate){deferred_note}",
             repeat_hours=REALERT_HOURS,
         )
         if first_sighting:
@@ -596,12 +942,19 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--branch", default="main")
     parser.add_argument("--target-ref", default="", help="Ref to push in land mode (default refs/heads/<branch>; any other ref is a rehearsal).")
     parser.add_argument("--allow-sensitive", action="store_true", help="Ignore SENSITIVE_PREFIXES (rehearsals only).")
+    env_min_age = os.environ.get("UPSTREAM_SYNC_MIN_AGE_HOURS")
     parser.add_argument("--min-age-hours", type=float,
-                        default=float(os.environ.get("UPSTREAM_SYNC_MIN_AGE_HOURS", DEFAULT_MIN_AGE_HOURS)),
-                        help="Only act on a release published at least this many hours ago (0 disables the soak).")
+                        default=float(env_min_age) if env_min_age else None,
+                        help="Override the soak hours (0 disables it); default is 72h patch / 7d minor / 14d major from first sighting.")
     parser.add_argument("--tag", default="", help="Override the releases/latest lookup (tests, re-runs).")
     parser.add_argument("--signing-key", default=os.environ.get("UPSTREAM_SYNC_SIGNING_KEY", str(DEFAULT_SIGNING_KEY)))
     parser.add_argument("--gate-cmd", default="", help="Shell command run in the staging tree; exit 0 = green.")
+    parser.add_argument("--gate-timeout", type=int,
+                        default=int(os.environ.get("UPSTREAM_SYNC_GATE_TIMEOUT", str(GATE_TIMEOUT_SECONDS))))
+    parser.add_argument("--manifest", default=os.environ.get("UPSTREAM_SYNC_MANIFEST", ""),
+                        help="Pinned MANIFEST.sha256 checked by the ARMED latch (default: beside this script).")
+    parser.add_argument("--armed-file", default=os.environ.get("UPSTREAM_SYNC_ARMED_FILE", ""),
+                        help="ARMED latch file containing sha256(MANIFEST.sha256) (default: beside this script).")
     return parser.parse_args(argv)
 
 
