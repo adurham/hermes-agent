@@ -19,6 +19,24 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-16 — the sealed-payload manifest probe tolerates the real-home guard
+
+- **Symptom**: the MacBook's update to `70bdd1fc9db` rolled back at the fork contract gate:
+  `tests/plugins/web/test_claude_code_web_provider.py` had 13 of 23 tests fail in ~1.75s with
+  `TEST BUG: file I/O against the REAL hermes home: /Users/adam.durham/.hermes/manifest.json`.
+  The same commit passes on a checkout outside `~/.hermes`, so the update banner stayed up.
+- **Cause**: the live-system guard checks every spawned command with
+  `gateway_spawn_intent_subcommand` → `cli_launcher_names()` → `own_cli_command_name` →
+  `pm.environments._payload_manifest`, which probes `root.parent/manifest.json`. On the Mac the
+  checkout is `~/.hermes/hermes-agent`, so that probe reads the real hermes home and
+  `tests/home_io_guard.py` refuses it. `_payload_manifest` already promises that an unreadable
+  manifest reads as "not a payload, never an error" but only caught `OSError`/`ValueError`.
+- **Fix**: `_payload_manifest` also treats the guard's `AssertionError` as an unreadable manifest.
+- **Evidence**: `tests/hermes_cli/test_payload_manifest_guard.py`; on the Mac, the same
+  `~/.hermes`-hosted checkout that failed 13 tests passes 23/23 after the change.
+- **Still not true**: the guard still logs nothing — a test in a `~/.hermes` checkout silently
+  falls back to the default `hermes` launcher name instead of resolving a channel manifest.
+
 ### 2026-12-16 — a `done` close that admits open work is refused and handed back
 
 - **Symptom**: desktop chat (`deepseek-v4.1-flash:1214`, session `local-c287f0fc22fd7160fe33be21c79557e1bc03d5cd42b520e4f5a4d8628cadca72`, 2026-12-16

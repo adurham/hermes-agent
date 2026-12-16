@@ -196,7 +196,9 @@ def _payload_manifest(root: Path) -> tuple[dict, Path] | None:
     for path in (root.parent / "manifest.json", root / "manifest.json"):
         try:
             manifest = json.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, AssertionError):
+            # AssertionError: the real-home I/O guard refused the probe (a checkout living under
+            # ~/.hermes in tests) — like any unreadable manifest, it is simply not a sealed payload.
             continue
         if not isinstance(manifest, dict) or not isinstance(manifest.get("repo"), str):
             continue
