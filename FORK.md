@@ -1,10 +1,10 @@
 # This tree
 
-Hermes Agent **v1.0.4** (upstream `3158e0779ad`, merged from `v1.0.3`) plus a small, audited surface
+Hermes Agent **v1.0.5** (upstream `e84079c3952`, merged from `v1.0.4`) plus a small, audited surface
 of local changes. Every local change was re-applied onto the pure tag from the previous fork, one unit per
 commit, with its tests; nothing was carried over merely because it existed.
 
-- **Upstream**: `NousResearch/hermes-agent` at `v1.0.4` (`3158e0779ad`). `git log v1.0.4..main` is the local surface.
+- **Upstream**: `NousResearch/hermes-agent` at `v1.0.5` (`e84079c3952`). `git log v1.0.5..main` is the local surface.
 - **Previous fork**: `git tag pre-v1.0-main` (`734e764abad`). It is an ancestor of `main` via
   `git merge -s ours`, so `hermes update` fast-forwards and future upstream merges get `v1.0.0` as
   their merge base. The tag exists for rollback and for `git log v1.0.0..pre-v1.0-main`, which is
@@ -18,6 +18,44 @@ commit, with its tests; nothing was carried over merely because it existed.
 
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
+
+### 2026-12-16 — synced fork onto upstream v1.0.5
+
+- **Symptom**: the fork was on v1.0.4 (`3158e0779ad`); upstream `v1.0.5` (`e84079c3952`, 1,498 commits,
+  1,694 files) was out and the sync job was paused. `git merge-tree` predicted 7 conflicted files.
+- **Cause**: overlap on the fork's own surface. Upstream changed the account-usage fetcher signature
+  (`_UsageFetcher` now takes a `_UsageAttempt`), added a settings row beside the fork's `newTabTarget`,
+  restructured the statusbar model-catalog cache read the fork gates by provider, and — the hard part —
+  added `use-reader-hold.ts` (`ReaderHold`, `hold.active`) to the same thread-scroll files where the
+  fork carries `followArmedRef` (commit `6c93c217ace`). Both models track reader intent, but upstream's
+  `hold` is position/clearance-driven and the fork's armed flag survives an unpinnable frame.
+- **Fix** (merge commit `merge upstream release v1.0.5`, seven conflict files):
+  - `agent/account_usage.py`: the fork's `_fetch_google_ai_ultra_account_usage` takes the v1.0.5 third
+    parameter and still calls the fork-only `agent.account_usage_google` (it does not bind an attempt:
+    `destination_bound()` does not cover `google-ai-ultra`; the explicit credential is all it reads).
+  - `settings-manifest.ts`: kept both rows, fork `newTabTarget` then upstream `edgeHoverReveal`.
+  - `use-statusbar-items.tsx`: took upstream's `focusedCatalogKey` / `tileOwnerRoute` cache read; the
+    fork's `allowNousAccountFallback` (Nous or unset provider only) stays and gates the gauge.
+    `use-statusbar-items.test.tsx`: kept the fork's non-Nous-provider test alongside upstream's.
+  - `list-session-scroll.test.tsx`: kept the fork's "re-pins a live turn that one unpinnable frame left
+    above the tail" test and upstream's new `it.each([5, 900])` reader-hold test.
+  - `use-thread-resize-pin.ts` / `list.tsx`: keep upstream's `hold` and the fork's `followArmedRef`
+    together — `pinnedByPosition` (upstream) and the new `pinnedByFollow` (fork) both require
+    `!hold.active` so upstream's composer/reading hold is never overridden; the fork's armed flag still
+    re-pins after an unpinnable frame. `layoutRounding` accepts a 2px drop (upstream 1px): the fork's
+    restore writes the exact bottom while the library targets 1px above it. `releaseParkedRestore`
+    calls `hold.set(false)` before the bottom snap (an offset restore had set hold, and upstream's
+    `scrollToBottomUnlessSelecting` refuses while holding — the "unreachable restore" tests were landing
+    at 0). Extracted `followResizeShouldPinBottom` so `onResize` stays inside the CC 20 cap (was 25).
+- **Evidence**: `tests/agent/test_account_usage.py` + `test_account_usage_google.py` 39 passed;
+  desktop `assistant-ui/thread` 93 files / 562 tests passed (incl. `list-session-scroll.test.tsx` 45),
+  statusbar + scroll tests 77 passed, settings-manifest tests 6 files / 83 passed; renderer and electron
+  `tsc --noEmit` clean; `scripts/check --only health` 0 blocking vs `d2a91e4877b`; contract gate
+  `run_contract_gate('.')` → `(True, '16 path(s) green', '')`.
+- **Still not true**: the `layoutRounding` 2px window is fork-local and wider than upstream's 1px; the
+  fork's Google usage fetcher does not participate in upstream's pool-attempt binding (no
+  `destination_bound` route for `google-ai-ultra`); live gateway/desktop-serve and the MacBook app keep
+  running pre-merge code until `hermes update` (and the MacBook rebuild) complete.
 
 ### 2026-12-16 — upstream releases sync through a staging clone, not the live checkout
 
