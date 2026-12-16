@@ -6,9 +6,13 @@ merge before anything touches `main`.
 
 - **Tier 0 — clean merge.** `--mode report` (the default) announces once that the tag is ready to
   land. `--mode land` makes a signed merge commit, runs the gate command
-  (`--gate-cmd` / `UPSTREAM_SYNC_GATE_CMD`), pushes `main` and verifies the remote moved.
-- **Tier 1 — deterministic resolvers.** Reserved: `RESOLVERS` in the script maps a conflicted path
-  to a resolver. Empty until a policy is proven; any path outside it makes the run Tier 2.
+  (`--gate-cmd`, else `UPSTREAM_SYNC_GATE_CMD`, else the built-in contract gate
+  `run_contract_gate('.')`), pushes `main` and verifies the remote moved. It signs with
+  `--signing-key` (default the workstation ed25519 key, path directly, no ssh-agent needed) and
+  resolves Tier 1 conflicts itself before committing.
+- **Tier 1 — deterministic resolvers.** `RESOLVERS` maps a conflicted path to a resolver; today
+  `FORK.md` -> `fork_log` (union both sides' dated `### ` entries, newest first). Any path outside it
+  makes the run Tier 2.
 - **Tier 2 — anything else.** The staging tree stays clean, a handoff file is written under
   `<state-dir>/handoff/<tag>.md` (state dir defaults to `~/.hermes/cache/upstream_sync`) and the
   handoff is announced once.

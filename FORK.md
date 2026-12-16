@@ -82,9 +82,10 @@ what is still not true.
   then silent, conflict writes the handoff, leaves staging clean and repeats silently, an already
   merged tag is silent, `--mode land` without a gate is refused once. The live run against v1.0.5
   classified Tier 2 and named the 7 conflict files.
-- **Still not true**: report-only — no release auto-lands yet; Tier 1 resolvers are empty; land
-  mode has no gate command or deploy-key credential wired; `FORK.md` still conflicts at its top
-  anchor (per-entry files not done); the old `upstream-release-merge` job is paused, not removed.
+- **Still not true**: the first auto-land run has not happened yet; Tier 1 only covers `FORK.md`
+  (per-entry files not done, so other lanes still hit the top-anchor conflict); land mode defaults
+  its gate to `run_contract_gate('.')` in the staging clone and pushes with the workflow-scoped
+  `GITHUB_TOKEN` helper, not a deploy key; the old `upstream-release-merge` job was removed.
 
 ### 2026-12-16 — managed-scope follow-ups: strict mode is launch-only, the ACP warm-up honours plugin policy, the gate covers every capability
 

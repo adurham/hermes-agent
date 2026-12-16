@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -38,9 +39,15 @@ DEFAULT_ORIGIN_URL = "https://github.com/adurham/hermes-agent.git"
 COMMIT_NAME = "Adam Durham"
 COMMIT_EMAIL = "amdnative@gmail.com"
 
-# path -> resolver name. Empty until a conflict policy is proven; any conflict
-# not listed here makes the run Tier 2 (handoff).
-RESOLVERS: dict[str, str] = {}
+# path -> resolver name. A conflict in a listed path is Tier 1: the land path
+# resolves it deterministically. Any other conflict makes the run Tier 2 (handoff).
+RESOLVERS: dict[str, str] = {"FORK.md": "fork_log"}
+
+# Default gate for land mode: the fork's post-pull contract gate on the merged tree.
+DEFAULT_GATE_CMD = (
+    "scripts/hermes-python -c 'from hermes_cli.update_contract_gate import run_contract_gate; "
+    "ok, msg, _ = run_contract_gate(\".\"); print(msg); raise SystemExit(0 if ok else 1)'"
+)
 
 
 def now() -> str:
@@ -56,6 +63,48 @@ def git(repo: Path, *args: str, check: bool = False, timeout: int = 120) -> subp
 
 def upstream_url(upstream: str) -> str:
     return f"https://github.com/{upstream}.git"
+
+
+_ENTRY = re.compile(r"^### ", re.MULTILINE)
+_DATE = re.compile(r"^### (\d{4}-\d{2}-\d{2})", re.MULTILINE)
+
+
+def _entries(block: str) -> dict[str, str]:
+    """Map heading-line -> entry text for every `### ` block in *block*."""
+    starts = [m.start() for m in _ENTRY.finditer(block)]
+    out: dict[str, str] = {}
+    for i, start in enumerate(starts):
+        end = starts[i + 1] if i + 1 < len(starts) else len(block)
+        text = block[start:end]
+        out[text.splitlines()[0].strip()] = text
+    return out
+
+
+def resolve_fork_log(text: str) -> str:
+    """Resolve FORK.md conflict hunks by unioning both sides' dated `### ` entries, newest first."""
+    hunk = re.compile(r"<<<<<<< [^\n]*\n(.*?)=======\n(.*?)>>>>>>> [^\n]*\n", re.DOTALL)
+    while True:
+        m = hunk.search(text)
+        if not m:
+            return text
+        ours, theirs = m.group(1), m.group(2)
+        merged = dict(_entries(theirs))
+        merged.update(_entries(ours))
+        starts = [x.start() for x in _ENTRY.finditer(ours)]
+        prefix = ours[: starts[0]] if starts else ours
+        rest = ours[starts[-1] + len(ours[starts[-1]:]):] if starts else ""
+        ordered = sorted(merged.items(), key=lambda kv: (_DATE.match(kv[1]).group(1) if _DATE.match(kv[1]) else ""), reverse=True)
+        body = "".join(v if v.endswith("\n") else v + "\n" for _, v in ordered)
+        text = text[: m.start()] + prefix + body + rest + text[m.end():]
+
+
+def resolve_conflict(repo: Path, path: str) -> bool:
+    name = RESOLVERS.get(path)
+    if name == "fork_log":
+        file = repo / path
+        file.write_text(resolve_fork_log(file.read_text(encoding="utf-8")), encoding="utf-8")
+        return "<<<<<<<" not in file.read_text(encoding="utf-8")
+    return False
 
 
 class Sync:
@@ -217,20 +266,29 @@ class Sync:
         if not key.exists():
             self.log(f"signing key missing: {key}")
             return "signing-key"
-        gate_cmd = self.args.gate_cmd or os.environ.get("UPSTREAM_SYNC_GATE_CMD", "")
-        if not gate_cmd:
-            self.log("land mode refused: no gate command (--gate-cmd / UPSTREAM_SYNC_GATE_CMD)")
-            return "no-gate"
-        merge_cmd = [
+        gate_cmd = self.args.gate_cmd or os.environ.get("UPSTREAM_SYNC_GATE_CMD", "") or DEFAULT_GATE_CMD
+        ident = [
             "-c", "commit.gpgsign=true", "-c", "gpg.format=ssh", "-c", f"user.signingkey={key}",
             "-c", f"user.name={COMMIT_NAME}", "-c", f"user.email={COMMIT_EMAIL}",
-            "merge", "--no-ff", "--no-edit", "-m", f"merge upstream release {tag}", f"refs/tags/{tag}",
         ]
-        proc = git(self.repo, *merge_cmd, timeout=600)
+        proc = git(self.repo, *ident, "merge", "--no-ff", "--no-commit", f"refs/tags/{tag}", timeout=600)
+        if proc.returncode != 0:
+            unmerged = git(self.repo, "diff", "--name-only", "--diff-filter=U").stdout.split()
+            if not unmerged or not all(path in RESOLVERS for path in unmerged):
+                git(self.repo, "merge", "--abort")
+                self.log(f"merge {tag} failed: {proc.stdout.strip()} {proc.stderr.strip()} unmerged={unmerged}")
+                return "merge-failed"
+            for path in unmerged:
+                if not resolve_conflict(self.repo, path):
+                    git(self.repo, "merge", "--abort")
+                    self.log(f"resolver failed for {path} in {tag}")
+                    return "resolve-failed"
+                git(self.repo, "add", "--", path)
+        proc = git(self.repo, *ident, "commit", "--no-edit", "-m", f"merge upstream release {tag}", timeout=600)
         if proc.returncode != 0:
             git(self.repo, "merge", "--abort")
-            self.log(f"merge {tag} failed: {proc.stdout.strip()} {proc.stderr.strip()}")
-            return "merge-failed"
+            self.log(f"merge commit failed for {tag}: {proc.stdout.strip()} {proc.stderr.strip()}")
+            return "commit-failed"
         # --gate-cmd is an operator-configured command line; split it, never hand it to a shell.
         proc = subprocess.run(shlex.split(gate_cmd), cwd=self.repo, capture_output=True, text=True, encoding="utf-8",
                               errors="replace", check=False, timeout=3600)
