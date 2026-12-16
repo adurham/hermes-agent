@@ -7,6 +7,8 @@ from pathlib import Path
 
 from hermes_cli import managed_scope
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
 # Every managed behaviour a deployment launcher may depend on. Names are append-only.
 EXPECTED = {
     "strict-mode",
@@ -19,6 +21,7 @@ EXPECTED = {
     "plugins-toolsets-opt-in",
     "dashboard-plugin-api-honors-plugin-policy",
     "strict-mode-launch-only",
+    "web-provider-claude-code",
 }
 
 
@@ -57,3 +60,7 @@ def test_declared_entry_points_exist():
     # test_managed_strict_launch_only.py, which is in the contract gate.
     from hermes_constants import is_launch_only_env_key
     assert is_launch_only_env_key(managed_scope.STRICT_ENV)
+    # web-provider-claude-code: polaris pins web.*backend to claude-code, which only this bundled plugin
+    # serves. The provider's behaviour is pinned by tests/plugins/web/test_claude_code_web_provider.py
+    # (in the contract gate); here the declaration must not outlive the plugin manifest behind it.
+    assert (_REPO_ROOT / "plugins" / "web" / "claude_code" / "plugin.yaml").is_file()

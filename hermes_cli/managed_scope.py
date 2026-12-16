@@ -59,6 +59,7 @@ MANAGED_SCOPE_CAPABILITIES = (
     "plugins-toolsets-opt-in",  # plugins.toolsets_opt_in
     "dashboard-plugin-api-honors-plugin-policy",  # dashboard plugin API/assets: allow_user_dir, disabled globs
     "strict-mode-launch-only",  # HERMES_MANAGED_STRICT is launch-only: no .env, config or secret source sets it
+    "web-provider-claude-code",  # bundled plugins/web/claude_code serves web.*backend: claude-code (Anthropic-only web)
 )
 
 _CACHE_LOCK = threading.Lock()
