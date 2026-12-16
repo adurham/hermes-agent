@@ -232,14 +232,8 @@ def load_memory_provider(name: str, *, register_skills: Optional[bool] = None,
     if not provider_dir and entry_point is None:
         logger.debug("Memory provider '%s' not found in bundled, user plugins, or entry points", name)
         return None
-    if provider_dir is not None and _explicitly_disabled(name, provider_dir):
-        # The Plugins hub / `hermes plugins disable` (or an update that could not install it) park a
-        # user-installed provider in ``plugins.disabled``; the loader must honour it or "disabled" is a lie.
-        logger.warning("%s", parked_provider_notice(name))
-        return None
-    from hermes_cli.plugins_discovery import user_plugin_dir_refusal
-    if provider_dir is not None and (refusal := user_plugin_dir_refusal(provider_dir)):
-        logger.warning("%s", refusal)  # covers the plugin-host path too, which never reaches plugin_loader
+    if provider_dir is not None and (refusal := _provider_dir_refusal(name, provider_dir)):
+        logger.warning("%s", refusal)
         return None
 
     def _load(_dir):
@@ -271,7 +265,12 @@ def import_memory_provider_module(name: Optional[str] = None) -> bool:
         return False  # third-party code runs in the plugin host; nothing to warm in this process
     imported = False
     try:
-        if provider_dir := find_provider_dir(name):
+        provider_dir = find_provider_dir(name)
+        if provider_dir is not None and _provider_dir_refusal(name, provider_dir):
+            # Policy-refused: never run its code to warm anything up. ``load_memory_provider`` says
+            # why when the agent initialises.
+            return False
+        if provider_dir:
             imported = _load_package(provider_dir, name) is not None
         elif (entry_point := find_provider_entry_point(name)) is not None:
             entry_point.load()
@@ -637,6 +636,20 @@ def _hermes_fit_error(provider_dir: Path) -> Optional[str]:
         return hermes_fit_error(read_python_declaration(provider_dir))
     except (OSError, ValueError):  # a declaration PM cannot read is refused at admission, not ours to report
         return None
+
+
+def _provider_dir_refusal(name: str, provider_dir: Path) -> Optional[str]:
+    """Why the plugin policy forbids running the provider at *provider_dir*, else None. Every path that
+    imports provider code asks this first (``load_memory_provider``, the ACP warm-up import).
+
+    The Plugins hub / `hermes plugins disable` (or an update that could not install it) park a
+    user-installed provider in ``plugins.disabled``; the loader must honour it or "disabled" is a lie.
+    The user-directory closure (``plugins.allow_user_dir``) covers the plugin-host path too, which never
+    reaches plugin_loader."""
+    if _explicitly_disabled(name, provider_dir):
+        return parked_provider_notice(name)
+    from hermes_cli.plugins_discovery import user_plugin_dir_refusal
+    return user_plugin_dir_refusal(provider_dir)
 
 
 def _explicitly_disabled(name: str, provider_dir: Path) -> bool:
