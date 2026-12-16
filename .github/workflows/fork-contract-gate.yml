@@ -80,7 +80,9 @@ jobs:
             tests/hermes_cli/test_plugins_user_dir_allowlist.py \
             tests/hermes_cli/test_tools_config_plugin_toolsets_opt_in.py \
             tests/pm/test_blocked_features.py \
-            tests/pm/test_blocked_features_platform_names.py
+            tests/pm/test_blocked_features_platform_names.py \
+            tests/plugins/web/test_claude_code_web_provider.py \
+            tests/plugins/web/test_claude_code_web_dispatch.py
         env:
           # Hermetic like the fork lane in ci.yaml: a model key in the runner
           # environment must not turn a skipped network test into a live call.

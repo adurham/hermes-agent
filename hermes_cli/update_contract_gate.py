@@ -42,12 +42,16 @@ from pathlib import Path
 #: step with ``lefthook.yml`` / ``.github/workflows/fork-contract-gate.yml``
 #: (ported by S7) — the drift test below checks every layer that exists.
 #:
-#: Everything after the first three guards the managed-scope capabilities the polaris launcher requires
-#: (``REQUIRED_FORK_CAPABILITIES``), one suite per declared name or more: the declaration itself, strict
+#: Everything after the first three, bar the last two, guards the managed-scope capabilities the polaris launcher
+#: requires (``REQUIRED_FORK_CAPABILITIES``), one suite per declared name or more: the declaration itself, strict
 #: mode (and its launch-only switch), layered managed dirs and the ConfigStore surface, ``save_config``
 #: keeping the user's values, the raw-config policy readers, blocked features, ``plugins.disabled`` globs,
 #: the user-directory allowlist, the toolsets opt-in, and the dashboard plugin API's plugin policy. The
 #: declaration test alone guards the names, not the behaviours, so each behaviour has its own suite here.
+#:
+#: The last two guard the ``web-provider-claude-code`` capability: the provider's hardening, parsing, breaker and
+#: discovery (``test_claude_code_web_provider.py``), and its behaviour behind the real ``web_search`` dispatcher
+#: with ``web.keyless_rescue: false`` (``test_claude_code_web_dispatch.py``).
 CONTRACT_TEST_PATHS = (
     "tests/persistence_sqlite/core/test_queued_head_order_parity.py",
     "tests/contracts/authority",
@@ -67,6 +71,9 @@ CONTRACT_TEST_PATHS = (
     "tests/hermes_cli/test_tools_config_plugin_toolsets_opt_in.py",
     "tests/pm/test_blocked_features.py",
     "tests/pm/test_blocked_features_platform_names.py",
+    # Web provider: polaris pins web.*backend to claude-code; without this plugin web_search / web_extract fail closed.
+    "tests/plugins/web/test_claude_code_web_provider.py",
+    "tests/plugins/web/test_claude_code_web_dispatch.py",
 )
 
 #: Canonical runner: per-file isolation, hermetic env, provisions the test
