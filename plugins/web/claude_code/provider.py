@@ -62,8 +62,10 @@ ORG_VERIFY_MARKER = "Unable to verify organization"
 BREAKER_SECONDS = 300
 LOCK_WAIT_S = 90
 MAX_EXTRACT_URLS = 10
-# Credentials that would make Claude Code bill an API key instead of using the subscription login.
-_STRIPPED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_FOUNDRY_API_KEY")
+# Credentials that would make Claude Code bill an API key instead of using the subscription login, and the endpoint
+# override that would send the query to a host other than Anthropic's. An explicit `web.claude_code.env` setting is
+# applied after this strip (see _child_env), so a deliberate base URL is still possible; an inherited one is not.
+_STRIPPED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_BASE_URL")
 _QUIET_ENV = {
     "DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1", "DISABLE_AUTOUPDATER": "1",
     "DISABLE_FEEDBACK_COMMAND": "1", "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1",

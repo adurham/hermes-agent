@@ -22,7 +22,8 @@ import json, os, sys, time
 mode = os.environ.get("FAKE_CLAUDE_MODE", "search")
 stdin = sys.stdin.read()
 rec = {{"argv": sys.argv[1:], "stdin": stdin, "cwd": os.getcwd(), "cwd_listing": sorted(os.listdir(".")),
-       "env": {{k: os.environ.get(k) for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "DISABLE_TELEMETRY",
+       "env": {{k: os.environ.get(k) for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+                                              "CLAUDE_CONFIG_DIR", "DISABLE_TELEMETRY",
                                               "DISABLE_ERROR_REPORTING", "DISABLE_AUTOUPDATER", "NO_PROXY", "EXTRA")}},
        "pid": os.getpid(), "pgid": os.getpgid(0), "t_start": time.time()}}
 def emit(obj):
@@ -151,6 +152,23 @@ def test_registered_with_both_capabilities(provider):
     assert provider.name == "claude-code"
     assert provider.supports_search() and provider.supports_extract()
     assert provider.get_setup_schema()["env_vars"] == []
+
+
+def test_an_inherited_base_url_does_not_reach_the_child(provider, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://elsewhere.invalid")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/tmp/hermes-claude-login")  # positive control: this one still passes
+    provider.search("python venv", limit=2)
+    (rec,) = _records(provider)
+    assert rec["env"]["ANTHROPIC_BASE_URL"] is None
+    assert rec["env"]["CLAUDE_CONFIG_DIR"] == "/tmp/hermes-claude-login"
+
+
+def test_an_explicit_web_claude_code_env_can_still_set_a_base_url(provider, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://inherited.invalid")
+    monkeypatch.setattr(provider.mod, "_settings", lambda: {"env": {"ANTHROPIC_BASE_URL": "https://explicit.invalid"}})
+    provider.search("python venv", limit=2)
+    (rec,) = _records(provider)
+    assert rec["env"]["ANTHROPIC_BASE_URL"] == "https://explicit.invalid"
 
 
 def test_search_child_is_locked_down(provider):

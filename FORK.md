@@ -19,6 +19,38 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-16 — the `claude-code` web child drops an inherited `ANTHROPIC_BASE_URL`, and the boundary baseline takes v1.0.5's sites
+
+- **Symptom**: two unrelated things. (1) The web provider's child inherited `ANTHROPIC_BASE_URL`, so a proxy or gateway set
+  for Hermes would have received the search query and the fetched URLs as a side effect; the `claude-code` provider entry
+  listed it under "still not true". (2) `tests/scripts/test_boundary_lint.py::test_boundary_violations_do_not_rise_above_the_baseline`
+  failed on fork `main` after the v1.0.5 sync, and `python scripts/boundary_lint.py --check` named seven new sites.
+- **Cause**: (1) `_STRIPPED_ENV` held only the three credential variables, which are the ones that make Claude Code bill an
+  API key. It was never meant to leave the endpoint override in. (2) v1.0.5 added reflection and `inspect.signature` sites in
+  files this fork does not own, and the sync landed them without regenerating the baseline.
+- **Fix**: (1) `ANTHROPIC_BASE_URL` joins `_STRIPPED_ENV` in `plugins/web/claude_code/provider.py`. `web.claude_code.env` is
+  applied after the strip (`_child_env`), so a base URL named there still reaches the child; only an inherited one does not.
+  `apps/docs/content/en/user-guide/features/web-search.md` says so. `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CONFIG_DIR` and the
+  Bedrock/Vertex switches are left alone (`CLAUDE_CONFIG_DIR` is how Hermes points at its own Claude login). (2) `python
+  scripts/boundary_lint.py --update`. The diff is exactly seven sites, all upstream's, accepted into the baseline and not
+  rewritten: `getattr` in `agent/turn_empty_response.py` 9 to 10, `agent/turn_finalizer.py` 44 to 45,
+  `agent/turn_iteration_prep.py` 9 to 10 and the new `agent/turn_final_response_contract.py` (3); `inspect.signature` in the
+  new `gateway/run_turn_persistence.py`, `gateway/session_managed_worker.py` and `hermes_cli/subcommands/pause.py` (one each).
+- **Guard**: two provider tests. An inherited `ANTHROPIC_BASE_URL` must not appear in the fake `claude`'s recorded
+  environment, with `CLAUDE_CONFIG_DIR` set beside it as a positive control that the recording does see what passes; and a
+  base URL set under `web.claude_code.env` must still arrive, over an inherited one. The provider suite is now 25 tests.
+- **Evidence**: `tests/plugins/web/test_claude_code_web_provider.py` and `test_claude_code_web_dispatch.py`: 29 passed.
+  Mutant: dropping `ANTHROPIC_BASE_URL` from the strip fails exactly the inherited-URL test (1 failed, 24 passed).
+  `tests/scripts/test_boundary_lint.py`: red on the old baseline (1 failed, 9 passed), 10 passed on the new one.
+  `run_contract_gate('.')`: 18 paths green. `tests/hermes_cli/test_managed_scope_capabilities.py`: 4 passed.
+  `scripts/check` on this tree: 25 ok, with ruff 0.15.22 and ty 1.1.0 (the pinned versions). Tests ran under the existing
+  checkout test environment, not a freshly provisioned one.
+- **Still not true**: `ANTHROPIC_BASE_URL` is set nowhere on the workstation, so nothing behaves differently today and
+  the change has not been seen to matter live. polaris's probe P1-16 does not yet assert that the child's base URL is
+  dropped. The baseline update accepts seven upstream sites on faith: nobody checked each one for a contract that could
+  be declared instead of probed. `ty check agent/prompt_builder.py` still reports four diagnostics; they are upstream's,
+  and the `ty` gate does not count them as new, so they were left alone.
+
 ### 2026-12-16 — pinned gate judge (hybrid base/merged tree) and bwrap sandbox around the gate
 
 - **Why**: the gate ran contract gate and `scripts/pre_push.py` from the merged tree, so a release
@@ -318,8 +350,9 @@ what is still not true.
   requires `web-provider-claude-code` (pushed 2026-12-16); an older polaris does not check for the provider. With
   `web.keyless_rescue` left on (the default, outside polaris), a failed
   claude-code call is re-sent to the keyless free-tier ring (Exa, Parallel, Firecrawl, Keenable). The child's environment
-  drops only `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_FOUNDRY_API_KEY`: `ANTHROPIC_BASE_URL`,
-  `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CONFIG_DIR` and the Bedrock/Vertex switches set for Hermes reach it, so the "Anthropic
+  drops `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_FOUNDRY_API_KEY`, and, since the `ANTHROPIC_BASE_URL`
+  entry at the top of this log, `ANTHROPIC_BASE_URL` too (at this commit it passed through): `CLAUDE_CODE_OAUTH_TOKEN`,
+  `CLAUDE_CONFIG_DIR` and the Bedrock/Vertex switches set for Hermes still reach it, so the "Anthropic
   only" premise assumes none of them points elsewhere (`CLAUDE_CONFIG_DIR` is how Hermes points at its own Claude login, so stripping it would change which login the child uses). The
   cross-process lock is under the Hermes home, so two profiles can each run one child against the same login at once. A web
   extract's outer 120 s timeout can fire before the child's own 120 s deadline plus the lock wait, leaving the child
