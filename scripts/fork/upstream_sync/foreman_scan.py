@@ -39,8 +39,8 @@ def _canary() -> tuple[bool, str]:
                "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
 
         def g(*args: str) -> subprocess.CompletedProcess:
-            return subprocess.run(["git", "-C", str(tmp), *args], capture_output=True, text=True, check=True,
-                                  env=env, timeout=30)
+            return subprocess.run(["git", "-C", str(tmp), *args], capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", check=True, env=env, timeout=30)
 
         g("init", "-q")
         g("config", "user.name", "Canary")
@@ -62,7 +62,7 @@ def _canary() -> tuple[bool, str]:
         if "test-skipped" not in rules:
             return False, f"canary not flagged (rules={sorted(rules)})"
         return True, "ok"
-    except Exception as exc:  # the canary must fail closed on anything
+    except Exception as exc:  # health: allow BLE001 -- canary must fail closed on any detector exception
         return False, f"canary crashed: {exc!r}"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -89,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     try:
         report = scan_range(Repo(repo, budget=1800), args.base, args.head)
-    except Exception as exc:  # a crashing scanner must fail closed
+    except Exception as exc:  # health: allow BLE001 -- a crashing scanner must fail closed
         print(f"foreman scan crashed: {exc!r}")
         return 1
     errors = list(getattr(report, "errors", []) or [])

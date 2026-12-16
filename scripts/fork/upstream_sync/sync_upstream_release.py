@@ -442,7 +442,7 @@ class Sync:
             return False, "ARMED missing"
         want = hashlib.sha256(manifest.read_bytes()).hexdigest()
         try:
-            got = armed.read_text(encoding="utf-8").strip()
+            got = armed.read_text(encoding="utf-8-sig").strip()
         except OSError:
             return False, "ARMED unreadable"
         if got != want:
@@ -460,7 +460,7 @@ class Sync:
         tmpdir = Path(tempfile.mkdtemp(prefix="upsync-signers-"))
         try:
             allowed = tmpdir / "allowed_signers"
-            allowed.write_text(f"* {pub.read_text(encoding='utf-8').strip()}\n", encoding="utf-8")
+            allowed.write_text(f"* {pub.read_text(encoding='utf-8-sig').strip()}\n", encoding="utf-8")
             revs = git(self.repo, "rev-list", "--first-parent", f"{base}..{head}").stdout.split()
             if not revs:
                 return "no-commit"
@@ -537,7 +537,7 @@ class Sync:
 
     def run_gate(self, gate_cmd: str, env: dict[str, str], timeout: int) -> tuple[int, str, str, bool]:
         """Run the gate in its own process group so a timeout kills every child."""
-        proc = subprocess.Popen(
+        proc = subprocess.Popen(  # health: allow HX006 -- communicate(timeout) bounds the wait; the process group is killed on expiry
             shlex.split(gate_cmd), cwd=self.repo, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
             start_new_session=True,
@@ -547,12 +547,12 @@ class Sync:
             return proc.returncode, out, err, False
         except subprocess.TimeoutExpired:
             try:
-                os.killpg(proc.pid, 15)
+                os.killpg(proc.pid, 15)  # windows-footgun: ok
                 time.sleep(2)
-                os.killpg(proc.pid, 9)
+                os.killpg(proc.pid, 9)  # windows-footgun: ok
             except OSError:
                 pass
-            out, err = proc.communicate()
+            out, err = proc.communicate()  # health: allow HX006 -- the process group was just SIGKILLed; this reap is bounded
             return 124, out or "", err or "", True
 
     # -- classification --------------------------------------------------
@@ -769,18 +769,92 @@ class Sync:
         )
         return 0
 
+    def _handle_record_sha(self, tag: str, sha: str) -> int | None:
+        record = self.state["tags"].setdefault(tag, {})
+        prior_sha = record.get("sha")
+        if prior_sha and prior_sha != sha:
+            if record.get("status") in ("landed", "merged"):
+                self.disarm(f"tag {tag} moved after landing ({prior_sha[:12]} -> {sha[:12]})")
+                return self._error("tag-moved", tag)
+            self.log(f"{tag}: tag moved {prior_sha[:12]} -> {sha[:12]} during soak; restarting the soak clock")
+            record.clear()
+            record.update({"tag": tag, "sha": sha, "first_seen": now(), "status": "soaking"})
+            self.notify(
+                f"tagmoved:{tag}", sha[:12],
+                f"upstream-sync: {tag} tag moved to {sha[:12]} during soak — clock restarted",
+                repeat_hours=REALERT_HOURS,
+            )
+            self.mark_success()
+            return 0
+        record.update({"sha": sha, "tag": tag})
+        return None
+
+    def _pre_merge_wait(self, tag: str, record: dict, sha: str, base: str) -> int | None:
+        prev_tip = self.state.get("last_origin_tip")
+        if prev_tip and prev_tip != base:
+            if git(self.repo, "merge-base", "--is-ancestor", prev_tip, base).returncode != 0:
+                self.disarm("origin history rewritten")
+                return self._error("origin-rewritten", tag)
+        self.state["last_origin_tip"] = base
+        if git(self.repo, "merge-base", "--is-ancestor", sha, base).returncode == 0:
+            record.update({"status": "merged", "updated": now()})
+            self.log(f"{tag} already merged in origin/{self.args.branch}")
+            self.mark_success()
+            return 0
+        record.setdefault("first_seen", now())
+        if not self.args.tag and not self._is_rehearsal():
+            ver = _semver(tag)
+            bump = _bump_kind(self._merged_max(), ver) if ver else "major"
+            soak_hours = float(self.args.min_age_hours) if self.args.min_age_hours is not None else SOAK_HOURS_BY_BUMP[bump]
+            age_h = (time.time() - _ts(str(record["first_seen"]))) / 3600
+            if age_h < soak_hours:
+                record.update({"status": "soaking", "soak_hours": soak_hours, "bump": bump, "updated": now()})
+                self.log(f"{tag}: soaked {age_h:.1f}h of {soak_hours:g}h ({bump}) — waiting")
+                self.mark_success()
+                return 0
+        if self.args.mode == "land" and not self._is_rehearsal() and not self.args.tag:
+            last_land = self.state.get("last_land") or {}
+            if last_land.get("at"):
+                gap_h = (time.time() - _ts(str(last_land["at"]))) / 3600
+                if gap_h < LAND_GAP_HOURS:
+                    self.log(f"{tag}: last land {gap_h:.1f}h ago (< {LAND_GAP_HOURS:g}h gap) — waiting")
+                    self.mark_success()
+                    return 0
+        return None
+
+    def _finish_landed(self, tag: str, sha: str, preserved: list[str]) -> int:
+        head = git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        deferred = list(getattr(self, "_deferred_github", []) or preserved)
+        record = self.state["tags"][tag]
+        record.update({"status": "landed", "updated": now(), "landed_sha": head, "deferred_github": deferred})
+        self.state["last_land"] = {"tag": tag, "sha": head, "at": now()}
+        self.state["notified"].pop(f"tag:{tag}", None)
+        extra = f"; preserved .github ({len(deferred)} path(s) deferred)" if deferred else ""
+        self.notify(
+            f"tag:{tag}", "landed",
+            f"upstream-sync: merged {tag} ({sha[:11]}) into {self._target_ref()} and pushed{extra}",
+        )
+        self.mark_success()
+        return 0
+
+    def _apply_arming_latch(self) -> None:
+        if self.args.mode != "land" or self._is_rehearsal():
+            return
+        ok, why = self.armed_state()
+        if ok:
+            return
+        self.args.mode = "report"
+        if why == "ARMED stale for this manifest":  # disarm() already alerted
+            return
+        self.notify(
+            "unarmed", why,
+            f"upstream-sync: land mode is disarmed ({why}) — running report-only; re-arm with scripts/fork/upstream_sync/arm.sh",
+            repeat_hours=REALERT_HOURS,
+        )
+
     def _run(self) -> int:
         # ARMED latch: land mode only runs when ARMED matches the deployed MANIFEST.sha256.
-        if self.args.mode == "land" and not self._is_rehearsal():
-            ok, why = self.armed_state()
-            if not ok:
-                self.args.mode = "report"
-                if why != "ARMED stale for this manifest":  # stale path alerts inside disarm()
-                    self.notify(
-                        "unarmed", why,
-                        f"upstream-sync: land mode is disarmed ({why}) — running report-only; re-arm with scripts/fork/upstream_sync/arm.sh",
-                        repeat_hours=REALERT_HOURS,
-                    )
+        self._apply_arming_latch()
         last_ok = self.state.get("last_success")
         if last_ok and time.time() - _ts(str(last_ok)) > WATCHDOG_HOURS * 3600:
             self.notify(
@@ -806,62 +880,13 @@ class Sync:
         if not sha or not base:
             return self._error("resolve-commit", tag)
 
-        record = self.state["tags"].setdefault(tag, {})
-        prior_sha = record.get("sha")
-        if prior_sha and prior_sha != sha:
-            if record.get("status") in ("landed", "merged"):
-                self.disarm(f"tag {tag} moved after landing ({prior_sha[:12]} -> {sha[:12]})")
-                return self._error("tag-moved", tag)
-            self.log(f"{tag}: tag moved {prior_sha[:12]} -> {sha[:12]} during soak; restarting the soak clock")
-            record.clear()
-            record.update({"tag": tag, "sha": sha, "first_seen": now(), "status": "soaking"})
-            self.notify(
-                f"tagmoved:{tag}", sha[:12],
-                f"upstream-sync: {tag} tag moved to {sha[:12]} during soak — clock restarted",
-                repeat_hours=REALERT_HOURS,
-            )
-            self.mark_success()
-            return 0
-        record.update({"sha": sha, "tag": tag})
-
-        prev_tip = self.state.get("last_origin_tip")
-        if prev_tip and prev_tip != base:
-            if git(self.repo, "merge-base", "--is-ancestor", prev_tip, base).returncode != 0:
-                self.disarm("origin history rewritten")
-                return self._error("origin-rewritten", tag)
-        self.state["last_origin_tip"] = base
-
-        if git(self.repo, "merge-base", "--is-ancestor", sha, base).returncode == 0:
-            record.update({"status": "merged", "updated": now()})
-            self.log(f"{tag} already merged in origin/{self.args.branch}")
-            self.mark_success()
-            return 0
-
-        # Soak from the first sighting of this (tag, SHA) pair: 72h patch, 7d minor, 14d major.
-        record.setdefault("first_seen", now())
-        if not self.args.tag and not self._is_rehearsal():
-            merged_max = self._merged_max()
-            ver = _semver(tag)
-            bump = _bump_kind(merged_max, ver) if ver else "major"
-            if self.args.min_age_hours is not None:
-                soak_hours = float(self.args.min_age_hours)
-            else:
-                soak_hours = SOAK_HOURS_BY_BUMP[bump]
-            age_h = (time.time() - _ts(str(record["first_seen"]))) / 3600
-            if age_h < soak_hours:
-                record.update({"status": "soaking", "soak_hours": soak_hours, "bump": bump, "updated": now()})
-                self.log(f"{tag}: soaked {age_h:.1f}h of {soak_hours:g}h ({bump}) — waiting")
-                self.mark_success()
-                return 0
-
-        if self.args.mode == "land" and not self._is_rehearsal() and not self.args.tag:
-            last_land = self.state.get("last_land") or {}
-            if last_land.get("at"):
-                gap_h = (time.time() - _ts(str(last_land["at"]))) / 3600
-                if gap_h < LAND_GAP_HOURS:
-                    self.log(f"{tag}: last land {gap_h:.1f}h ago (< {LAND_GAP_HOURS:g}h gap) — waiting")
-                    self.mark_success()
-                    return 0
+        handled = self._handle_record_sha(tag, sha)
+        if handled is not None:
+            return handled
+        record = self.state["tags"][tag]
+        handled = self._pre_merge_wait(tag, record, sha, base)
+        if handled is not None:
+            return handled
 
         if not self.clean_staging():
             return self._error("staging-prep", tag)
@@ -903,18 +928,7 @@ class Sync:
         if self.args.mode == "land":
             outcome = self.land(tag, base, sha)
             if outcome == "landed":
-                head = git(self.repo, "rev-parse", "HEAD").stdout.strip()
-                deferred = list(getattr(self, "_deferred_github", []) or preserved)
-                record.update({"status": "landed", "updated": now(), "landed_sha": head, "deferred_github": deferred})
-                self.state["last_land"] = {"tag": tag, "sha": head, "at": now()}
-                self.state["notified"].pop(f"tag:{tag}", None)
-                extra = f"; preserved .github ({len(deferred)} path(s) deferred)" if deferred else ""
-                self.notify(
-                    f"tag:{tag}", "landed",
-                    f"upstream-sync: merged {tag} ({sha[:11]}) into {self._target_ref()} and pushed{extra}",
-                )
-                self.mark_success()
-                return 0
+                return self._finish_landed(tag, sha, preserved)
             record["last_error"] = outcome
             return self._error(outcome, tag)
 
