@@ -1,0 +1,131 @@
+"""Tests for scripts/fork/upstream_sync/sync_upstream_release.py (report mode)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "fork" / "upstream_sync" / "sync_upstream_release.py"
+
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True)
+
+
+def _init_repo(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q", "--initial-branch", "main")
+    _git(path, "config", "user.name", "Test")
+    _git(path, "config", "user.email", "test@example.invalid")
+    _git(path, "config", "commit.gpgsign", "false")
+
+
+def _commit(repo: Path, files: dict[str, str], message: str) -> str:
+    for rel, text in files.items():
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def _sandbox(tmp_path: Path, upstream_change: dict[str, str] | None = None,
+             fork_change: dict[str, str] | None = None, tag: str = "v9.9.0"):
+    """upstream repo at base + tagged commit; fork origin (bare) at base + fork commit."""
+    upstream = tmp_path / "upstream"
+    _init_repo(upstream)
+    base = _commit(upstream, {"README.md": "line one\nline two\n", "docs/keep.txt": "keep\n"}, "base")
+    if upstream_change is not None:
+        _commit(upstream, upstream_change, "upstream change")
+    _git(upstream, "tag", tag, "HEAD" if upstream_change is not None else base)
+
+    fork_work = tmp_path / "fork-work"
+    _init_repo(fork_work)
+    _git(fork_work, "remote", "add", "upstream", str(upstream))
+    _git(fork_work, "fetch", "-q", "upstream", "main")
+    _git(fork_work, "checkout", "-q", "-B", "main", base)
+    _commit(fork_work, fork_change or {"fork.txt": "fork\n"}, "fork change")
+
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "--initial-branch", "main", str(origin)], check=True)
+    _git(fork_work, "remote", "add", "origin", str(origin))
+    _git(fork_work, "push", "-q", "origin", "main")
+    return upstream, fork_work, origin
+
+
+def _run(tmp_path: Path, fork_work: Path, origin: Path, upstream: Path, tag: str, *extra: str):
+    args = [
+        sys.executable, str(SCRIPT),
+        "--repo", str(tmp_path / "staging"),
+        "--live-repo", str(fork_work),
+        "--state-dir", str(tmp_path / "state"),
+        "--origin-url", str(origin),
+        "--upstream-url", str(upstream),
+        "--tag", tag,
+        *extra,
+    ]
+    return subprocess.run(args, capture_output=True, text=True, check=False, timeout=120)
+
+
+def _state(tmp_path: Path) -> dict:
+    return json.loads((tmp_path / "state" / "state.json").read_text())
+
+
+def test_clean_merge_is_reported_once(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(tmp_path, upstream_change={"docs/keep.txt": "keep\nmore\n"})
+    first = _run(tmp_path, fork_work, origin, upstream, "v9.9.0")
+    assert first.returncode == 0, first.stderr
+    assert "v9.9.0 is a clean merge into main" in first.stdout
+    assert _state(tmp_path)["tags"]["v9.9.0"]["tier"] == 0
+    assert _state(tmp_path)["tags"]["v9.9.0"]["status"] == "clean"
+
+    second = _run(tmp_path, fork_work, origin, upstream, "v9.9.0")
+    assert second.returncode == 0
+    assert second.stdout == ""
+
+
+def test_conflict_writes_handoff_and_is_announced_once(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(
+        tmp_path,
+        upstream_change={"README.md": "line one\nupstream line two\n"},
+        fork_change={"README.md": "line one\nfork line two\n"},
+    )
+    first = _run(tmp_path, fork_work, origin, upstream, "v9.9.0")
+    assert first.returncode == 0, first.stderr
+    assert "needs a hand merge" in first.stdout and "README.md" in first.stdout
+    handoff = tmp_path / "state" / "handoff" / "v9.9.0.md"
+    assert handoff.is_file() and "README.md" in handoff.read_text()
+    tag_state = _state(tmp_path)["tags"]["v9.9.0"]
+    assert tag_state["tier"] == 2 and tag_state["status"] == "handoff"
+    assert tag_state["conflicts"] == ["README.md"]
+    staging = tmp_path / "staging"
+    assert _git(staging, "status", "--porcelain").stdout == ""
+    assert _git(staging, "rev-parse", "HEAD").stdout.strip() == _git(origin, "rev-parse", "main").stdout.strip()
+
+    second = _run(tmp_path, fork_work, origin, upstream, "v9.9.0")
+    assert second.returncode == 0
+    assert second.stdout == ""
+
+
+def test_tag_already_merged_is_silent(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(tmp_path, upstream_change=None)
+    result = _run(tmp_path, fork_work, origin, upstream, "v9.9.0")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    assert _state(tmp_path)["tags"]["v9.9.0"]["status"] == "merged"
+
+
+def test_land_mode_without_gate_is_refused_once(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(tmp_path, upstream_change={"docs/keep.txt": "keep\nmore\n"})
+    first = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land")
+    assert first.returncode == 0, first.stderr
+    assert "no-gate" in first.stdout
+    assert _state(tmp_path)["tags"]["v9.9.0"].get("last_error") == "no-gate"
+    assert _git(tmp_path / "staging", "rev-parse", "HEAD").stdout.strip() == _git(origin, "rev-parse", "main").stdout.strip()
+
+    second = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land")
+    assert second.returncode == 0
+    assert second.stdout == ""

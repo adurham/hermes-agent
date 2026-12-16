@@ -19,6 +19,35 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-16 — upstream releases sync through a staging clone, not the live checkout
+
+- **Symptom**: the six-hourly `upstream-release-merge` job (`8a14aaa66679`) merged into the live
+  checkout `~/repos/hermes-agent`; it never landed a release (49 conflict aborts and zero merges in
+  `~/.hermes/cache/upstream_release_merge.log` — v0.23.5, v0.23.6 and v1.0.0 conflict-looped) and
+  was paused for the v1.0 transition on 2026-12-08. After v1.0.4 landed on 2026-12-13 nobody
+  resumed it, so v1.0.5 (published 2026-12-16) sat unmerged with nothing reporting it.
+- **Cause**: the old script's only outcome for a conflict is "abort and alert every tick", it
+  stages in the checkout the gateway and desktop-serve run from, and it keeps no state to tell a
+  new tag from a repeated failure. Conflicts now sit in the fork's own surface — v1.0.5 conflicts in
+  7 files (`agent/account_usage.py`, `settings-manifest.ts`, the statusbar hooks, the thread list
+  and its scroll test, `use-thread-resize-pin.ts`), where upstream's new `use-reader-hold.ts`
+  overlaps the fork's `followArmedRef` — so they need a hand decision, not another abort.
+- **Fix**: `scripts/fork/upstream_sync/sync_upstream_release.py` and its README. It stages in its
+  own clone (`~/repos/hermes-agent-upstream-sync`, bootstrapped with `git clone --local` from the
+  live checkout), resets `main` to `origin/main`, classifies with
+  `git merge-tree --write-tree --name-only`, and keeps `~/.hermes/cache/upstream_sync/state.json`:
+  Tier 0 (clean merge) is announced once and `--mode land` signs, gates, pushes and verifies the
+  remote; Tier 2 (conflict) leaves the staging tree clean, writes `<state-dir>/handoff/<tag>.md`
+  and announces once; a repeat of the same state is silent. The cron wrapper
+  `~/.hermes/scripts/upstream_release_sync.sh` runs it in report mode and the old job stays paused.
+- **Evidence**: `tests/scripts/test_upstream_sync_release.py` 4 passed — clean merge reported once
+  then silent, conflict writes the handoff, leaves staging clean and repeats silently, an already
+  merged tag is silent, `--mode land` without a gate is refused once. The live run against v1.0.5
+  classified Tier 2 and named the 7 conflict files.
+- **Still not true**: report-only — no release auto-lands yet; Tier 1 resolvers are empty; land
+  mode has no gate command or deploy-key credential wired; `FORK.md` still conflicts at its top
+  anchor (per-entry files not done); the old `upstream-release-merge` job is paused, not removed.
+
 ### 2026-12-16 — managed-scope follow-ups: strict mode is launch-only, the ACP warm-up honours plugin policy, the gate covers every capability
 
 - **Symptom**: three gaps left by the 2026-12-15 port. (1) `HERMES_MANAGED_STRICT=0` in `~/.hermes/.env` switched strict mode
