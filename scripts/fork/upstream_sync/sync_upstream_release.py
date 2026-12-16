@@ -460,7 +460,8 @@ class Sync:
         tmpdir = Path(tempfile.mkdtemp(prefix="upsync-signers-"))
         try:
             allowed = tmpdir / "allowed_signers"
-            allowed.write_text(f"* {pub.read_text(encoding='utf-8-sig').strip()}\n", encoding="utf-8")
+            pub_line = pub.read_text(encoding="utf-8-sig").strip()
+            allowed.write_text(f"* {pub_line}\n", encoding="utf-8")
             revs = git(self.repo, "rev-list", "--first-parent", f"{base}..{head}").stdout.split()
             if not revs:
                 return "no-commit"
