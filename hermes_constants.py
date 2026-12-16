@@ -1090,12 +1090,17 @@ def socket_safe_tmpdir() -> str:
 # turn reports on or point them somewhere else. ``HERMES_INSTALL_STATE_DIR`` names the folder a
 # launcher gave its process for install state (``pm.environments.named_install_state_dir``): a value
 # read from a file after start-up would move every later lock and marker somewhere else.
+# ``HERMES_MANAGED_STRICT`` is the fail-closed switch for that same managed scope
+# (``hermes_cli.managed_scope.STRICT_ENV``): ``HERMES_MANAGED_STRICT=0`` in a user ``.env`` would
+# otherwise switch it off for a process the launcher started with it on, and the next policy read
+# would fail open.
 # Skipped by ``hermes_cli.env_loader._load_dotenv_with_fallback``,
 # ``hermes_cli.config.reload_env``, ``agent.secret_sources.registry.apply_all`` (reported as
 # ``skipped_protected``) and ``onepassword.apply_onepassword_secrets``; refused by the ``.env``
 # writers (``validate_env_var_name_for_write``) and never mirrored by ``_publish_env_value``.
-LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_HOME", "GATEWAY_STATUS_REPORT_URL",
-                                  "HERMES_INSTALL_STATE_DIR", "HERMES_POOL_CLAIM_SECRET"})
+LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_MANAGED_STRICT", "HERMES_HOME",
+                                  "GATEWAY_STATUS_REPORT_URL", "HERMES_INSTALL_STATE_DIR",
+                                  "HERMES_POOL_CLAIM_SECRET"})
 
 
 def is_launch_only_env_key(name: str) -> bool:

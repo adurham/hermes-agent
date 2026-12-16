@@ -42,7 +42,9 @@ _HOST_NAMES = frozenset({
     "HERMES_INSTALL_STATE_DIR", "HERMES_KANBAN_HOME", "HERMES_KANBAN_BUSY_TIMEOUT_MS",
     # The administrator-managed scope directory (an IT bootstrap override, never in any profile's
     # ``.env``): without it a cold-started gateway loses the managed overlay stored elsewhere.
-    "HERMES_MANAGED_DIR",
+    # ``HERMES_MANAGED_STRICT`` is the same deployment's fail-closed switch: without it the worker's
+    # gateway would fail open on a managed scope the launcher started the dispatcher fail-closed on.
+    "HERMES_MANAGED_DIR", "HERMES_MANAGED_STRICT",
     # The XDG base directories by exact name (state: the host gateway lock; config: the package
     # index). Not the XDG_ prefix: XDG_ACTIVATION_TOKEN and any user-chosen XDG_* name can be a secret.
     "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_HOME",

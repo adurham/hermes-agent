@@ -182,7 +182,11 @@ loudly and ignored — it never blocks startup, but the admin should check
 ### Strict mode (fail closed)
 
 Set `HERMES_MANAGED_STRICT=1` (a deployment knob, like `HERMES_MANAGED_DIR`) to
-make Hermes refuse to run instead of ignoring a broken managed scope. Every
+make Hermes refuse to run instead of ignoring a broken managed scope. Like
+`HERMES_MANAGED_DIR` it is launch-only: only the launch environment (a service
+unit, a container image, the launcher's own export) can set it. A line for it in
+a user `.env`, a secret source or `config.yaml` is skipped with a warning, so a
+user cannot switch strict mode off. Every
 entry point (CLI, gateway, TUI, cron, ACP) then exits with status 1 and names
 the problem when:
 
