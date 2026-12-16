@@ -299,3 +299,74 @@ def test_unarmed_land_runs_report_mode(tmp_path: Path) -> None:
     assert armed.returncode == 0, armed.stderr
     assert "merged v9.9.0" in armed.stdout
     assert _git(origin, "rev-parse", "main").stdout.strip() != before
+
+
+def _resolution_setup(tmp_path: Path, origin: Path, upstream: Path, tag: str,
+                      files: dict[str, str]) -> str:
+    import hashlib
+
+    base = _git(origin, "rev-parse", "main").stdout.strip()
+    tag_sha = _git(upstream, "rev-parse", f"refs/tags/{tag}^{{commit}}").stdout.strip()
+    rid = f"{tag}__{tag_sha[:12]}__{base[:12]}"
+    rdir = tmp_path / "state" / "resolutions" / rid
+    entries = {}
+    for rel, text in files.items():
+        target = rdir / "files" / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        data = text.encode("utf-8")
+        target.write_bytes(data)
+        entries[rel] = {"action": "write", "sha256": hashlib.sha256(data).hexdigest()}
+    (rdir / "resolution.json").write_text(json.dumps({
+        "tag": tag, "sha": tag_sha, "base": base, "files": entries,
+    }))
+    return rid
+
+
+def test_valid_resolution_lands_a_tier2_conflict(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(
+        tmp_path,
+        upstream_change={"README.md": "line one\nupstream line two\n"},
+        fork_change={"README.md": "line one\nfork line two\n"},
+    )
+    _resolution_setup(tmp_path, origin, upstream, "v9.9.0", {"README.md": "line one\nfork line two\nupstream line two\n"})
+    key = _signing_key(tmp_path)
+    ref = "refs/heads/upstream-sync/rehearsal"
+    result = _run(tmp_path, fork_work, origin, upstream, "v9.9.0", "--mode", "land",
+                  "--signing-key", key, "--gate-cmd", "true", "--target-ref", ref)
+    assert result.returncode == 0, result.stderr
+    assert "merged v9.9.0" in result.stdout
+    body = _git(origin, "show", f"{ref}:README.md").stdout
+    assert body == "line one\nfork line two\nupstream line two\n"
+    state = _state(tmp_path)["tags"]["v9.9.0"]
+    assert state["status"] == "landed" and state["resolution_used"] is True
+
+
+def test_resolution_touching_extra_path_is_rejected(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(
+        tmp_path,
+        upstream_change={"README.md": "line one\nupstream line two\n"},
+        fork_change={"README.md": "line one\nfork line two\n"},
+    )
+    _resolution_setup(tmp_path, origin, upstream, "v9.9.0", {
+        "README.md": "line one\nupstream line two\nfork line two\n",
+        "docs/keep.txt": "hijacked\n",
+    })
+    before = _git(origin, "rev-parse", "main").stdout.strip()
+    result = _run(tmp_path, fork_work, origin, upstream, "v9.9.0")
+    assert result.returncode == 0, result.stderr
+    assert "needs a hand merge" in result.stdout
+    assert _git(origin, "rev-parse", "main").stdout.strip() == before
+
+
+def test_resolution_with_conflict_markers_is_rejected(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(
+        tmp_path,
+        upstream_change={"README.md": "line one\nupstream line two\n"},
+        fork_change={"README.md": "line one\nfork line two\n"},
+    )
+    _resolution_setup(tmp_path, origin, upstream, "v9.9.0", {
+        "README.md": "<<<<<<< HEAD\nfork\n=======\nupstream\n>>>>>>> v9.9.0\n",
+    })
+    result = _run(tmp_path, fork_work, origin, upstream, "v9.9.0")
+    assert result.returncode == 0, result.stderr
+    assert "needs a hand merge" in result.stdout

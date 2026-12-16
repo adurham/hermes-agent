@@ -61,3 +61,17 @@ failures are cached per (tag SHA, main tip, manifest) with at most two attempts.
 scrubbed environment with a process-group timeout and a Foreman canary. A systemd user timer
 (`upstream-sync-watchdog.timer`) checks state freshness, manifest, ARMED, origin ancestry and
 signature hourly and alerts directly to Discord; breakers disarm landing until re-armed.
+
+## Automatic conflict resolution during soak
+
+During the soak window the driver previews the merge with `git merge-tree`. A Tier-2 preview
+(non-sensitive, non-deterministic) writes `<state>/pending_resolution.json` and triggers the
+Hermes cron job `upstream-sync-resolve` (job id in `RESOLVER_JOB_ID` beside the deployed driver).
+The worker agent works only in `~/repos/hermes-agent-upstream-sync-resolver` via
+`~/.hermes/scripts/upstream_sync_resolver_prepare.sh`, resolves only the listed conflicted paths
+(reading `FORK.md` for fork intent), never pushes, and packages files with
+`~/.hermes/scripts/upstream_sync_resolver_package.py`. The driver accepts a resolution only if
+tag/sha/base match, every packaged path is in the conflict set, hashes match, encoding is UTF-8,
+and no conflict markers remain; the normal gate still runs before any push. If the base moves,
+the resolution is revalidated for the new base or rejected (`resolution-stale`) and re-requested.
+Sensitive fork-controlled path changes are held and never sent to the worker.

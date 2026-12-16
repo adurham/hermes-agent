@@ -621,17 +621,33 @@ class Sync:
             "-c", f"user.name={COMMIT_NAME}", "-c", f"user.email={COMMIT_EMAIL}",
         ]
 
+    def _apply_resolution(self, path: str, meta: dict) -> bool:
+        if meta["action"] == "delete":
+            proc = git(self.repo, "rm", "-f", "-q", "--ignore-unmatch", "--", path)
+        else:
+            target = self.repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(meta["data"])
+            proc = git(self.repo, "add", "--", path)
+        if proc.returncode != 0:
+            self.log(f"applying resolution for {path} failed: {proc.stderr.strip()}")
+            return False
+        return True
+
     def _merge_and_commit(self, tag: str, key: Path, base: str) -> str | None:
         """Merge ``tag`` into staging, resolve deterministic conflicts/preserve .github, commit signed.
 
         Returns None on success, an error kind otherwise. Sets ``self._deferred_github``.
         """
         ident = self._ident_args(key)
+        resolution = getattr(self, "_resolution", None) or {}
         self._deferred_github: list[str] = self.preserve_paths(base, tag)
         proc = git(self.repo, *ident, "merge", "--no-ff", "--no-commit", f"refs/tags/{tag}", timeout=600)
         if proc.returncode != 0:
             unmerged = git(self.repo, "diff", "--name-only", "--diff-filter=U").stdout.split()
-            deterministic = all(path in RESOLVERS or path.startswith(PRESERVE_PREFIXES) for path in unmerged)
+            deterministic = all(
+                path in RESOLVERS or path.startswith(PRESERVE_PREFIXES) or path in resolution for path in unmerged
+            )
             if not unmerged or not deterministic:
                 git(self.repo, "merge", "--abort")
                 self.log(f"merge {tag} failed: {proc.stdout.strip()} {proc.stderr.strip()} unmerged={unmerged}")
@@ -639,6 +655,8 @@ class Sync:
             for path in unmerged:
                 if path in RESOLVERS:
                     ok = resolve_conflict(self.repo, path)
+                elif path in resolution:
+                    ok = self._apply_resolution(path, resolution[path])
                 else:
                     self._deferred_github = sorted(set(self._deferred_github) | {path})
                     ok = self.restore_from_base(base, [path])
@@ -683,6 +701,11 @@ class Sync:
         timeout = int(self.args.gate_timeout)
         cur_base = base
         for attempt in range(1, PUSH_ATTEMPTS + 1):
+            if getattr(self, "_resolution", None) is not None:
+                self._resolution = self._load_resolution(tag, tag_sha, cur_base, getattr(self, "_current_conflicts", []))
+                if self._resolution is None:
+                    git(self.repo, "reset", "--hard", "-q", f"origin/{self.args.branch}")
+                    return "resolution-stale"
             err = self._merge_and_commit(tag, key, cur_base)
             if err:
                 return err
@@ -774,6 +797,163 @@ class Sync:
         )
         return 0
 
+    # -- conflict resolution (agent worker during soak) ------------------
+    @staticmethod
+    def _agent_conflicts(conflicts: list[str]) -> list[str]:
+        return [p for p in conflicts if p not in RESOLVERS and not p.startswith(PRESERVE_PREFIXES)]
+
+    def _resolution_id(self, tag: str, sha: str, base: str) -> str:
+        return f"{tag}__{sha[:12]}__{base[:12]}"
+
+    def _resolver_job_id(self) -> str:
+        if self.args.resolver_job_id:
+            return str(self.args.resolver_job_id).strip()
+        job_file = Path(__file__).resolve().parent / "RESOLVER_JOB_ID"
+        try:
+            return job_file.read_text(encoding="utf-8-sig").strip()
+        except OSError:
+            return ""
+
+    def _load_resolution(self, tag: str, sha: str, base: str, conflicts: list[str]) -> dict[str, dict] | None:
+        """Validate a worker resolution: same tag/sha/base, confined to conflicted paths, no markers."""
+        rid = self._resolution_id(tag, sha, base)
+        rdir = self.state_dir / "resolutions" / rid
+        rjson = rdir / "resolution.json"
+        try:
+            data = json.loads(rjson.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return None
+        if data.get("tag") != tag or data.get("sha") != sha or data.get("base") != base:
+            self.log(f"resolution {rid} metadata mismatch — ignoring")
+            return None
+        files = data.get("files")
+        allowed = set(self._agent_conflicts(conflicts))
+        if not isinstance(files, dict) or not files:
+            self.log(f"resolution {rid} has no files")
+            return None
+        out: dict[str, dict] = {}
+        marker = re.compile(r"^(<{7}|={7}|>{7})( |$)", re.MULTILINE)
+        for path, meta in files.items():
+            if not isinstance(path, str) or path.startswith("/") or ".." in Path(path).parts:
+                self.log(f"resolution {rid} has unsafe path {path!r}")
+                return None
+            if path not in allowed:
+                self.log(f"resolution {rid} touches non-conflicted path {path}")
+                return None
+            if not isinstance(meta, dict) or meta.get("action") not in ("write", "delete"):
+                return None
+            if meta["action"] == "delete":
+                out[path] = {"action": "delete"}
+                continue
+            src = (rdir / "files" / path).resolve()
+            files_root = (rdir / "files").resolve()
+            if files_root not in src.parents or not src.is_file():
+                return None
+            raw = src.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != meta.get("sha256"):
+                self.log(f"resolution {rid} hash mismatch for {path}")
+                return None
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                self.log(f"resolution {rid} non-UTF-8 file {path}")
+                return None
+            if marker.search(text):
+                self.log(f"resolution {rid} still has conflict markers in {path}")
+                return None
+            out[path] = {"action": "write", "data": raw}
+        for needed in allowed:
+            if needed not in out:
+                self.log(f"resolution {rid} does not cover conflicted path {needed}")
+                return None
+        return out
+
+    def _trigger_resolver(self, rid: str) -> None:
+        job_id = self._resolver_job_id()
+        if not job_id:
+            self.log("resolver job id missing (RESOLVER_JOB_ID beside driver) — cannot trigger conflict worker")
+            return
+        hermes = shutil.which("hermes") or str(Path.home() / ".local" / "bin" / "hermes")
+        try:
+            subprocess.Popen(
+                [hermes, "cron", "run", job_id],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+            self.log(f"triggered resolver job {job_id} for {rid}")
+        except OSError as exc:
+            self.log(f"could not trigger resolver job {job_id}: {exc}")
+
+    def _request_resolution(self, tag: str, sha: str, base: str, conflicts: list[str]) -> Path:
+        rid = self._resolution_id(tag, sha, base)
+        pending = self.state_dir / "pending_resolution.json"
+        prior: dict = {}
+        try:
+            prior = json.loads(pending.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            prior = {}
+        rdir = self.state_dir / "resolutions" / rid
+        rdir.mkdir(parents=True, exist_ok=True)
+        trigger = False
+        if prior.get("id") != rid or prior.get("status") in ("requested", "failed"):
+            age_h = (time.time() - _ts(str(prior.get("triggered_at", "")))) / 3600 if prior.get("triggered_at") else 999.0
+            if prior.get("status") == "failed":
+                age_h = (time.time() - _ts(str(prior.get("failed_at", "")))) / 3600 if prior.get("failed_at") else 999.0
+                trigger = age_h >= 24.0
+            elif prior.get("id") != rid:
+                trigger = True
+            else:
+                trigger = age_h >= 6.0
+        data = {
+            "id": rid, "tag": tag, "sha": sha, "base": base, "conflicts": conflicts,
+            "status": prior.get("status") if prior.get("id") == rid else "requested",
+            "created_at": prior.get("created_at") if prior.get("id") == rid else now(),
+            "requested_at": prior.get("requested_at") if prior.get("id") == rid else now(),
+            "triggered_at": prior.get("triggered_at", ""), "error": prior.get("error", ""),
+            "resolver_dir": str(rdir),
+        }
+        if data["status"] not in ("ready",):
+            data["status"] = "requested"
+        if trigger:
+            data["triggered_at"] = now()
+            self._write_pending(pending, data)
+            self._trigger_resolver(rid)
+        else:
+            self._write_pending(pending, data)
+        return pending
+
+    def _write_pending(self, pending: Path, data: dict) -> None:
+        tmp = pending.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
+        tmp.replace(pending)
+
+    def _preview_during_soak(self, tag: str, record: dict, sha: str, base: str) -> None:
+        """Before soak expires, preview conflicts so the conflict worker can use the soak window."""
+        result = self.classify(base, sha)
+        if result is None:
+            return
+        tier, conflicts = result
+        sensitive = self.sensitive_diff(base, sha) if (not self._is_rehearsal() and not self.args.allow_sensitive) else []
+        record["preview"] = {"tier": tier, "conflicts": conflicts, "sensitive": sensitive, "base": base, "sha": sha, "at": now()}
+        if sensitive:
+            record["status"] = "held"
+            self.notify(
+                f"sensitive:{tag}", ",".join(sensitive[:6]),
+                f"upstream-sync: {tag} touches fork-controlled path(s): {', '.join(sensitive[:6])} — holding",
+                repeat_hours=REALERT_HOURS,
+            )
+            return
+        needs_agent = self._agent_conflicts(conflicts)
+        if tier == 2 and needs_agent:
+            if self._load_resolution(tag, sha, base, conflicts) is not None:
+                record["resolution_ready"] = True
+                self.log(f"{tag}: resolution ready for {len(needs_agent)} conflict(s)")
+                return
+            pending = self._request_resolution(tag, sha, base, needs_agent)
+            record["resolution_request"] = str(pending)
+            self.log(f"{tag}: conflict preview requested resolution for {len(needs_agent)} path(s)")
+        elif tier <= 1:
+            self.log(f"{tag}: pre-soak preview tier {tier}, no agent conflicts")
+
     def _handle_record_sha(self, tag: str, sha: str) -> int | None:
         record = self.state["tags"].setdefault(tag, {})
         prior_sha = record.get("sha")
@@ -820,6 +1000,8 @@ class Sync:
             if age_h < soak_hours:
                 record.update({"status": "soaking", "soak_hours": soak_hours, "bump": bump, "updated": now()})
                 self.log(f"{tag}: soaked {age_h:.1f}h of {soak_hours:g}h ({bump}) — waiting")
+                if self.args.mode == "land" and not self._is_rehearsal():
+                    self._preview_during_soak(tag, record, sha, base)
                 self.mark_success()
                 return 0
         if self.args.mode == "land" and not self._is_rehearsal() and not self.args.tag:
@@ -833,6 +1015,15 @@ class Sync:
         return None
 
     def _finish_landed(self, tag: str, sha: str, preserved: list[str]) -> int:
+        pending = self.state_dir / "pending_resolution.json"
+        try:
+            data = json.loads(pending.read_text(encoding="utf-8-sig"))
+            if data.get("tag") == tag and data.get("sha") == sha:
+                data["status"] = "landed"
+                data["landed_at"] = now()
+                self._write_pending(pending, data)
+        except (OSError, ValueError):
+            pass
         head = git(self.repo, "rev-parse", "HEAD").stdout.strip()
         deferred = list(getattr(self, "_deferred_github", []) or preserved)
         record = self.state["tags"][tag]
@@ -846,6 +1037,35 @@ class Sync:
         )
         self.mark_success()
         return 0
+
+    def _record_handoff(self, tag: str, sha: str, base: str, conflicts: list[str], sensitive: list[str], first: bool) -> int:
+        handoff_path = self.handoff(tag, sha, base, conflicts, sensitive)
+        self.state["tags"].setdefault(tag, {})["handoff"] = str(handoff_path)
+        if sensitive and not conflicts:
+            why = f"touches sensitive path(s): {', '.join(sensitive[:4])}{' …' if len(sensitive) > 4 else ''}"
+        else:
+            why = (
+                f"needs a hand merge — {len(conflicts)} conflict(s): {', '.join(conflicts[:6])}"
+                f"{' …' if len(conflicts) > 6 else ''}"
+            )
+        self.notify(
+            f"tag:{tag}", "handoff",
+            f"upstream-sync: {tag} {why} (handoff: {handoff_path})",
+            repeat_hours=REALERT_HOURS,
+        )
+        if first:
+            self.log(f"{tag}: tier 2 handoff, conflicts={conflicts} sensitive={sensitive}")
+        self.mark_success()
+        return 0
+
+    def _accept_tier2_resolution(self, tag: str, sha: str, base: str, conflicts: list[str], sensitive: list[str]) -> bool:
+        if sensitive or self.args.mode != "land":
+            return False
+        resolution = self._load_resolution(tag, sha, base, conflicts)
+        if resolution is None:
+            return False
+        self._resolution = resolution
+        return True
 
     def _apply_arming_latch(self) -> None:
         if self.args.mode != "land" or self._is_rehearsal():
@@ -909,36 +1129,25 @@ class Sync:
         if result is None:
             return self._error("merge-tree", tag)
         tier, conflicts = result
+        self._current_conflicts = conflicts
+        self._resolution = None
         sensitive = self.sensitive_diff(base, sha) if (not self._is_rehearsal() and not self.args.allow_sensitive) else []
         if sensitive and tier < 2:
             tier = 2
+        resolution_used = self._accept_tier2_resolution(tag, sha, base, conflicts, sensitive) if tier == 2 else False
+        if resolution_used:
+            tier = 1
         preserved = self.preserve_paths(base, sha)
-        status = "clean" if tier == 0 else ("clean" if tier == 1 else "handoff")
+        status = "clean" if tier in (0, 1) else "handoff"
         first_sighting = record.get("status") != status or record.get("sha") != sha
         record.update({
             "status": status, "tier": tier, "conflicts": conflicts, "sensitive": sensitive,
             "deferred_github": preserved, "base": base, "updated": now(), "mode": self.args.mode,
+            "resolution_used": resolution_used,
         })
 
         if tier == 2:
-            handoff_path = self.handoff(tag, sha, base, conflicts, sensitive)
-            record["handoff"] = str(handoff_path)
-            if sensitive and not conflicts:
-                why = f"touches sensitive path(s): {', '.join(sensitive[:4])}{' …' if len(sensitive) > 4 else ''}"
-            else:
-                why = (
-                    f"needs a hand merge — {len(conflicts)} conflict(s): {', '.join(conflicts[:6])}"
-                    f"{' …' if len(conflicts) > 6 else ''}"
-                )
-            self.notify(
-                f"tag:{tag}", "handoff",
-                f"upstream-sync: {tag} {why} (handoff: {handoff_path})",
-                repeat_hours=REALERT_HOURS,
-            )
-            if first_sighting:
-                self.log(f"{tag}: tier 2 handoff, conflicts={conflicts} sensitive={sensitive}")
-            self.mark_success()
-            return 0
+            return self._record_handoff(tag, sha, base, conflicts, sensitive, first_sighting)
 
         if self.args.mode == "land":
             outcome = self.land(tag, base, sha)
@@ -984,6 +1193,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="Pinned MANIFEST.sha256 checked by the ARMED latch (default: beside this script).")
     parser.add_argument("--armed-file", default=os.environ.get("UPSTREAM_SYNC_ARMED_FILE", ""),
                         help="ARMED latch file containing sha256(MANIFEST.sha256) (default: beside this script).")
+    parser.add_argument("--resolver-job-id", default=os.environ.get("UPSTREAM_SYNC_RESOLVER_JOB_ID", ""),
+                        help="Hermes cron job id that resolves Tier-2 conflicts during the soak window.")
     return parser.parse_args(argv)
 
 

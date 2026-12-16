@@ -19,6 +19,30 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-16 — automatic Tier-2 conflict resolution worker during the soak window
+
+- **Why**: automatic landing was on, but non-deterministic conflicts fell back to a Tier-2 handoff.
+- **Driver**: while a release soaks, the driver previews conflicts with `git merge-tree`; if the
+  preview is Tier 2 (non-sensitive, non-deterministic) it writes `pending_resolution.json` and
+  triggers the Hermes cron agent job `upstream-sync-resolve` (id stored beside the deployed driver
+  in `RESOLVER_JOB_ID`; retried at most every 6h during soak, failures at most daily). The agent
+  works only in `~/repos/hermes-agent-upstream-sync-resolver` via
+  `~/.hermes/scripts/upstream_sync_resolver_prepare.sh`, resolves only the conflicted paths
+  (FORK.md entries as the intent record), never pushes, and packages the result with
+  `upstream_sync_resolver_package.py` into `<state>/resolutions/<tag>__<sha12>__<base12>/`.
+  The driver accepts a resolution only when tag/sha/base match, every path is in the conflicted
+  set (nothing broader), hashes match, UTF-8 text, no conflict markers; otherwise it stays Tier 2.
+  On push-race base changes the resolution is revalidated or rejected as `resolution-stale`.
+  Sensitive fork-tooling changes still hold and never reach the worker. The full gate still runs
+  before landing; the agent never pushes.
+- **Evidence**: unit tests 16 passed (valid resolution lands a conflict; extra-path and
+  marker-tainted resolutions rejected); live worker run on synthetic tag v1.0.5-rehearsal3
+  (pm/environments.py conflict) resolved to `except (OSError, ValueError, KeyError, AssertionError)`
+  keeping the fork guard comment; driver landed it to a throwaway ref after gate; see detail file.
+- **Still not true**: worker relies on the main model and may report blocked; broader fork changes
+  still require a normal fork commit to main first; contract gate/pre_push pinning and gate
+  sandbox remain later.
+
 ### 2026-12-16 — upstream sync goes automatic: soak from first sighting, .github preserved, armed latch, pinned judge, out-of-band watchdog
 
 - **Why**: the owner rejected report-only/per-release "go" — automatic landing is the point; Fable's
