@@ -19,6 +19,23 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-16 — the managed-scope policy-reader test is checkout-location independent
+
+- **Symptom**: `hermes update` on the MacBook pulled v1.0.5, ran the fork contract gate and rolled
+  back: `tests/hermes_cli/test_managed_scope_policy_readers.py::test_passive_update_check_honors_a_managed_opt_out`
+  failed with `TEST BUG: file I/O against the REAL hermes home: /Users/adam.durham/.hermes/manifest.json`
+  — while the same file passes on the workstation and in a /tmp worktree.
+- **Cause**: the test calls `check_for_updates(install_root=tmp, home=tmp)`, but `read_install_stamp`
+  resolves its manifest from the checkout's grandparent; the Mac's live checkout sits at
+  `~/.hermes/hermes-agent`, so the grandparent is the real hermes home and `tests/home_io_guard.py`
+  refuses the read. A checkout outside `~/.hermes` never trips it.
+- **Fix**: the test monkeypatches `hermes_cli.steward.read_install_stamp` to return `{}` (no stamp) for
+  the duration of the test, so it touches only its tmp tree.
+- **Evidence**: `scripts/run_tests.sh tests/hermes_cli/test_managed_scope_policy_readers.py` 6
+  passed.
+- **Still not true**: the stubbed read means the stamp-version branch of `check_for_updates` is not
+  exercised by this test (it was not the managed opt-out path under test anyway).
+
 ### 2026-12-16 — synced fork onto upstream v1.0.5
 
 - **Symptom**: the fork was on v1.0.4 (`3158e0779ad`); upstream `v1.0.5` (`e84079c3952`, 1,498 commits,

@@ -41,6 +41,12 @@ def test_passive_update_check_honors_a_managed_opt_out(homes, tmp_path, monkeypa
     """The startup/banner check (passive) must stop before any network when the admin pins updates.check off."""
     from hermes_cli import source_check
 
+    # The install-stamp reader resolves its manifest from the checkout's grandparent
+    # (``<parent>/.hermes/manifest.json``): inside a checkout living under the real
+    # ~/.hermes (the Mac's ~/.hermes/hermes-agent) that is the user's real home and
+    # home_io_guard refuses it. Stub it so the test reads only its own tmp tree.
+    monkeypatch.setattr("hermes_cli.steward.read_install_stamp", lambda *args, **kwargs: {})
+
     home, managed, reset = homes
     root = tmp_path / "checkout"
     root.mkdir()
