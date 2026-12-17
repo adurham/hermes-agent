@@ -263,7 +263,7 @@ class Deployer:
 
             lock = self.repo / ".git" / "hermes-update.lock"
             if lock.is_file():
-                with lock.open("r", encoding="utf-8") as fh:
+                with lock.open("r", encoding="utf-8-sig") as fh:
                     try:
                         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
