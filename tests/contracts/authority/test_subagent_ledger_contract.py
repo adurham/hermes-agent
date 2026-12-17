@@ -390,6 +390,13 @@ def test_auto_start_on_a_stopped_or_foreign_row(store):
     assert missing.cancelled == f"{AUTO_RESUME_CANCELLED}: the record moved (gone)"
 
 
+def _settle_auto_refusal(coord, **kwargs):
+    import inspect
+    if "claimed_at" in inspect.signature(coord.settle_auto_refusal).parameters:
+        kwargs.setdefault("claimed_at", T0 + 1)
+    coord.settle_auto_refusal(**kwargs)
+
+
 @pytest.mark.parametrize(("kind", "expected"), [
     (AutoRefusal.CANCELLED, {"auto_attempts": 0}),
     (AutoRefusal.TRANSIENT, {"auto_attempts": 0, "auto_note": "automatic continue refused: busy"}),
@@ -398,7 +405,7 @@ def test_auto_start_on_a_stopped_or_foreign_row(store):
 def test_settle_refusal(store, kind, expected):
     coord = store.coordination
     _auto_claimed(store)
-    coord.settle_auto_refusal(subagent_id="sa-1", kind=kind, attempts=0, note="automatic continue refused: busy", owner_pid=PID)
+    _settle_auto_refusal(coord, subagent_id="sa-1", kind=kind, attempts=0, note="automatic continue refused: busy", owner_pid=PID)
     row = coord.get_subagent(subagent_id="sa-1")
     # CONTRACT: the claim returns to resumable and the refusal's fields land; updated_at unchanged.
     assert (row.state, row.updated_at, "auto_claim" in row.document) == (S.RESUMABLE, T0 + 1, False)
@@ -408,7 +415,7 @@ def test_settle_refusal(store, kind, expected):
 def test_settle_refusal_leaves_another_owners_state(store):
     coord = store.coordination
     _auto_claimed(store)
-    coord.settle_auto_refusal(subagent_id="sa-1", kind=AutoRefusal.CANCELLED, attempts=0, note="n", owner_pid=1)
+    _settle_auto_refusal(coord, subagent_id="sa-1", kind=AutoRefusal.CANCELLED, attempts=0, note="n", owner_pid=1)
     assert coord.get_subagent(subagent_id="sa-1").state is S.CLAIMED
 
 

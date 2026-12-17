@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- v1.0.6 merge: upstream grew this file from 1958 to 2009 lines (cap 2000) with route-order/relay admission code; the fork adds no lines here
 """Gateway-owned live sessions and canonical durable FIFO scheduling.
 
 Only the runtime bootstrap holding profile ownership may initialize this service.
