@@ -22,7 +22,6 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from datetime import UTC, datetime
 from pathlib import Path
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -32,7 +31,7 @@ OWNER_PUB_NAMES = ("hermes_owner_signing.pub", "id_ed25519_amdworkstation_signin
 
 
 def now() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 class Deployer:
@@ -252,7 +251,7 @@ class Deployer:
     def update(self, tag: str, requested_sha: str, target: str, state: dict, allowed: Path) -> int:
         old_sha = self.git("rev-parse", "HEAD").stdout.strip()
         old_branch = self.git("branch", "--show-current").stdout.strip() or "main"
-        snapdir = self.state_dir / "deploy_snapshots" / f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{old_sha[:12]}"
+        snapdir = self.state_dir / "deploy_snapshots" / f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{old_sha[:12]}"
         snapdir.mkdir(parents=True, exist_ok=True)
         quick = snapdir / "quick.zip"
         proc = self.run_cmd([self.hermes, "backup", "-q", "-o", str(quick)], timeout=300)
