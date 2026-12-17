@@ -19,6 +19,17 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-17 — root-disk alerting and vault offload
+
+- **Added** the out-of-band watchdog script to the canonical repo
+  (`scripts/fork/upstream_sync/watchdog.sh`) and a root-filesystem usage check: alerts Discord
+  via the existing `alert` gate when `/` exceeds `UPSTREAM_SYNC_DISK_WARN_PCT` (default 75%,
+  once per day per key) and a separate critical alert over 90%.
+- **Cleanup**: moved cold data from the SSD to `/mnt/vault/ssd-offload/20261217/` (PS5 fpkg
+  workspace with a scratch symlink, old root/profile state snapshots, and the cold sunnypilot
+  repo with a symlink) to restore headroom; `~/backups/ps5-loader` was left untouched per its
+  DO-NOT-DELETE second-copy rule.
+
 ### 2026-12-17 — canary deployer no longer re-runs updates or forces a full backup
 
 - **Incident**: after v1.0.6 landed, a desktop update at 02:24 UTC was interrupted when its own
