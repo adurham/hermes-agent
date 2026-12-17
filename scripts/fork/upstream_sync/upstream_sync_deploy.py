@@ -12,7 +12,6 @@ inside the Hermes cron turn that lands the merge.
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 import re
@@ -378,6 +377,8 @@ class Deployer:
                 shutil.rmtree(tmp, ignore_errors=True)
 
     def run(self) -> int:
+        import fcntl  # POSIX-only: imported lazily so the module imports on Windows
+
         lock_path = self.state_dir / f"deploy-{self.args.mode}.lock"
         lock_fh = lock_path.open("w", encoding="utf-8")
         try:
