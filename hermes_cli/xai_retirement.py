@@ -142,7 +142,9 @@ def apply_migration(
         return unchanged
 
     from hermes_yaml import ROUNDTRIP_YAML_WIDTH
-    yaml = YAML(typ="rt")
+    # pure=True: keep every YAML read on the pure parser (the C extension _ruamel_yaml
+    # segfaulted the gateway inside a config read on 2026-12-17).
+    yaml = YAML(typ="rt", pure=True)
     yaml.width = ROUNDTRIP_YAML_WIDTH
     yaml.preserve_quotes = True
     with config_path.open("r", encoding="utf-8-sig") as fh:  # config-reader: ok — file tooling (gated above)

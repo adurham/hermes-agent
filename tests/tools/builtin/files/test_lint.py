@@ -386,3 +386,22 @@ def test_shell_linter_uses_native_windows_path():
     assert res.skipped is False
     node_cmds = [c for c in commands if "node --check" in c]
     assert node_cmds and "C:/Users/alice/app/main.js" in node_cmds[0]
+
+
+def test_yaml_lint_uses_the_pure_parser(monkeypatch):
+    """The write gate must not run the C parser (_ruamel_yaml) on agent-written YAML: it
+    segfaulted the gateway inside a config read on 2026-12-17, taking the whole process down."""
+    import ruamel.yaml
+
+    real = ruamel.yaml.YAML
+    seen = []
+
+    class _Recording(real):
+        def __init__(self, *a, **kw):
+            seen.append(kw.get("pure", a[1] if len(a) > 1 else False))
+            super().__init__(*a, **kw)
+
+    monkeypatch.setattr(ruamel.yaml, "YAML", _Recording)
+    ok, _ = _lint_yaml("a: 1\n")
+    assert ok is True
+    assert seen == [True]

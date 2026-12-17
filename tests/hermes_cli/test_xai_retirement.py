@@ -106,3 +106,23 @@ class TestMigrationSemantics:
 # ---------------------------------------------------------------------------
 # Module-level constants sanity
 # ---------------------------------------------------------------------------
+
+
+def test_apply_migration_loads_with_the_pure_parser(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    import ruamel.yaml
+
+    real = ruamel.yaml.YAML
+    seen = []
+
+    class _Recording(real):
+        def __init__(self, *a, **kw):
+            if (a and a[0] == "rt") or kw.get("typ") == "rt":
+                seen.append(kw.get("pure", a[1] if len(a) > 1 else False))
+            super().__init__(*a, **kw)
+
+    monkeypatch.setattr(ruamel.yaml, "YAML", _Recording)
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("model:\n  provider: xai\n  model: grok-3\n", encoding="utf-8")
+    apply_migration(cfg, [RetirementIssue("model.model", "grok-3", "grok-4")], backup=False)
+    assert seen == [True]

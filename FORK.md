@@ -43,7 +43,10 @@ what is still not true.
   `FileBackend.read_path` caches the parse on `file_cache_version` (stat signature + racy
   content digest, so a same-tick same-size rewrite misses) and returns a `deepcopy` (0.47 ms):
   an unchanged config costs one signature probe + copy. `_systemd_scope_argv` adds
-  `--property MemorySwapMax=0` when it sets `MemoryMax=`.
+  `--property MemorySwapMax=0` when it sets `MemoryMax=`. The two remaining in-process
+  `YAML(...)` sites that defaulted to the C parser — the write-gate YAML lint
+  (`tools/builtin/files/lint.py`) and the xAI retirement rewrite (`hermes_cli/xai_retirement.py`)
+  — also pass `pure=True`.
 - **Evidence**: `tests/test_hermes_yaml.py` asserts `safe_load` constructs `YAML(..., pure=True)`
   and `roundtrip_yaml().pure is True`; `tests/hermes_cli/test_config_backend_read_path_cache.py`
   proves one parse per unchanged file, caller isolation (mutating the result does not poison
@@ -52,9 +55,13 @@ what is still not true.
   117 config/scope tests plus 18 `test_process_registry` memory/scope tests passed. Live
   without a restart: the prefix drop-in `~/.config/systemd/user/hermes-worker-.scope.d/50-swap.conf`
   applies `MemorySwapMax=0` to the running gateway's next terminal scope (verified on a probe
-  scope: `DropInPaths=...50-swap.conf`, `MemorySwapMax=0`).
-- **Still not true**: the running gateway (pid 815708) keeps the C parser and the old scope
-  argv until its next start (no restart was allowed). No core file survived to name the crash
+  scope: `DropInPaths=...50-swap.conf`, `MemorySwapMax=0`). `tests/tools/builtin/files/test_lint.py`
+  and `tests/hermes_cli/test_xai_retirement.py` assert the pure parser at both sites.
+- **Still not true**: the restart the earlier note could not make happened on its own — the
+  `hermes update` started at 02:09:57 (`hermes-update-sessions-1797494965.service`) sent SIGUSR1
+  requesting a graceful restart, the gateway waited out its 1800 s bound, and systemd restarted
+  it at 02:42:49 (pid 815708 -> 987645, restart counter 6), so the running gateway now serves the
+  pure parser, the config parse cache and the scope argv with `MemorySwapMax=0`. No core file survived to name the crash
   mechanism (apport: "executable does not belong to a package") and bad RAM was not ruled out
   (memcanary last reported corruption 2026-12-03). `memcanary.service`'s `MemoryHigh=1900M`
   sat below its 1.95 GB working set (17487 high events, 1.06 GiB swapped/cached); fixed the

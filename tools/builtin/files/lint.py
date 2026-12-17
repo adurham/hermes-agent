@@ -107,7 +107,9 @@ def _lint_yaml_inproc(content: str) -> tuple[bool, str]:
     except ImportError:
         return True, "__SKIP__"
     try:
-        for _event in YAML(typ="safe").parse(content):
+        # pure=True: the C parser (_ruamel_yaml) segfaulted the gateway in a config read
+        # (2026-12-17); the write gate must not run it on agent-written YAML either.
+        for _event in YAML(typ="safe", pure=True).parse(content):
             pass
         return True, ""
     except YAMLError as e:
