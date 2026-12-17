@@ -57,8 +57,10 @@ what is still not true.
   argv until its next start (no restart was allowed). No core file survived to name the crash
   mechanism (apport: "executable does not belong to a package") and bad RAM was not ruled out
   (memcanary last reported corruption 2026-12-03). `memcanary.service`'s `MemoryHigh=1900M`
-  sits below its 1.95 GB working set (17487 high events, 1.06 GiB swapped/cached) and needs
-  root to fix. The 23:12-23:27 PSI window (avail fell ~17 GB, no swap growth) is not explained
+  sat below its 1.95 GB working set (17487 high events, 1.06 GiB swapped/cached); fixed the
+  same night through the root helper (drop-in `50-memory-limits.conf`: `MemoryHigh=infinity`,
+  `MemoryMax=8G`, `MemorySwapMax=0` — 4G OOM-killed the canary because its build transient
+  peaks 4.6G; after the restart memory.events is all zero and it stays resident). The 23:12-23:27 PSI window (avail fell ~17 GB, no swap growth) is not explained
   by the capped scopes and was not traced further.
 
 ### 2026-12-17 — conversation lists leave out one-shot, kanban and tool runs unless asked
