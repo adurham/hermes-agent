@@ -90,3 +90,23 @@ tmpfs exposing only the staging repo (rw), a fresh gate work dir, the pinned dep
 `~/.hermes` config/plugins, no tokens, no network. `--sandbox auto|on|off` overrides (auto
 sandboxes the default pinned gate only; custom `--gate-cmd` test commands run unsandboxed).
 Dependency-changing releases may fail the sandboxed gate closed and go to handoff.
+
+## Machine-account helper, promotion deployers, dead-man
+
+The bot keys live under `/var/lib/upstream-sync/keys` (owned by the `upstream-sync` account) and
+are only used by the root-owned `/usr/local/sbin/upstream-sync-land` helper (sudoers rule for
+adam): `sign-commit` signs a merge commit and updates staging main, `push` pushes a signed commit
+to `refs/heads/main` or `refs/heads/upstream-sync/*` after checking remote main is its parent,
+`sign-tag` signs+pushes `<tag>-promoted`. When the private key is absent the driver uses the
+helper; tests use `--signing-key` directly. A production land writes `deploy_request.json`; after
+`PROMOTE_HOURS` (default 4h) and a verified workstation deploy, the driver promotes the landed
+SHA with a signed tag.
+
+`upstream_sync_deploy.py` implements both canary deployers: workstation systemd user service +
+15-minute timer acting on the deploy request, and Mac launchd agent every 30 minutes polling the
+newest promoted tag (HID idle >= 300s). Both verify signatures, run `hermes update` with a quick
+backup, verify HEAD/signature, version, health (`/api/health` commit), an agent turn and (on the
+workstation) the sync cron job; failures roll back, mark the SHA rejected and alert Discord.
+`adurham/hermes-deadman` holds an hourly Actions workflow that alerts Discord if the watchdog's
+heartbeat branch is >3h stale or `last_success` >14h old; the local watchdog pushes the heartbeat
+and checks the workflow's last run, so each covers the other.

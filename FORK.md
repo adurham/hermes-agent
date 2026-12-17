@@ -19,6 +19,48 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-17 — machine-account Unix isolation, promotion canary deployers and external dead-man
+
+- **Unix key isolation**: bot signing/deploy keys now live under `/var/lib/upstream-sync/keys`
+  owned by the `upstream-sync` system account (0700 dir), unreadable by `adam.durham`; root-owned
+  `/usr/local/sbin/upstream-sync-land` (sudoers NOPASSWD for adam) validates its own repo path,
+  SHAs and refs, then creates signed merge commits (`sign-commit`), pushes signed commits
+  (`push`, parent must equal remote main) or signs+pushes promoted tags (`sign-tag`). Driver
+  `sync_upstream_release.py` switches to helper mode when the private key is absent (unit tests
+  still use a temp `--signing-key`), writes `deploy_request.json` on a production land, and
+  `maybe_promote` signs a `<tag>-promoted` tag once `PROMOTE_HOURS` (4h) after landing and the
+  workstation deployer recorded `last_success` for that SHA. GitHub machine account creation
+  remains a human step (email verification); commits still verify under the owner's account.
+- **Canary deployers**: `upstream_sync_deploy.py` (workstation systemd user service+timer every
+  15m; Mac launchd agent every 30m with 300s HID idle gate). Workstation acts on
+  `deploy_request.json`, Mac polls newest `*-promoted` tag; both verify signatures against the
+  bot + owner public keys, update via `hermes update --branch main --channel main` after a quick
+  backup snapshot, assert HEAD==target and signature, check version, health (`/api/health` commit)
+  and agent turn (plus sync cron job on the workstation), roll back and mark the SHA rejected on
+  failure, and report to Discord. Mac LaunchAgent installed/loaded via a separate Terminal shell
+  (gateway blocks launchctl); Mac script is Python 3.9 compatible.
+- **External dead-man**: public repo `adurham/hermes-deadman` with hourly Actions workflow
+  `deadman.yml` (push via write deploy key; Discord bot token/channel as repo secrets). The
+  systemd watchdog now pushes `heartbeat.json` (state copy + timestamp) to the `heartbeat` branch
+  every hour and checks the workflow's latest run via GitHub API; the workflow alerts Discord
+  when heartbeat >3h old or `last_success` >14h. Mutual coverage.
+- **Evidence**: 17 unit tests pass; helper rehearsal `v1.0.5-rehearsal6` landed
+  `e33dff9a2fc9` through helper sign-commit + bwrap gate + helper push, GitHub verified true;
+  helper sign-tag rehearsal created/verified a signed promoted tag (deleted after); workstation
+  dry-run and Mac dry-run accepted a signed commit/tag and printed would-deploy; LaunchAgent
+  loaded (`run interval 1800`) and ran (skipped busy); deadman workflow run 49954463849 green;
+  watchdog heartbeat push logged and API check clean; Discord post/delete test 200/204.
+- **Incident cleaned**: during the broken-helper window an unsigned rehearsal merge commit
+  (`1b3070c9f14`, `v1.0.5-rehearsal5`) was accidentally pushed on top of main because the local
+  staging branch still held it when the helper fix was committed. Removed the leaked file in
+  bot-signed `210e5933f0b` (GitHub verified true); the unsigned commit remains in history
+  (non-fast-forward ruleset blocks rewriting). Lesson: reset staging before committing a fix.
+- **Still not true**: no GitHub machine account (human); real promotion + live machine deployment
+  not yet exercised end to end (first real landing after v1.0.6 will test); deployer rollback is
+  best-effort (git reset + `hermes import` + gateway restart) and not yet exercised live; gh token
+  still carries `admin:ssh_signing_key`; v1.0.6 is held on sensitive paths; a42a3b2 write-up and
+  paused upstream-plugins-merge remain.
+
 ### 2026-12-16 — the `claude-code` web child drops an inherited `ANTHROPIC_BASE_URL`, and the boundary baseline takes v1.0.5's sites
 
 - **Symptom**: two unrelated things. (1) The web provider's child inherited `ANTHROPIC_BASE_URL`, so a proxy or gateway set
