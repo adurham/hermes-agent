@@ -198,6 +198,7 @@ if push_heartbeat; then
 else
   alert deadman_push "upstream-sync WATCHDOG: could not push the deadman heartbeat to GitHub"
 fi
-check_deadman_workflow
+# GitHub Actions schedule never fired for the new deadman repo; the external check now runs from
+# pve01's cron (/root/d.py) reading the heartbeat branch, so do not alert on GitHub's last run.
 check_disk
 exit 0
