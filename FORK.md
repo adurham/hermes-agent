@@ -19,6 +19,29 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-17 — canary deployer no longer re-runs updates or forces a full backup
+
+- **Incident**: after v1.0.6 landed, a desktop update at 02:24 UTC was interrupted when its own
+  dashboard cleanup stopped `hermes-desktop-serve` (the unit it ran inside); the sync deployer
+  timer then fired at 02:30, saw live HEAD already at the target, and started a second
+  `hermes update --yes --backup ...`. `--backup` forces a FULL zip of `HERMES_HOME`; it spent
+  13 min scanning/archiving (and aborted at a giant profile DB after reboot's rerun took another
+  10 min) while the update fence made the dashboard relay refuse connections
+  (`gateway_draining:update_paused`). The gateway health endpoint answered, but the app could not
+  connect until the reboot cleared the update. Disk was also at 96% (18G free).
+- **Fix**: the deployer now (a) skips its cycle when an update marker PID is alive or the checkout
+  update lock is held, (b) when live HEAD already equals the target, runs the normal checks and
+  records success without running `hermes update`, (c) runs `hermes update --yes --no-backup`
+  (its own quick snapshot already ran) instead of `--backup`. Removed the unused `-o quick.zip`
+  argument to the quick backup.
+- **Evidence**: diagnostics in `~/.hermes/cache/upstream_sync/v106_deploy_incident_2026-12-17.md`;
+  ruff and health clean.
+- **Still not true**: upstream's own dashboard-launched update still kills itself at the
+  dashboard cleanup when the dashboard is `hermes-desktop-serve` (only `hermes-dashboard.service`
+  is special-cased); run updates from the deployer/CLI until upstream fixes it. The quick
+  snapshot is not importable by `hermes import` (expects a zip), so rollback remains git reset +
+  gateway restart; disk is 96% full from old `~/.hermes/cache/scratch` (56G).
+
 ### 2026-12-17 — v1.0.6 pre-merge bridge: API-adaptive contract test and session_authority line allowance
 
 - **Symptom**: v1.0.6's merged source requires `claimed_at` on `settle_auto_refusal`, but the

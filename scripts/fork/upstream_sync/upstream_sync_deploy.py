@@ -248,21 +248,73 @@ class Deployer:
             self.notify(f"upstream-sync DEPLOY FAILED on {self.args.mode}: {tag} {sha[:11]} — {reason}")
         return 0
 
+    def update_in_progress(self) -> str | None:
+        """Describe a live update owning the install (another ``hermes update``), or None."""
+        marker = self.home / ".hermes" / ".hermes-update-in-progress"
+        try:
+            first = marker.read_text(encoding="utf-8-sig").splitlines()[0].strip()
+            pid = int(first)
+            if pid > 0 and Path(f"/proc/{pid}").exists():
+                return f"update marker pid {pid}"
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            import fcntl
+
+            lock = self.repo / ".git" / "hermes-update.lock"
+            if lock.is_file():
+                with lock.open("r", encoding="utf-8") as fh:
+                    try:
+                        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return "checkout update lock held"
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return None
+
+    def run_checks(self, head: str) -> list[str]:
+        """Run the post-deploy checks; return failure descriptions (empty means green)."""
+        checks = [("version", lambda: self.check_version(head)), ("health", lambda: self.check_health(head))]
+        if self.args.mode == "workstation":
+            checks.append(("sync-job", self.check_sync_job))
+        checks.append(("agent-turn", self.check_agent_turn))
+        failures: list[str] = []
+        for name, check in checks:
+            ok, why = check()
+            if not ok:
+                failures.append(f"{name}: {why}")
+        return failures
+
     def update(self, tag: str, requested_sha: str, target: str, state: dict, allowed: Path) -> int:
         old_sha = self.git("rev-parse", "HEAD").stdout.strip()
         old_branch = self.git("branch", "--show-current").stdout.strip() or "main"
+        busy = self.update_in_progress()
+        if busy:
+            self.log(f"another update is running ({busy}); skipping this deploy cycle")
+            return 0
+        if old_sha == target and not self.args.dry_run:
+            self.log(f"HEAD already at {target[:12]}; verifying instead of re-running update")
+            failures = self.run_checks(target)
+            if not failures:
+                state["last_success"] = {"tag": tag, "sha": target, "requested_sha": requested_sha,
+                                        "old_sha": old_sha, "at": now()}
+                self.save_state(state)
+                self.log(f"verified {tag} {target[:12]} already deployed (no update needed)")
+                self.notify(f"upstream-sync DEPLOYED on {self.args.mode}: {tag} {target[:11]} (already at target)")
+                return 0
+            self.log(f"HEAD already at {target[:12]} but checks failed ({failures[0]}); running update")
         snapdir = self.state_dir / "deploy_snapshots" / f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{old_sha[:12]}"
         snapdir.mkdir(parents=True, exist_ok=True)
         quick = snapdir / "quick.zip"
-        proc = self.run_cmd([self.hermes, "backup", "-q", "-o", str(quick)], timeout=300)
+        proc = self.run_cmd([self.hermes, "backup", "-q", "-l", "upstream-deploy"], timeout=300)
         if proc.returncode != 0:
             self.log(f"pre-update backup failed rc={proc.returncode}: {proc.stderr.strip()[:200]}")
-            quick = None
         self.log(f"deploying {tag} {requested_sha[:12]} target={target[:12]} old={old_sha[:12]}")
         if self.args.dry_run:
             print(f"DRY-RUN would deploy {tag} {target}")
             return 0
-        upd = self.run_cmd([self.hermes, "update", "--yes", "--backup", "--branch", "main", "--channel", "main"],
+        upd = self.run_cmd([self.hermes, "update", "--yes", "--no-backup", "--branch", "main", "--channel", "main"],
                        timeout=1800, cwd=self.repo)
         if upd.returncode != 0:
             tail = (upd.stderr or upd.stdout).strip()[-400:]
@@ -276,15 +328,10 @@ class Deployer:
         if not ok:
             self.rollback(old_sha, old_branch, quick, f"HEAD signature: {why}")
             return self.reject(requested_sha, tag, f"deployed HEAD signature: {why}", state)
-        checks = [("version", lambda: self.check_version(head)), ("health", lambda: self.check_health(head))]
-        if self.args.mode == "workstation":
-            checks.append(("sync-job", self.check_sync_job))
-        checks.append(("agent-turn", self.check_agent_turn))
-        for name, check in checks:
-            ok, why = check()
-            if not ok:
-                self.rollback(old_sha, old_branch, quick, f"{name}: {why}")
-                return self.reject(requested_sha, tag, f"{name}: {why}", state)
+        failures = self.run_checks(head)
+        if failures:
+            self.rollback(old_sha, old_branch, quick, failures[0])
+            return self.reject(requested_sha, tag, failures[0], state)
         state["last_success"] = {"tag": tag, "sha": head, "requested_sha": requested_sha, "old_sha": old_sha, "at": now()}
         self.save_state(state)
         self.log(f"deployed {tag} {head[:12]} (was {old_sha[:12]})")
