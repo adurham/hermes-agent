@@ -647,7 +647,10 @@ class Sync:
         return tier, conflicts
 
     def sensitive_diff(self, base: str, tag: str) -> list[str]:
-        proc = git(self.repo, "diff", "--name-only", base, tag, timeout=120)
+        mb = git(self.repo, "merge-base", base, tag).stdout.strip()
+        if not mb:
+            return []
+        proc = git(self.repo, "diff", "--name-only", mb, tag, timeout=120)
         if proc.returncode != 0:
             return []
         hits = []

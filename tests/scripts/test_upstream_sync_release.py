@@ -176,6 +176,19 @@ def test_sensitive_path_forces_handoff(tmp_path: Path) -> None:
     assert "Sensitive paths" in (tmp_path / "state" / "handoff" / "v9.9.0.md").read_text()
 
 
+def test_fork_only_paths_do_not_count_as_sensitive(tmp_path: Path) -> None:
+    upstream, fork_work, origin = _sandbox(
+        tmp_path,
+        upstream_change={"docs/keep.txt": "keep\nmore\n"},
+        fork_change={"scripts/fork/own.txt": "fork tooling\n"},
+    )
+    result = _run(tmp_path, fork_work, origin, upstream, "v9.9.0")
+    assert result.returncode == 0, result.stderr
+    assert "clean merge" in result.stdout
+    tag_state = _state(tmp_path)["tags"]["v9.9.0"]
+    assert tag_state["tier"] == 0 and tag_state["sensitive"] == []
+
+
 def test_land_mode_to_rehearsal_ref_signs_and_skips_hooks(tmp_path: Path) -> None:
     upstream, fork_work, origin = _sandbox(tmp_path, upstream_change={"docs/keep.txt": "keep\nmore\n"})
     # First run bootstraps the staging clone; install a failing hook to prove land mode does not rely on hooks.

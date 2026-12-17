@@ -19,6 +19,23 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-17 — sensitive-path check diffs from the merge base, not the fork tip
+
+- **Symptom**: upstream `v1.0.6` was held as touching fork-controlled paths even though the
+  upstream diff never touches `scripts/fork/**`; the hold listed every fork-only file as a
+  deletion.
+- **Cause**: `sensitive_diff` compared the whole fork tip (`base`) to the upstream tag, so every
+  path that exists only in the fork showed up as deleted; every future release would hold the same
+  way and re-alert daily.
+- **Fix**: resolve `git merge-base <base> <tag>` first and diff that base..tag, so only changes the
+  release actually brings in are tested against `SENSITIVE_PREFIXES`. Added
+  `test_fork_only_paths_do_not_count_as_sensitive`.
+- **Evidence**: 18 unit tests pass; v1.0.6 now classifies as Tier 2 only by its real conflicts
+  (`agent/prompt_builder.py`, `apps/desktop/src/app/contrib/wiring.tsx`,
+  `hermes_cli/env_loader.py`) with `sensitive=[]` once checked against merge base `e84079c39520`.
+- **Still not true**: the state file's existing `held` record is re-evaluated on the next run;
+  the manual v1.0.6 landing still needs a resolution for those three files.
+
 ### 2026-12-17 — machine-account Unix isolation, promotion canary deployers and external dead-man
 
 - **Unix key isolation**: bot signing/deploy keys now live under `/var/lib/upstream-sync/keys`
