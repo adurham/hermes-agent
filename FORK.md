@@ -31,8 +31,9 @@ what is still not true.
   was left untouched per its DO-NOT-DELETE second-copy rule.
 - **Dead-man**: GitHub Actions schedule never fired on the new deadman repo (only manual
   dispatches appeared), so the external heartbeat check now runs from pve01 cron
-  (`/root/d.py`, every 15 min, reading the `heartbeat` branch through the GitHub API and posting
-  to Discord); the local watchdog no longer alerts on GitHub's last workflow run.
+  (`/root/d.py`, source `scripts/fork/upstream_sync/pve_deadman.py`, every 15 min, reading the
+  `heartbeat` branch through the GitHub API and posting to Discord); the local watchdog no longer
+  alerts on GitHub's last workflow run. Root disk ended at 74% used (322G of 455G, 114G free).
 
 ### 2026-12-17 — canary deployer no longer re-runs updates or forces a full backup
 
