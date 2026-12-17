@@ -19,6 +19,31 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-17 — conversation lists leave out one-shot, kanban and tool runs unless asked
+
+- **Symptom**: Hermes Mobile's session list filled with untitled rows — the untitled entries were
+  `source=oneshot` background runs (script-invoked `hermes chat -q` / `-z`), which the app listed
+  interleaved with real chats. Desktop's Recents never shows them, and archive from the phone did
+  not clear them.
+- **Cause**: `GET /api/sessions` applied no default source deny-list (`exclude_sources` is the
+  caller's choice; the desktop sidebar passes `acp,cron,kanban,oneshot,subagent,tool`, the mobile
+  list passes cron/subagent only), so one-shot runs — which carry no title — consumed the page
+  before pagination. Upstream PR #159367 carries the same fix and is still open; this is a
+  fork-local port onto v1.0.6.
+- **Fix**: `hide_internal_sources()` in `hermes_cli/session_listing.py`; `get_sessions()` in
+  `hermes_cli/web_routers/sessions.py` merges `INTERNAL_LISTING_SOURCES` (oneshot, kanban, tool)
+  into `exclude_sources` after the subagent scope unless the caller names `source`/`sources` or
+  passes `include_internal=1`. The dashboard Sessions page opts in for its list and overview
+  reads (`web/src/lib/api-session-query.ts`, `web/src/pages/SessionsPage.tsx`).
+- **Evidence**: `tests/hermes_cli/test_internal_sources_listing.py` (2 passed, includes default
+  list, explicit `exclude_sources=cron`, explicit `source`/`sources` opt-in, `include_internal=1`
+  and limit/offset totals); `web/src/lib/api.test.ts` + `web/src/pages/SessionsPage.test.tsx`
+  (37 passed); related web/session suites 71 passed.
+- **Still not true**: the live gateway (:9120, serves the mobile app) and `hermes-desktop-serve`
+  (:9119) hold the pre-change modules until they restart; the untitled one-shot rows already in
+  `state.db` were archived by hand this turn (they stay in the DB, out of the default list), and
+  the upstream PR stays open until merged.
+
 ### 2026-12-17 — root-disk alerting and vault offload
 
 - **Added** the out-of-band watchdog script to the canonical repo
@@ -57,6 +82,7 @@ what is still not true.
   is special-cased); run updates from the deployer/CLI until upstream fixes it. The quick
   snapshot is not importable by `hermes import` (expects a zip), so rollback remains git reset +
   gateway restart; disk is 96% full from old `~/.hermes/cache/scratch` (56G).
+
 
 ### 2026-12-17 — v1.0.6 pre-merge bridge: API-adaptive contract test and session_authority line allowance
 
