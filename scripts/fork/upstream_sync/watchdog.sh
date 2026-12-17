@@ -107,16 +107,15 @@ age_hours() {
 }
 
 check_disk() {
-  local threshold="${UPSTREAM_SYNC_DISK_WARN_PCT:-75}" pct line
-  line=$(df -P / 2>/dev/null | awk 'NR==2 {print $5" "$3" "$4"}') || return 0
-  pct=${line%% *}
-  pct=${pct%%\%}
+  local threshold="${UPSTREAM_SYNC_DISK_WARN_PCT:-75}" pct free
+  pct=$(df -P / 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5}') || return 0
   case "$pct" in ''|*[!0-9]*) return 0 ;; esac
+  free=$(df -h / 2>/dev/null | awk 'NR==2 {print $4}') || free="?"
   if [ "$pct" -gt "$threshold" ]; then
-    alert "disk-root-over-${threshold}" "upstream-sync WATCHDOG: root filesystem / is ${pct}% used ($(df -h / | awk 'NR==2 {print $3" used, "$4" free"}')) — over the ${threshold}% threshold"
+    alert "disk-root-over-${threshold}" "upstream-sync WATCHDOG: root filesystem / is ${pct}% used (${free} free) — over the ${threshold}% threshold"
   fi
   if [ "$pct" -gt 90 ]; then
-    alert "disk-root-critical-90" "upstream-sync WATCHDOG: root filesystem / is ${pct}% used — critical (>90%)"
+    alert "disk-root-critical-90" "upstream-sync WATCHDOG: root filesystem / is ${pct}% used (${free} free) — critical (>90%)"
   fi
 }
 
