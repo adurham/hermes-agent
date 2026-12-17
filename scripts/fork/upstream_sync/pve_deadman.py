@@ -15,7 +15,7 @@ URL = 'https://api.github.com/repos/adurham/hermes-deadman/contents/heartbeat.js
 
 def notify(msg):
     vals = {}
-    for line in ENV.read_text().splitlines():
+    for line in ENV.read_text(encoding="utf-8-sig").splitlines():
         if '=' in line and not line.startswith('#'):
             k, v = line.split('=', 1)
             vals[k.strip()] = v.strip().strip('"').strip("'")
@@ -30,12 +30,12 @@ def notify(msg):
 
 
 def alert(kind, msg):
-    st = json.loads(STATE.read_text()) if STATE.exists() else {}
+    st = json.loads(STATE.read_text(encoding="utf-8-sig")) if STATE.exists() else {}
     if time.time() - st.get(kind, 0) < 6 * 3600:
         return False
     notify(msg)
     st[kind] = time.time()
-    STATE.write_text(json.dumps(st))
+    STATE.write_text(json.dumps(st), encoding="utf-8")
     return True
 
 
@@ -52,7 +52,7 @@ def age(s):
     try:
         return (datetime.datetime.now(datetime.UTC)
                 - datetime.datetime.fromisoformat(s)).total_seconds() / 3600
-    except Exception:
+    except Exception:  # health: allow BLE001 -- a malformed timestamp must never stop the heartbeat check
         return 999
 
 
@@ -63,7 +63,7 @@ if __name__ == '__main__':
         req = urllib.request.Request(URL, headers={'User-Agent': 'hermes-pve-deadman/1.0',
                                                    'Accept': 'application/vnd.github.raw+json'})
         data = json.load(urllib.request.urlopen(req, timeout=20))
-    except Exception as e:
+    except Exception as e:  # health: allow BLE001 -- report any fetch/parse failure to Discord, never crash cron silently
         alert('unreachable', f'hermes-deadman PVE: cannot read heartbeat ({e})')
         print('unreachable')
         sys.exit(0)
