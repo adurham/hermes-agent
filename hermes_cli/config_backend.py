@@ -253,6 +253,15 @@ class FileBackend:
 
     name = "file"
 
+    # path -> (*file_cache_version, parsed YAML) for the last ``read_path`` parse of a file.
+    # The key is ``file_cache_version`` (the stat signature plus the racy content digest), so a
+    # rewritten file misses even within one timestamp tick. A hit returns a deep copy — callers
+    # own the object they get back — which costs ~0.5 ms against the pure reader's ~60 ms parse
+    # of a real profile config; ``read_path`` is the gateway's per-request config read
+    # (``gateway/config_loader.read_yaml_layers``). Entries are replaced wholesale, never
+    # mutated, so the lock-free lookup is safe under concurrent readers.
+    _READ_PATH_CACHE: dict[str, tuple[Any, ...]] = {}
+
     # Path-level primitives: the file backend's whole behaviour, also used for explicit files
     # that are not a home's config.yaml (see ``_route``).
     @staticmethod
@@ -263,9 +272,22 @@ class FileBackend:
 
     @staticmethod
     def read_path(path: Path) -> Any:
-        from utils import fast_safe_load
+        import copy
+
+        from utils import fast_safe_load, file_cache_version
+        cache = FileBackend._READ_PATH_CACHE
+        # file_cache_version, not file_signature: a same-size in-place rewrite inside one
+        # timestamp tick keeps mtime/ctime/size/inode, and the racy content digest is what
+        # makes that rewrite miss (see config_cache_version).
+        cache_key = file_cache_version(path)
+        path_key = str(path)
+        entry = versioned_cache_entry(cache, path_key, cache_key)
+        if entry is not None:
+            return copy.deepcopy(entry[0])
         with open(path, encoding="utf-8-sig") as f:
-            return fast_safe_load(f)
+            loaded = fast_safe_load(f)
+        cache[path_key] = (*cache_key, copy.deepcopy(loaded))
+        return loaded
 
     @staticmethod
     def read_path_readonly(path: Path) -> Any:

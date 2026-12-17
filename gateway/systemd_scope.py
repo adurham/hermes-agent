@@ -104,9 +104,17 @@ def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: boo
     ``--collect`` self-cleans the scope after exit; ``--unit`` names it for systemctl.
     No ``OOMPolicy=``: transient scopes reject it on systemd <253 (#102486).
     ``--expand-environment=no`` keeps the command byte-identical (#132385).
-    ``memory_max=False`` keeps the separate cgroup but no worker cap (foreground commands)."""
+    ``memory_max=False`` keeps the separate cgroup but no worker cap (foreground commands).
+    ``MemorySwapMax=0`` makes ``MemoryMax`` the kill line rather than a spill line, the same
+    contract as ``hermes_cli/worker_cgroup.py``: a capped command that wants more memory dies
+    quickly instead of swapping tens of GB in and out against its cap while 40 GB of RAM sits
+    free (a 4 GiB terminal scope was seen with a 19.8 GiB memory swap peak)."""
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
-    limit = ["--property", f"MemoryMax={_worker_memory_max_bytes()}"] if memory_max else []
+    limit = (
+        ["--property", f"MemoryMax={_worker_memory_max_bytes()}", "--property", "MemorySwapMax=0"]
+        if memory_max
+        else []
+    )
     return [
         binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
         "--property", "MemoryAccounting=yes", *limit,

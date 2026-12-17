@@ -27,18 +27,23 @@ def test_safe_load_rejects_python_object_construction(load):
 
 
 @pytest.mark.platforms("posix")
-def test_safe_load_has_the_c_parser_where_its_wheel_ships():
-    # Every YAML read (plugin manifests, config) goes through safe_load, and the pure parser
-    # cost ~5 s of gateway startup on 1 vCPU. ruamel.yaml 0.18.16 only declares its C parser
-    # below 3.14, so on 3.14 it exists only because pyproject.toml declares ruamel.yaml.clib.
-    import platform
-    import sys
+def test_safe_load_never_uses_the_c_parser(monkeypatch):
+    # The C parser (ruamel.yaml.clib's _ruamel_yaml) segfaulted the gateway inside a
+    # config.yaml read on 2026-12-17 (SIGSEGV in an AnyIO worker thread). Every YAML read must
+    # go through the pure parser, whatever wheels ship _ruamel_yaml. It is slower, which is
+    # why config_backend.FileBackend.read_path caches parses by file signature.
+    seen = []
+    real_yaml = yaml.YAML
 
-    wheel_ships = sys.platform == "darwin" or (
-        sys.platform == "linux" and platform.machine() in {"x86_64", "aarch64", "i686"})
-    if platform.python_implementation() != "CPython" or not wheel_ships:
-        pytest.skip("ruamel.yaml.clib ships no wheel for this interpreter or machine")
-    import _ruamel_yaml  # the module safe_load's pure=False parser binds to
+    class _Recording(real_yaml):
+        def __init__(self, *args, **kwargs):
+            seen.append(kwargs.get("pure", args[1] if len(args) > 1 else False))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(yaml, "YAML", _Recording)
+    assert yaml.safe_load("key: value\n") == {"key": "value"}
+    assert seen == [True]
+    assert yaml.roundtrip_yaml().pure is True
 
 
 def test_safe_dump_preserves_data_and_readable_block_layout():

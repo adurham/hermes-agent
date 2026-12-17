@@ -82,14 +82,15 @@ def text_load(stream: str | bytes | IO[str] | IO[bytes]) -> Any:
 def safe_load(stream: str | bytes | IO[str] | IO[bytes]) -> Any:
     """Read standard YAML data; existing configs use YAML 1.1 booleans.
 
-    The pure parser defines what parses: Windows ARM64 has no C extension, and libyaml rejects
-    documents the pure parser accepts (``[{url: http://h}]``), so a C rejection is re-read pure.
+    The pure parser defines what parses: Windows ARM64 has no C extension, libyaml rejects
+    documents the pure parser accepts (``[{url: http://h}]``), and on 2026-12-17 the C parser
+    (``_ruamel_yaml``) segfaulted the gateway while it parsed a profile's config.yaml in a web
+    worker thread — a Python parse raises ``RecursionError`` where the C extension takes the
+    process down. It costs several times a C parse, so the hot config path caches parses by
+    file signature (``config_backend.FileBackend.read_path``).
     """
     document = stream if isinstance(stream, (str, bytes)) else stream.read()
-    try:
-        return _load(document, pure=False)
-    except YAMLError:
-        return _load(document, pure=True)
+    return _load(document, pure=True)
 
 
 @overload
@@ -197,8 +198,13 @@ class _RoundTripYAML(YAML):
 
 
 def roundtrip_yaml() -> YAML:
-    """Create a fresh comment/quote-preserving editor for user-authored YAML."""
-    yaml = _RoundTripYAML(typ="rt")
+    """Create a fresh comment/quote-preserving editor for user-authored YAML.
+
+    ``pure=True`` keeps every YAML read on the pure parser, like :func:`safe_load` (the C
+    extension ``_ruamel_yaml`` segfaulted the gateway on 2026-12-17); dumps already use the
+    Python emitter.
+    """
+    yaml = _RoundTripYAML(typ="rt", pure=True)
     yaml.Emitter = _RoundTripEmitter
     yaml.width = ROUNDTRIP_YAML_WIDTH
     yaml.Resolver = _Yaml11Resolver

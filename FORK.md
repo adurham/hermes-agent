@@ -19,6 +19,48 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-17 — YAML reads use the pure parser with a signature-cached config parse, and capped child scopes cannot spill to swap
+
+- **Symptom**: the gateway died at 01:54:16 with `Fatal Python error: Segmentation fault`
+  (systemd `code=dumped, status=11/SEGV`) inside an AnyIO worker thread reading a profile's
+  `config.yaml` (web proxy -> `load_gateway_config` -> `read_yaml_layers` ->
+  `config_backend.FileBackend.read_path`); faulthandler's Python stack showed
+  `Garbage-collecting` above `ruamel.yaml.resolver.resolve` and its C stack ran through
+  `ruamel.yaml.clib`'s `_ruamel_yaml` C parser. In the same five hours the gateway's capped
+  terminal scopes (`hermes-worker-proc-*.scope`) exited with lines like `4G memory peak, 19.8G
+  memory swap peak`, the box logged memory PSI full 10-31% while `MemAvailable` was ~40 GB and
+  swap used 16.4 GB, and `/proc/vmstat` counted 285 GB swapped out since boot.
+- **Cause**: `hermes_yaml.safe_load` tried the C parser first (`pure=False`) and only fell back
+  to the pure parser on `YAMLError`, so every config read ran inside `_ruamel_yaml` where a
+  crash takes the whole process down (a Python parse raises instead). Separately
+  `gateway/systemd_scope.py::_systemd_scope_argv(memory_max=True)` passed only `MemoryMax=`
+  (min(1 GiB default, own cgroup limit, physical/2) capped at `_WORKER_MEMORY_MAX_CAP_BYTES` =
+  4 GiB) and no `MemorySwapMax`; with swap unlimited the cap became a spill wall — the kernel
+  swapped the job's own pages in and out instead of OOM-killing it, while `worker_cgroup.py`
+  already sets `MemorySwapMax=0` ("MemoryMax is the kill line, not a spill line").
+- **Fix**: `safe_load` and `roundtrip_yaml` use `pure=True` only (dumps were already the Python
+  emitter). To pay for the pure parser (~62 ms vs 12.6 ms C for the 44 KB profile config),
+  `FileBackend.read_path` caches the parse on `file_cache_version` (stat signature + racy
+  content digest, so a same-tick same-size rewrite misses) and returns a `deepcopy` (0.47 ms):
+  an unchanged config costs one signature probe + copy. `_systemd_scope_argv` adds
+  `--property MemorySwapMax=0` when it sets `MemoryMax=`.
+- **Evidence**: `tests/test_hermes_yaml.py` asserts `safe_load` constructs `YAML(..., pure=True)`
+  and `roundtrip_yaml().pure is True`; `tests/hermes_cli/test_config_backend_read_path_cache.py`
+  proves one parse per unchanged file, caller isolation (mutating the result does not poison
+  the cache) and a reparse after an atomic replace; `tests/tools/test_systemd_scope_swap.py`
+  proves a capped scope carries `MemorySwapMax=0` and a foreground scope carries neither.
+  117 config/scope tests plus 18 `test_process_registry` memory/scope tests passed. Live
+  without a restart: the prefix drop-in `~/.config/systemd/user/hermes-worker-.scope.d/50-swap.conf`
+  applies `MemorySwapMax=0` to the running gateway's next terminal scope (verified on a probe
+  scope: `DropInPaths=...50-swap.conf`, `MemorySwapMax=0`).
+- **Still not true**: the running gateway (pid 815708) keeps the C parser and the old scope
+  argv until its next start (no restart was allowed). No core file survived to name the crash
+  mechanism (apport: "executable does not belong to a package") and bad RAM was not ruled out
+  (memcanary last reported corruption 2026-12-03). `memcanary.service`'s `MemoryHigh=1900M`
+  sits below its 1.95 GB working set (17487 high events, 1.06 GiB swapped/cached) and needs
+  root to fix. The 23:12-23:27 PSI window (avail fell ~17 GB, no swap growth) is not explained
+  by the capped scopes and was not traced further.
+
 ### 2026-12-17 — conversation lists leave out one-shot, kanban and tool runs unless asked
 
 - **Symptom**: Hermes Mobile's session list filled with untitled rows — the untitled entries were
