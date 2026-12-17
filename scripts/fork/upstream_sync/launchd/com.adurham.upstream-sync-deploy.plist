@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.adurham.upstream-sync-deploy</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>/Users/adam.durham/.local/bin/upstream_sync_deploy.py</string>
+        <string>--mode</string>
+        <string>mac</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/Users/adam.durham</string>
+        <key>PATH</key>
+        <string>/Users/adam.durham/.local/bin:/Users/adam.durham/.hermes/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>StartInterval</key>
+    <integer>1800</integer>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>/Users/adam.durham/.hermes/cache/upstream_sync/deploy_launchd.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/adam.durham/.hermes/cache/upstream_sync/deploy_launchd.log</string>
+</dict>
+</plist>

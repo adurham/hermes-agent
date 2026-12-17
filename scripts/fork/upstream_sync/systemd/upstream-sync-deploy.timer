@@ -1,0 +1,10 @@
+[Unit]
+Description=15-minute timer for the upstream-sync workstation canary deployer
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

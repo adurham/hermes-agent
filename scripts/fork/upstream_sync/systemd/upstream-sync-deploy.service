@@ -1,0 +1,9 @@
+[Unit]
+Description=Canary deployer for the upstream-release sync (workstation)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/adam.durham/.local/bin/upstream_sync_deploy.py --mode workstation
+Environment=HOME=/home/adam.durham
+TimeoutStartSec=2400
