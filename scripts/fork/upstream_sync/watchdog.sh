@@ -148,7 +148,8 @@ else
   if [ -z "$last_ok" ] || [ "$(age_hours "$last_ok")" -ge 26 ]; then
     alert last_success "upstream-sync WATCHDOG: no successful run since ${last_ok:-never} (>=26h)"
   fi
-  err_at=$(jq -r '.last_error.at // empty' "$state")
+  # A later successful land supersedes an earlier error (ISO-8601 UTC strings sort lexically).
+  err_at=$(jq -r 'if (.last_error.at // "") > (.last_land.at // "") then .last_error.at else empty end' "$state")
   if [ -n "$err_at" ] && [ "$(age_hours "$err_at")" -ge 24 ]; then
     alert last_error "upstream-sync WATCHDOG: last error $(jq -r '.last_error.kind // "?"' "$state") unresolved since ${err_at}"
   fi
