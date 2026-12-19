@@ -110,3 +110,33 @@ workstation) the sync cron job; failures roll back, mark the SHA rejected and al
 `adurham/hermes-deadman` holds an hourly Actions workflow that alerts Discord if the watchdog's
 heartbeat branch is >3h stale or `last_success` >14h old; the local watchdog pushes the heartbeat
 and checks the workflow's last run, so each covers the other.
+
+## Full-suite regression check (report-only)
+
+The soak window used to run no tests. While a release soaks and its merge is resolvable (Tier 1,
+or a Tier-2 resolution is ready), the driver starts `regress_check.py` as a detached transient
+systemd user unit (`upstream-sync-regress-*`, `MemoryMax=24G`, `OOMPolicy=continue`, `Nice=15`;
+a unit, not a child, so it never holds the cron wrapper's lock). The worker:
+
+1. clones staging twice (`--no-hardlinks`; staging objects may belong to another account) at the
+   pre-merge base and builds the merge in one clone with the driver's own `_merge_and_commit`
+   (`sign=False`: same conflict resolution and `.github` preservation, never signed or pushed);
+2. runs the whole suite on both trees under bwrap (no network, empty home, only the work dir
+   and a disk-backed `/var/tmp` writable): 25 files per pytest process, junit XML per test, and
+   any file with a failure is rerun alone;
+3. compares per test: a test that passed on the base and is anything else on the merged tree
+   (failed, error, skipped, xfailed, crashed, timed out, missing) is a suspect; failures on both
+   sides, new tests and tests of files the merge deleted are not;
+4. reruns every suspect file (merged twice, base once): passes on any rerun = flaky, fails on the
+   base rerun = unstable baseline, otherwise confirmed;
+5. writes `state/regress/<tag>__<sha>__<base>__<resolution>/report.json` (verdict `clean`,
+   `regression`, `regression-skips`, `incomplete` or `error`); the driver polls it, records it in
+   `state.json` under `tags.<tag>.regress` and notifies Discord.
+
+The baseline run is cached per base SHA and test environment (`state/regress/baseline/`, three
+kept). A fork commit moves the base and so restarts the check; a check that dies without a
+report is retried after 12h. **Report-only: nothing in the land path reads the verdict yet.**
+`--regress off` (or `UPSTREAM_SYNC_REGRESS=off`) disables it. Reports older than 14 days are pruned.
+
+Not yet covered: new upstream dependencies the sandbox cannot build (they show as mass failures
+and are reported as such), and a resolver edit that touches test files.

@@ -54,6 +54,8 @@ SOAK_HOURS_BY_BUMP = {"patch": 72.0, "minor": 7 * 24.0, "major": 14 * 24.0}
 GATE_TIMEOUT_SECONDS = 3600
 MAX_GATE_ATTEMPTS_PER_TRIPLE = 2
 PROMOTE_HOURS = float(os.environ.get("UPSTREAM_SYNC_PROMOTE_HOURS", "4"))
+REGRESS_RETRY_HOURS = 12.0  # a regression check that died without a report is retried after this
+REGRESS_KEEP_DAYS = 14.0
 
 # path -> resolver name. A conflict in a listed path is Tier 1: the land path
 # resolves it deterministically. Any other conflict makes the run Tier 2 (handoff).
@@ -770,12 +772,14 @@ class Sync:
             return False
         return True
 
-    def _merge_and_commit(self, tag: str, key: Path, base: str, tag_sha: str) -> str | None:
+    def _merge_and_commit(self, tag: str, key: Path | None, base: str, tag_sha: str, *, sign: bool = True) -> str | None:
         """Merge ``tag`` into staging, resolve deterministic conflicts/preserve .github, commit signed.
 
-        Returns None on success, an error kind otherwise. Sets ``self._deferred_github``.
+        ``sign=False`` builds the same merge commit unsigned (the regression check's scratch clone;
+        it is never pushed). Returns None on success, an error kind otherwise. Sets
+        ``self._deferred_github``.
         """
-        if getattr(self, "_landing_helper", False):
+        if not sign or getattr(self, "_landing_helper", False):
             ident = ["-c", "commit.gpgsign=false", "-c", f"user.name={COMMIT_NAME}",
                      "-c", f"user.email={COMMIT_EMAIL}"]
         else:
@@ -820,7 +824,7 @@ class Sync:
             git(self.repo, "merge", "--abort")
             self.log(f"merge commit failed for {tag}: {proc.stdout.strip()} {proc.stderr.strip()}")
             return "commit-failed"
-        if getattr(self, "_landing_helper", False):
+        if sign and getattr(self, "_landing_helper", False):
             source = git(self.repo, "rev-parse", "HEAD").stdout.strip()
             ok, detail = self._helper_sign_commit(tag, source, base, tag_sha)
             if not ok:
@@ -1103,6 +1107,104 @@ class Sync:
         elif tier <= 1:
             self.log(f"{tag}: pre-soak preview tier {tier}, no agent conflicts")
 
+    # -- full-suite regression check (report-only) ----------------------
+    def _regress_id(self, tag: str, sha: str, base: str) -> str:
+        rjson = self.state_dir / "resolutions" / self._resolution_id(tag, sha, base) / "resolution.json"
+        try:
+            rh = hashlib.sha256(rjson.read_bytes()).hexdigest()[:10]
+        except OSError:
+            rh = "none"
+        return f"{tag}__{sha[:12]}__{base[:12]}__{rh}"
+
+    def _regress_report_only(self, tag: str, record: dict, sha: str, base: str) -> None:
+        """Start/poll the background full-suite regression check; it informs, it never blocks a land."""
+        if self.args.regress == "off" or self._is_rehearsal():
+            return
+        try:
+            self._regress_step(tag, record, sha, base)
+        except Exception as exc:  # report-only: nothing here may disturb the land path
+            self.log(f"{tag}: regression check error {exc!r}")
+
+    def _regress_step(self, tag: str, record: dict, sha: str, base: str) -> None:
+        worker = Path(__file__).resolve().parent / "regress_check.py"
+        if not worker.is_file():
+            return
+        rid = self._regress_id(tag, sha, base)
+        work = self.state_dir / "regress" / rid
+        rec = record.setdefault("regress", {})
+        self._regress_prune()
+        report = work / "report.json"
+        if report.is_file():
+            try:
+                data = json.loads(report.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return
+            confirmed = data.get("confirmed", [])
+            rec.update({"id": rid, "verdict": data.get("verdict"), "finished": data.get("finished"),
+                        "confirmed": len(confirmed), "flaky": len(data.get("flaky", [])),
+                        "report": str(report)})
+            if data.get("verdict") in ("regression", "regression-skips"):
+                shown = ", ".join(r.get("id", "?") for r in confirmed[:5])
+                self.notify(f"regress:{tag}", f"{rid}:{data['verdict']}",
+                            f"upstream-sync: {tag} regression check (report-only): {len(confirmed)} previously "
+                            f"passing test(s) now fail — {shown} — report {report}",
+                            repeat_hours=REALERT_HOURS)
+            elif data.get("verdict") == "error":
+                self.notify(f"regress:{tag}", f"{rid}:error",
+                            f"upstream-sync: {tag} regression check could not run: {data.get('error')} — {report}",
+                            repeat_hours=REALERT_HOURS)
+            else:
+                summary = (data.get("summary") or {}).get("merged") or {}
+                self.notify(f"regress:{tag}", f"{rid}:{data.get('verdict')}",
+                            f"upstream-sync: {tag} regression check (report-only) {data.get('verdict')}: "
+                            f"{summary.get('passed', '?')} tests passed, no previously passing test regressed")
+            return
+        unit = "upstream-sync-regress-" + hashlib.sha256(rid.encode()).hexdigest()[:10]
+        env = {**os.environ, "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")}
+        active = subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], env=env,
+                                capture_output=True, check=False).returncode == 0
+        if active:
+            self.log(f"{tag}: regression check running ({unit})")
+            return
+        started = rec.get("started_id") == rid and rec.get("started_at")
+        if started and time.time() - _ts(str(rec["started_at"])) < REGRESS_RETRY_HOURS * 3600:
+            self.log(f"{tag}: regression check {rid} produced no report yet — waiting before a retry")
+            return
+        systemd_run = shutil.which("systemd-run")
+        if not systemd_run:
+            self.log(f"{tag}: regression check skipped (no systemd-run)")
+            return
+        work.mkdir(parents=True, exist_ok=True)
+        cmd = [systemd_run, "--user", f"--unit={unit}", "--collect", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
+               "-p", "OOMPolicy=continue", "-p", "Nice=15", "-p", "CPUWeight=20",
+               f"--setenv=HOME={os.environ.get('HOME', str(Path.home()))}",
+               f"--setenv=PATH={os.environ.get('PATH', '/usr/bin:/bin')}",
+               "/usr/bin/python3", str(worker), "--staging", str(self.repo), "--state-dir", str(self.state_dir),
+               "--tag", tag, "--tag-sha", sha, "--base", base]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60, check=False)
+        if proc.returncode != 0:
+            self.log(f"{tag}: regression check could not start: {proc.stderr.strip()[:200]}")
+            return
+        rec.update({"id": rid, "started_id": rid, "started_at": now(), "verdict": "running", "unit": unit})
+        self.log(f"{tag}: regression check started as {unit} ({rid})")
+
+    def _regress_prune(self) -> None:
+        root = self.state_dir / "regress"
+        if not root.is_dir():
+            return
+        cutoff = time.time() - REGRESS_KEEP_DAYS * 86400
+        for entry in root.iterdir():
+            try:
+                if entry.is_dir() and entry.name != "baseline" and entry.stat().st_mtime < cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+            except OSError:
+                continue
+        baseline = root / "baseline"
+        if baseline.is_dir():
+            files = sorted(baseline.glob("*.json"), key=lambda q: q.stat().st_mtime, reverse=True)
+            for old in files[3:]:
+                old.unlink(missing_ok=True)
+
     def _handle_record_sha(self, tag: str, sha: str) -> int | None:
         record = self.state["tags"].setdefault(tag, {})
         prior_sha = record.get("sha")
@@ -1151,6 +1253,9 @@ class Sync:
                 self.log(f"{tag}: soaked {age_h:.1f}h of {soak_hours:g}h ({bump}) — waiting")
                 if self.args.mode == "land" and not self._is_rehearsal():
                     self._preview_during_soak(tag, record, sha, base)
+                    ready = record.get("resolution_ready") or (record.get("preview") or {}).get("tier", 2) <= 1
+                    if ready and record.get("status") != "held":
+                        self._regress_report_only(tag, record, sha, base)
                 self.mark_success()
                 return 0
         if self.args.mode == "land" and not self._is_rehearsal() and not self.args.tag:
@@ -1391,6 +1496,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="Pinned MANIFEST.sha256 checked by the ARMED latch (default: beside this script).")
     parser.add_argument("--armed-file", default=os.environ.get("UPSTREAM_SYNC_ARMED_FILE", ""),
                         help="ARMED latch file containing sha256(MANIFEST.sha256) (default: beside this script).")
+    parser.add_argument("--regress", choices=["off", "report"],
+                        default=os.environ.get("UPSTREAM_SYNC_REGRESS", "report"),
+                        help="Full-suite regression check run during the soak: off, or report-only (never blocks a land).")
     parser.add_argument("--resolver-job-id", default=os.environ.get("UPSTREAM_SYNC_RESOLVER_JOB_ID", ""),
                         help="Hermes cron job id that resolves Tier-2 conflicts during the soak window.")
     return parser.parse_args(argv)
