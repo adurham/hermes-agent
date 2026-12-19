@@ -1122,7 +1122,7 @@ class Sync:
             return
         try:
             self._regress_step(tag, record, sha, base)
-        except Exception as exc:  # report-only: nothing here may disturb the land path
+        except Exception as exc:  # health: allow BLE001 -- report-only boundary: nothing here may disturb the land path
             self.log(f"{tag}: regression check error {exc!r}")
 
     def _regress_step(self, tag: str, record: dict, sha: str, base: str) -> None:
@@ -1136,7 +1136,7 @@ class Sync:
         report = work / "report.json"
         if report.is_file():
             try:
-                data = json.loads(report.read_text(encoding="utf-8"))
+                data = json.loads(report.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
                 return
             confirmed = data.get("confirmed", [])
@@ -1160,9 +1160,10 @@ class Sync:
                             f"{summary.get('passed', '?')} tests passed, no previously passing test regressed")
             return
         unit = "upstream-sync-regress-" + hashlib.sha256(rid.encode()).hexdigest()[:10]
-        env = {**os.environ, "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")}
+        uid = os.getuid()  # windows-footgun: ok -- the regression check needs systemd, which is POSIX-only
+        env = {**os.environ, "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{uid}")}
         active = subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], env=env,
-                                capture_output=True, check=False).returncode == 0
+                                capture_output=True, check=False, timeout=30).returncode == 0
         if active:
             self.log(f"{tag}: regression check running ({unit})")
             return
@@ -1181,7 +1182,8 @@ class Sync:
                f"--setenv=PATH={os.environ.get('PATH', '/usr/bin:/bin')}",
                "/usr/bin/python3", str(worker), "--staging", str(self.repo), "--state-dir", str(self.state_dir),
                "--tag", tag, "--tag-sha", sha, "--base", base]
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60, check=False)
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=60, check=False)
         if proc.returncode != 0:
             self.log(f"{tag}: regression check could not start: {proc.stderr.strip()[:200]}")
             return

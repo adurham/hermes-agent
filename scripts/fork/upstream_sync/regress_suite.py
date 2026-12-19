@@ -40,7 +40,7 @@ def discover_files(repo: Path, python: str) -> list[str]:
     if runner.is_file():
         proc = subprocess.run(
             [python, str(runner), "--generate-slices", "1"],
-            cwd=repo, capture_output=True, text=True, timeout=300, check=False,
+            cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, check=False,
             env={"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""), "LANG": "C.UTF-8"},
         )
         if proc.returncode == 0:
@@ -85,7 +85,7 @@ def parse_junit(path: Path) -> list[tuple[str, str, str]]:
 
 def _kill_group(proc: subprocess.Popen) -> None:
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(proc.pid, signal.SIGKILL)  # windows-footgun: ok -- POSIX-only pinned worker (bwrap, systemd)
     except (OSError, ProcessLookupError):
         pass
 
@@ -140,7 +140,7 @@ def run_group(repo: Path, python: str, rels: list[str], scratch: Path, timeout: 
     tail = ""
     if status == "ok" and not rows and proc.returncode not in (0, 5):
         try:
-            tail = console.read_text(encoding="utf-8", errors="replace").strip()[-300:]
+            tail = console.read_text(encoding="utf-8-sig", errors="replace").strip()[-300:]
         except OSError:
             tail = ""
     shutil.rmtree(work, ignore_errors=True)
@@ -195,7 +195,7 @@ def run_suite(repo: Path, python: str, out: Path, *, jobs: int, file_timeout: fl
     origin: dict[str, str] = {}
     file_status: dict[str, str] = {}
     if progress.is_file():
-        for line in progress.read_text(encoding="utf-8").splitlines():
+        for line in progress.read_text(encoding="utf-8-sig").splitlines():
             try:
                 rec = json.loads(line)
             except ValueError:
@@ -356,8 +356,8 @@ def main(argv: list[str] | None = None) -> int:
                        out_path.parent / "recheck-scratch", args.file_timeout, args.jobs)
         out_path.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
         return 0
-    base = json.loads(Path(args.base).read_text(encoding="utf-8"))
-    merged = json.loads(Path(args.merged).read_text(encoding="utf-8"))
+    base = json.loads(Path(args.base).read_text(encoding="utf-8-sig"))
+    merged = json.loads(Path(args.merged).read_text(encoding="utf-8-sig"))
     print(json.dumps(compare(base, merged, removed_files=frozenset(args.removed_files)), indent=1, sort_keys=True))
     return 0
 

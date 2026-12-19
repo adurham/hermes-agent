@@ -45,7 +45,8 @@ def _write(path: Path, data: dict) -> None:
 
 def git(repo: Path, *args: str, timeout: int = 600) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args],
-                          capture_output=True, text=True, timeout=timeout, check=False)
+                          capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          timeout=timeout, check=False)
 
 
 def resolution_hash(state_dir: Path, tag: str, sha: str, base: str) -> str:
@@ -114,8 +115,8 @@ def run_suite_cmd(label: str, argv: list[str], *, work: Path, staging: Path, san
     with log.open("a", encoding="utf-8") as fh:
         fh.write(f"{now()} {label}: start\n")
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False,
-                              start_new_session=True)
+        proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout, check=False, start_new_session=True)
     except subprocess.TimeoutExpired:
         with log.open("a", encoding="utf-8") as fh:
             fh.write(f"{now()} {label}: timed out after {timeout:.0f}s\n")
@@ -160,7 +161,7 @@ def clone_at(staging: Path, dest: Path, rev: str) -> str:
     if dest.exists():
         shutil.rmtree(dest, ignore_errors=True)
     proc = subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", "--no-checkout", str(staging), str(dest)],
-                          capture_output=True, text=True, check=False, timeout=1800)
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=1800)
     if proc.returncode != 0:
         return f"clone failed: {proc.stderr.strip()[-200:]}"
     co = git(dest, "checkout", "-q", "--detach", rev)
@@ -249,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
     cached = cache_dir / f"{base[:12]}__{env_id}.json"
     suite = HERE / "regress_suite.py"
     if cached.is_file():
-        base_res = json.loads(cached.read_text(encoding="utf-8"))
+        base_res = json.loads(cached.read_text(encoding="utf-8-sig"))
         report["baseline"] = "cached"
     else:
         cloned = clone_at(staging, base_tree, base)
@@ -262,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
                            work=work, staging=staging, sandbox=sandbox, log=log, timeout=args.suite_timeout + 600)
         if rc != 0 or not (work / "out-base" / "results.json").is_file():
             return finish("error", error=f"base suite failed (rc={rc})")
-        base_res = json.loads((work / "out-base" / "results.json").read_text(encoding="utf-8"))
+        base_res = json.loads((work / "out-base" / "results.json").read_text(encoding="utf-8-sig"))
         if not base_res["summary"].get("incomplete"):
             shutil.copyfile(work / "out-base" / "results.json", cached)
         report["baseline"] = "fresh"
@@ -273,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
                        work=work, staging=staging, sandbox=sandbox, log=log, timeout=args.suite_timeout + 600)
     if rc != 0 or not (work / "out-merged" / "results.json").is_file():
         return finish("error", error=f"merged suite failed (rc={rc})")
-    merged_res = json.loads((work / "out-merged" / "results.json").read_text(encoding="utf-8"))
+    merged_res = json.loads((work / "out-merged" / "results.json").read_text(encoding="utf-8-sig"))
 
     cmp_ = regress_suite.compare(base_res, merged_res, removed_files=frozenset(removed))
     suspects = cmp_["regressions"] + cmp_["newly_skipped"]
@@ -294,7 +295,7 @@ def main(argv: list[str] | None = None) -> int:
                           "--jobs", str(min(args.jobs, 8)), "--file-timeout", str(args.file_timeout), "--files", *files],
                           work=work, staging=staging, sandbox=sandbox, log=log, timeout=3600)
             if out_json.is_file():
-                rechecks[label] = json.loads(out_json.read_text(encoding="utf-8"))
+                rechecks[label] = json.loads(out_json.read_text(encoding="utf-8-sig"))
     split = confirm(cmp_, rechecks["merged"], rechecks["base"])
     verdict = verdict_for(split["confirmed"], cmp_)
     return finish(verdict, summary=summary, **{k: v[:200] for k, v in split.items()})
