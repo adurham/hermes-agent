@@ -111,9 +111,9 @@ workstation) the sync cron job; failures roll back, mark the SHA rejected and al
 heartbeat branch is >3h stale or `last_success` >14h old; the local watchdog pushes the heartbeat
 and checks the workflow's last run, so each covers the other.
 
-## Full-suite regression check (report-only)
+## Full-suite regression check
 
-The soak window used to run no tests. While a release soaks and its merge is resolvable (Tier 1,
+The soak window used to run no tests, so it is now the place the suite runs. While a release soaks and its merge is resolvable (Tier 1,
 or a Tier-2 resolution is ready), the driver starts `regress_check.py` as a detached transient
 systemd user unit (`upstream-sync-regress-*`, `MemoryMax=24G`, `OOMPolicy=continue`, `Nice=15`;
 a unit, not a child, so it never holds the cron wrapper's lock). The worker:
@@ -134,9 +134,36 @@ a unit, not a child, so it never holds the cron wrapper's lock). The worker:
    `state.json` under `tags.<tag>.regress` and notifies Discord.
 
 The baseline run is cached per base SHA and test environment (`state/regress/baseline/`, three
-kept). A fork commit moves the base and so restarts the check; a check that dies without a
-report is retried after 12h. **Report-only: nothing in the land path reads the verdict yet.**
-`--regress off` (or `UPSTREAM_SYNC_REGRESS=off`) disables it. Reports older than 14 days are pruned.
+kept). A fork commit moves the base and so restarts the check (and re-requests the Tier-2
+resolution, a cloud agent run each time: batch commits to main); a check that dies without a report
+is retried after 12h. Reports older than 14 days are pruned.
 
-Not yet covered: new upstream dependencies the sandbox cannot build (they show as mass failures
-and are reported as such), and a resolver edit that touches test files.
+### Graduation: from report-only to a gate (`--regress auto`, the default)
+
+`--regress` is `off`, `report` (never gates), `auto` or `enforce`. In `auto` the driver counts each
+release's latest report in `state.json` under `regress_gate.tags`; `error` and `incomplete` reports say
+nothing about the release and are skipped, and a `clean` report only counts when at least
+`UPSTREAM_SYNC_REGRESS_MIN_PASS_RATIO` (0.8) of the tests that ran passed on both sides (otherwise the
+sandbox is hiding too much of the suite and it is recorded as `low-coverage`). When the two newest
+reported releases are both clean, `regress_gate.enforcing` turns on (sticky, announced on Discord) and:
+
+- the pre-land soak drops from 72h/7d/14d to **24h patch / 48h minor / 7d major**, counted from our
+  own first sighting of the (tag, SHA) pair; a major release additionally waits for
+  `touch state/ack/<tag>__<sha12>`;
+- a land needs a `clean` report for the exact (tag, base, resolution): no report starts the check and
+  waits, `regression`/`regression-skips` **holds** the land (`status: regression-hold`, Discord alert
+  every 24h), and `error`/`incomplete` reports are rerun up to three times before they too hold;
+- the previous land must be promoted before the next one;
+- the hotfix wait cap drops from 10 days to 48h.
+
+A hold is keyed to the tag SHA, so a newer patch gets a fresh evaluation. `touch
+state/ack/<tag>__<sha12>` overrides the gate for that one SHA. The rehearsal path (`--target-ref`)
+bypasses it.
+
+Not yet covered: new upstream dependencies the sandbox cannot build (they show as mass failures and
+are reported as such), and a resolver edit that touches test files.
+
+Operational notes: the worker is its own `systemd-run --user` unit (a child would hold the cron
+wrapper's flock for hours, and Hermes worker scopes carry a memory cap); the sandbox needs a writable
+`/var/tmp` (the suite's conftest) and clones need `--no-hardlinks` (staging objects belong to another
+account); one pytest per file costs ~6 CPU-seconds of imports, so files run 25 to a process.

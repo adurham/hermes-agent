@@ -51,6 +51,12 @@ PUSH_ATTEMPTS = 3
 LAND_GAP_HOURS = 24.0
 MAX_WAIT_HOURS = 240.0  # 10 days: stop waiting for a newer hotfix after this
 SOAK_HOURS_BY_BUMP = {"patch": 72.0, "minor": 7 * 24.0, "major": 14 * 24.0}
+# Once the regression gate has graduated the soak no longer has to stand in for tests.
+SOAK_HOURS_GATED = {"patch": 24.0, "minor": 48.0, "major": 7 * 24.0}
+MAX_WAIT_HOURS_GATED = 48.0
+REGRESS_GRADUATE_TAGS = 2  # this many newest reported releases must be clean before the gate enforces
+REGRESS_MIN_PASS_RATIO = float(os.environ.get("UPSTREAM_SYNC_REGRESS_MIN_PASS_RATIO", "0.8"))
+REGRESS_MAX_ATTEMPTS = 3  # error/incomplete reports retried this many times, then an owner ack is needed
 GATE_TIMEOUT_SECONDS = 3600
 MAX_GATE_ATTEMPTS_PER_TRIPLE = 2
 PROMOTE_HOURS = float(os.environ.get("UPSTREAM_SYNC_PROMOTE_HOURS", "4"))
@@ -382,8 +388,9 @@ class Sync:
                 continue
             seen = _ts(releases_seen.get(tag, {}).get("first_seen", now()))
             newer_age_h = (time.time() - seen) / 3600 if seen else 0.0
-            if newer_age_h < 72.0 and cand_age_h < MAX_WAIT_HOURS:
-                self.log(f"{cand_t}: newer {tag} sighted {newer_age_h:.1f}h ago (<72h) — waiting (cap {MAX_WAIT_HOURS / 24:.0f}d)")
+            cap_h = MAX_WAIT_HOURS_GATED if self._gate_enforced() else MAX_WAIT_HOURS
+            if newer_age_h < 72.0 and cand_age_h < cap_h:
+                self.log(f"{cand_t}: newer {tag} sighted {newer_age_h:.1f}h ago (<72h) — waiting (cap {cap_h / 24:.0f}d)")
                 return "wait", ""
         return "ok", cand_t
 
@@ -1126,10 +1133,11 @@ class Sync:
         except Exception as exc:  # health: allow BLE001 -- report-only boundary: nothing here may disturb the land path
             self.log(f"{tag}: regression check error {exc!r}")
 
-    def _regress_step(self, tag: str, record: dict, sha: str, base: str) -> None:
+    def _regress_step(self, tag: str, record: dict, sha: str, base: str) -> dict | None:
+        """Start or poll the check for this (tag, base, resolution); the report once there is one."""
         worker = Path(__file__).resolve().parent / "regress_check.py"
         if not worker.is_file():
-            return
+            return None
         rid = self._regress_id(tag, sha, base)
         work = self.state_dir / "regress" / rid
         rec = record.setdefault("regress", {})
@@ -1139,27 +1147,15 @@ class Sync:
             try:
                 data = json.loads(report.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
-                return
-            confirmed = data.get("confirmed", [])
-            rec.update({"id": rid, "verdict": data.get("verdict"), "finished": data.get("finished"),
-                        "confirmed": len(confirmed), "flaky": len(data.get("flaky", [])),
-                        "report": str(report)})
-            if data.get("verdict") in ("regression", "regression-skips"):
-                shown = ", ".join(r.get("id", "?") for r in confirmed[:5])
-                self.notify(f"regress:{tag}", f"{rid}:{data['verdict']}",
-                            f"upstream-sync: {tag} regression check (report-only): {len(confirmed)} previously "
-                            f"passing test(s) now fail — {shown} — report {report}",
-                            repeat_hours=REALERT_HOURS)
-            elif data.get("verdict") == "error":
-                self.notify(f"regress:{tag}", f"{rid}:error",
-                            f"upstream-sync: {tag} regression check could not run: {data.get('error')} — {report}",
-                            repeat_hours=REALERT_HOURS)
+                return None
+            verdict = data.get("verdict")
+            if verdict in ("error", "incomplete") and self._regress_expired(data):
+                rec["attempts"] = int(rec.get("attempts", 0)) + 1
+                self.log(f"{tag}: regression check {rid} ended {verdict} — rerunning (attempt {rec['attempts'] + 1})")
+                shutil.rmtree(work, ignore_errors=True)
             else:
-                summary = (data.get("summary") or {}).get("merged") or {}
-                self.notify(f"regress:{tag}", f"{rid}:{data.get('verdict')}",
-                            f"upstream-sync: {tag} regression check (report-only) {data.get('verdict')}: "
-                            f"{summary.get('passed', '?')} tests passed, no previously passing test regressed")
-            return
+                self._regress_report(tag, rid, rec, data, report)
+                return data
         unit = "upstream-sync-regress-" + hashlib.sha256(rid.encode()).hexdigest()[:10]
         uid = os.getuid()  # windows-footgun: ok -- the regression check needs systemd, which is POSIX-only
         env = {**os.environ, "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{uid}")}
@@ -1167,15 +1163,15 @@ class Sync:
                                 capture_output=True, check=False, timeout=30).returncode == 0
         if active:
             self.log(f"{tag}: regression check running ({unit})")
-            return
+            return None
         started = rec.get("started_id") == rid and rec.get("started_at")
         if started and time.time() - _ts(str(rec["started_at"])) < REGRESS_RETRY_HOURS * 3600:
             self.log(f"{tag}: regression check {rid} produced no report yet — waiting before a retry")
-            return
+            return None
         systemd_run = shutil.which("systemd-run")
         if not systemd_run:
             self.log(f"{tag}: regression check skipped (no systemd-run)")
-            return
+            return None
         work.mkdir(parents=True, exist_ok=True)
         cmd = [systemd_run, "--user", f"--unit={unit}", "--collect", "-p", "MemoryMax=24G", "-p", "MemorySwapMax=0",
                "-p", "OOMPolicy=continue", "-p", "Nice=15", "-p", "CPUWeight=20",
@@ -1187,9 +1183,118 @@ class Sync:
                               timeout=60, check=False)
         if proc.returncode != 0:
             self.log(f"{tag}: regression check could not start: {proc.stderr.strip()[:200]}")
-            return
+            return None
         rec.update({"id": rid, "started_id": rid, "started_at": now(), "verdict": "running", "unit": unit})
         self.log(f"{tag}: regression check started as {unit} ({rid})")
+        return None
+
+    @staticmethod
+    def _regress_expired(data: dict) -> bool:
+        finished = data.get("finished")
+        return bool(finished) and time.time() - _ts(str(finished)) > REGRESS_RETRY_HOURS * 3600
+
+    def _regress_report(self, tag: str, rid: str, rec: dict, data: dict, report: Path) -> None:
+        """Record a finished report in state, tell the owner, and feed the graduation counter."""
+        confirmed = data.get("confirmed", [])
+        verdict = data.get("verdict")
+        rec.update({"id": rid, "verdict": verdict, "finished": data.get("finished"),
+                    "confirmed": len(confirmed), "flaky": len(data.get("flaky", [])), "report": str(report)})
+        if verdict in ("regression", "regression-skips"):
+            shown = ", ".join(r.get("id", "?") for r in confirmed[:5])
+            self.notify(f"regress:{tag}", f"{rid}:{verdict}",
+                        f"upstream-sync: {tag} regression check: {len(confirmed)} previously passing test(s) "
+                        f"now fail — {shown} — report {report}", repeat_hours=REALERT_HOURS)
+        elif verdict == "error":
+            self.notify(f"regress:{tag}", f"{rid}:error",
+                        f"upstream-sync: {tag} regression check could not run: {data.get('error')} — {report}",
+                        repeat_hours=REALERT_HOURS)
+        else:
+            summary = (data.get("summary") or {}).get("merged") or {}
+            self.notify(f"regress:{tag}", f"{rid}:{verdict}",
+                        f"upstream-sync: {tag} regression check {verdict}: {summary.get('passed', '?')} tests "
+                        f"passed, no previously passing test regressed")
+        self._regress_graduate(tag, data)
+
+    def _regress_coverage_ok(self, data: dict) -> bool:
+        """A clean verdict only counts if most of the suite actually ran green in the sandbox."""
+        summ = data.get("summary") or {}
+        for side in ("base", "merged"):
+            tests = (summ.get(side) or {}).get("tests") or 0
+            passed = (summ.get(side) or {}).get("passed") or 0
+            if not tests or passed / tests < REGRESS_MIN_PASS_RATIO:
+                return False
+        return True
+
+    def _gate_state(self) -> dict:
+        gate = self.state.setdefault("regress_gate", {})
+        gate.setdefault("tags", {})
+        return gate
+
+    def _gate_enforced(self) -> bool:
+        mode = self.args.regress
+        return mode == "enforce" or (mode == "auto" and bool(self._gate_state().get("enforcing")))
+
+    def _regress_graduate(self, tag: str, data: dict) -> None:
+        gate = self._gate_state()
+        verdict = data.get("verdict")
+        if verdict == "clean" and not self._regress_coverage_ok(data):
+            verdict = "low-coverage"
+        if verdict in ("error", "incomplete"):
+            return  # no information about the release itself
+        gate["tags"][tag] = verdict
+        if self.args.regress != "auto" or gate.get("enforcing"):
+            return
+        newest = sorted(gate["tags"], key=lambda t: _semver(t) or (0, 0, 0), reverse=True)[:REGRESS_GRADUATE_TAGS]
+        if len(newest) == REGRESS_GRADUATE_TAGS and all(gate["tags"][t] == "clean" for t in newest):
+            gate.update({"enforcing": True, "since": now(), "basis": newest})
+            soaks = "/".join(f"{int(h)}h" for h in SOAK_HOURS_GATED.values())
+            self.notify("regress-graduated", ",".join(newest),
+                        f"upstream-sync: regression gate graduated after clean reports for {', '.join(newest)} — "
+                        f"landing now waits for a clean report, and the soak is {soaks} (patch/minor/major, major "
+                        f"also needs your ack)")
+
+    def _ack_path(self, tag: str, sha: str) -> Path:
+        return self.state_dir / "ack" / f"{tag}__{sha[:12]}"
+
+    def _acked(self, tag: str, sha: str) -> bool:
+        return self._ack_path(tag, sha).exists()
+
+    def _regress_land_gate(self, tag: str, record: dict, sha: str, base: str) -> bool:
+        """True = hold the land. Enforcing only: a clean report for this exact (tag, base, resolution)."""
+        if not self._gate_enforced() or self._is_rehearsal():
+            return False
+        if self._acked(tag, sha):
+            self.log(f"{tag}: regression gate overridden by ack {self._ack_path(tag, sha)}")
+            return False
+        try:
+            data = self._regress_step(tag, record, sha, base)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            self.log(f"{tag}: regression gate cannot read the check ({exc!r}) — holding")
+            return True
+        rec = record.setdefault("regress", {})
+        if data is None:
+            record["status"] = "regress-wait"
+            self.log(f"{tag}: landing waits for a regression report on base {base[:12]}")
+            return True
+        verdict = data.get("verdict")
+        if verdict == "clean":
+            return False
+        if verdict in ("regression", "regression-skips"):
+            record["status"] = "regression-hold"
+            self.notify(f"regress-hold:{tag}", f"{sha[:12]}:{verdict}",
+                        f"upstream-sync: {tag} is HELD — previously passing tests now fail "
+                        f"({len(data.get('confirmed', []))}); see {rec.get('report')}. Override with: "
+                        f"touch {self._ack_path(tag, sha)}", repeat_hours=REALERT_HOURS)
+            return True
+        if int(rec.get("attempts", 0)) + 1 >= REGRESS_MAX_ATTEMPTS:
+            record["status"] = "regression-hold"
+            self.notify(f"regress-hold:{tag}", f"{sha[:12]}:{verdict}",
+                        f"upstream-sync: {tag} is HELD — the regression check ended {verdict} "
+                        f"{rec.get('attempts', 0) + 1} times ({data.get('error') or 'no detail'}). "
+                        f"Override with: touch {self._ack_path(tag, sha)}", repeat_hours=REALERT_HOURS)
+        else:
+            record["status"] = "regress-wait"
+        return True
 
     def _regress_prune(self) -> None:
         root = self.state_dir / "regress"
@@ -1249,8 +1354,19 @@ class Sync:
         if not self.args.tag and not self._is_rehearsal():
             ver = _semver(tag)
             bump = _bump_kind(self._merged_max(), ver) if ver else "major"
-            soak_hours = float(self.args.min_age_hours) if self.args.min_age_hours is not None else SOAK_HOURS_BY_BUMP[bump]
+            table = SOAK_HOURS_GATED if self._gate_enforced() else SOAK_HOURS_BY_BUMP
+            soak_hours = float(self.args.min_age_hours) if self.args.min_age_hours is not None else table[bump]
             age_h = (time.time() - _ts(str(record["first_seen"]))) / 3600
+            if age_h >= soak_hours and bump == "major" and self._gate_enforced() and not self._acked(tag, sha):
+                record.update({"status": "held", "updated": now()})
+                self.notify(
+                    f"ack:{tag}", sha[:12],
+                    f"upstream-sync: {tag} is a major release past its soak — it lands only on your ack: "
+                    f"touch {self._ack_path(tag, sha)}",
+                    repeat_hours=REALERT_HOURS,
+                )
+                self.mark_success()
+                return 0
             if age_h < soak_hours:
                 record.update({"status": "soaking", "soak_hours": soak_hours, "bump": bump, "updated": now()})
                 self.log(f"{tag}: soaked {age_h:.1f}h of {soak_hours:g}h ({bump}) — waiting")
@@ -1267,6 +1383,11 @@ class Sync:
                 gap_h = (time.time() - _ts(str(last_land["at"]))) / 3600
                 if gap_h < LAND_GAP_HOURS:
                     self.log(f"{tag}: last land {gap_h:.1f}h ago (< {LAND_GAP_HOURS:g}h gap) — waiting")
+                    self.mark_success()
+                    return 0
+                promoted = (self.state.get("promoted") or {}).get("sha")
+                if self._gate_enforced() and last_land.get("sha") and promoted != last_land.get("sha"):
+                    self.log(f"{tag}: previous land {str(last_land.get('sha'))[:12]} is not promoted yet — waiting")
                     self.mark_success()
                     return 0
         return None
@@ -1450,6 +1571,9 @@ class Sync:
             return self._record_handoff(tag, sha, base, conflicts, sensitive, first_sighting)
 
         if self.args.mode == "land":
+            if self._regress_land_gate(tag, record, sha, base):
+                self.mark_success()
+                return 0
             outcome = self.land(tag, base, sha)
             if outcome == "landed":
                 return self._finish_landed(tag, sha, preserved)
@@ -1499,9 +1623,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="Pinned MANIFEST.sha256 checked by the ARMED latch (default: beside this script).")
     parser.add_argument("--armed-file", default=os.environ.get("UPSTREAM_SYNC_ARMED_FILE", ""),
                         help="ARMED latch file containing sha256(MANIFEST.sha256) (default: beside this script).")
-    parser.add_argument("--regress", choices=["off", "report"],
-                        default=os.environ.get("UPSTREAM_SYNC_REGRESS", "report"),
-                        help="Full-suite regression check run during the soak: off, or report-only (never blocks a land).")
+    parser.add_argument("--regress", choices=["off", "report", "auto", "enforce"],
+                        default=os.environ.get("UPSTREAM_SYNC_REGRESS", "auto"),
+                        help="Full-suite regression check during the soak. off; report: report only; auto: report "
+                             "until the newest releases report clean, then enforce (short soak, land needs a clean "
+                             "report); enforce: always.")
     parser.add_argument("--resolver-job-id", default=os.environ.get("UPSTREAM_SYNC_RESOLVER_JOB_ID", ""),
                         help="Hermes cron job id that resolves Tier-2 conflicts during the soak window.")
     return parser.parse_args(argv)

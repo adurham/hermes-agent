@@ -193,7 +193,7 @@ def test_worker_reports_clean_when_nothing_that_passed_stops_passing(tmp_path: P
 
 def _sync(tmp_path: Path, *extra: str) -> drv.Sync:
     state = tmp_path / "state"
-    state.mkdir(exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
     sync = drv.Sync(drv.parse_args(["--repo", str(tmp_path / "staging"), "--state-dir", str(state), *extra]))
     sync.load_state()
     return sync
@@ -275,3 +275,146 @@ def test_resolution_ready_is_rederived_for_each_base_so_a_stale_flag_never_start
     monkeypatch.setattr(sync, "_load_resolution", lambda *a, **k: {"apps/a.ts": {"action": "delete"}})
     sync._preview_during_soak("v1.0.7", record, "a" * 40, "c" * 40)
     assert record["resolution_ready"] is True
+
+
+# -- phase 2: the gate graduates, then shortens the soak and holds a land on a regression ----------
+
+def _report(verdict: str, *, passed: int = 100, tests: int = 100, confirmed: list | None = None) -> dict:
+    side = {"passed": passed, "tests": tests}
+    return {"verdict": verdict, "finished": "2026-12-20T00:00:00Z", "confirmed": confirmed or [], "flaky": [],
+            "summary": {"base": side, "merged": side}}
+
+
+def _gate_sync(tmp_path: Path, *extra: str) -> drv.Sync:
+    return _sync(tmp_path, "--mode", "land", *extra)
+
+
+def test_gate_graduates_after_two_clean_newest_releases_and_not_before(tmp_path: Path,
+                                                                       capsys: pytest.CaptureFixture[str]) -> None:
+    sync = _gate_sync(tmp_path)
+    assert not sync._gate_enforced()
+    sync._regress_graduate("v1.0.7", _report("clean"))
+    assert not sync._gate_enforced()  # one release is not enough evidence
+    sync._regress_graduate("v1.0.8", _report("clean"))
+    assert sync._gate_enforced() and sync.state["regress_gate"]["basis"] == ["v1.0.8", "v1.0.7"]
+    assert "gate graduated" in capsys.readouterr().out
+
+
+def test_gate_does_not_graduate_on_a_regression_thin_coverage_or_report_only_mode(tmp_path: Path) -> None:
+    sync = _gate_sync(tmp_path)
+    sync._regress_graduate("v1.0.7", _report("clean"))
+    sync._regress_graduate("v1.0.8", _report("regression"))
+    assert not sync._gate_enforced()
+    thin = _gate_sync(tmp_path / "thin")
+    thin._regress_graduate("v1.0.7", _report("clean"))
+    thin._regress_graduate("v1.0.8", _report("clean", passed=30))  # most tests could not pass in the sandbox
+    assert not thin._gate_enforced() and thin.state["regress_gate"]["tags"]["v1.0.8"] == "low-coverage"
+    errors = _gate_sync(tmp_path / "err")
+    errors._regress_graduate("v1.0.7", _report("clean"))
+    errors._regress_graduate("v1.0.8", _report("error"))  # says nothing about the release
+    errors._regress_graduate("v1.0.9", _report("clean"))
+    assert errors._gate_enforced()
+    report_only = _gate_sync(tmp_path / "ro", "--regress", "report")
+    report_only._regress_graduate("v1.0.7", _report("clean"))
+    report_only._regress_graduate("v1.0.8", _report("clean"))
+    assert not report_only._gate_enforced()
+
+
+def _write_report(sync: drv.Sync, rid: str, data: dict) -> None:
+    work = sync.state_dir / "regress" / rid
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "report.json").write_text(json.dumps(data))
+
+
+def test_land_gate_waits_for_a_report_then_follows_its_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sync = _gate_sync(tmp_path, "--regress", "enforce")
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kw):
+        calls.append(list(cmd))
+        return SimpleNamespace(returncode=3 if cmd[:2] == ["systemctl", "--user"] else 0, stdout="", stderr="")
+
+    monkeypatch.setattr(drv.subprocess, "run", fake_run)
+    monkeypatch.setattr(drv.shutil, "which", lambda name: f"/usr/bin/{name}")
+    sha, base = "a" * 40, "b" * 40
+    record: dict = {}
+    assert sync._regress_land_gate("v1.0.7", record, sha, base) is True  # nothing reported: start it and wait
+    assert record["status"] == "regress-wait" and any(c[0].endswith("systemd-run") for c in calls)
+    rid = sync._regress_id("v1.0.7", sha, base)
+    _write_report(sync, rid, _report("clean"))
+    assert sync._regress_land_gate("v1.0.7", record, sha, base) is False
+    _write_report(sync, rid, _report("regression", confirmed=[{"id": "tests.x::t"}]))
+    assert sync._regress_land_gate("v1.0.7", record, sha, base) is True and record["status"] == "regression-hold"
+    ack = sync._ack_path("v1.0.7", sha)
+    ack.parent.mkdir(parents=True)
+    ack.write_text("")
+    assert sync._regress_land_gate("v1.0.7", record, sha, base) is False  # owner override
+
+
+def test_land_gate_is_inert_unless_enforcing_and_a_new_base_needs_its_own_report(tmp_path: Path,
+                                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _gate_sync(tmp_path)._regress_land_gate("v1.0.7", {}, "a" * 40, "b" * 40) is False
+    sync = _gate_sync(tmp_path / "e", "--regress", "enforce")
+    monkeypatch.setattr(drv.subprocess, "run", lambda cmd, **_kw: SimpleNamespace(returncode=3, stdout="", stderr=""))
+    monkeypatch.setattr(drv.shutil, "which", lambda name: None)  # cannot start: still holds
+    _write_report(sync, sync._regress_id("v1.0.7", "a" * 40, "b" * 40), _report("clean"))
+    assert sync._regress_land_gate("v1.0.7", {}, "a" * 40, "b" * 40) is False
+    assert sync._regress_land_gate("v1.0.7", {}, "a" * 40, "c" * 40) is True  # fork main moved: no report yet
+
+
+def test_error_reports_are_retried_then_need_an_ack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sync = _gate_sync(tmp_path, "--regress", "enforce")
+    monkeypatch.setattr(drv.subprocess, "run", lambda cmd, **_kw: SimpleNamespace(returncode=3, stdout="", stderr=""))
+    monkeypatch.setattr(drv.shutil, "which", lambda name: None)
+    sha, base = "a" * 40, "b" * 40
+    rid = sync._regress_id("v1.0.7", sha, base)
+    record: dict = {}
+    old = dict(_report("error"), error="boom", finished="2026-12-01T00:00:00Z")
+    for attempt in range(1, 3):
+        _write_report(sync, rid, old)
+        assert sync._regress_land_gate("v1.0.7", record, sha, base) is True
+        assert record["regress"]["attempts"] == attempt and record["status"] == "regress-wait"
+    _write_report(sync, rid, dict(old, finished=drv.now()))  # fresh error after two reruns: owner needed
+    record["regress"]["attempts"] = 2
+    assert sync._regress_land_gate("v1.0.7", record, sha, base) is True and record["status"] == "regression-hold"
+
+
+def _soak_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *extra: str) -> drv.Sync:
+    sync = _gate_sync(tmp_path, *extra)
+    sync.state["tags"]["v1.0.6"] = {"tag": "v1.0.6", "status": "landed"}
+    monkeypatch.setattr(drv, "git", lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr=""))
+    monkeypatch.setattr(sync, "_preview_during_soak", lambda *a, **k: None)
+    return sync
+
+
+def _first_seen_hours_ago(hours: float) -> str:
+    import time
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - hours * 3600))
+
+
+def test_soak_is_short_only_once_the_gate_is_enforcing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sha, base = "a" * 40, "b" * 40
+    legacy = _soak_sync(tmp_path / "l", monkeypatch)
+    assert legacy._pre_merge_wait("v1.0.7", {"first_seen": _first_seen_hours_ago(30)}, sha, base) == 0  # 72h soak
+    gated = _soak_sync(tmp_path / "g", monkeypatch, "--regress", "enforce")
+    assert gated._pre_merge_wait("v1.0.7", {"first_seen": _first_seen_hours_ago(30)}, sha, base) is None  # 24h soak
+    assert gated._pre_merge_wait("v1.0.7", {"first_seen": _first_seen_hours_ago(10)}, sha, base) == 0
+    minor = gated._pre_merge_wait("v1.1.0", {"first_seen": _first_seen_hours_ago(30)}, sha, base)
+    assert minor == 0  # a minor release still needs 48h
+    assert gated._pre_merge_wait("v1.1.0", {"first_seen": _first_seen_hours_ago(50)}, sha, base) is None
+
+
+def test_major_release_needs_an_ack_and_the_previous_land_must_be_promoted(tmp_path: Path,
+                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    sha, base = "a" * 40, "b" * 40
+    sync = _soak_sync(tmp_path, monkeypatch, "--regress", "enforce")
+    record = {"first_seen": _first_seen_hours_ago(24 * 8)}
+    assert sync._pre_merge_wait("v2.0.0", record, sha, base) == 0 and record["status"] == "held"
+    ack = sync._ack_path("v2.0.0", sha)
+    ack.parent.mkdir(parents=True)
+    ack.write_text("")
+    assert sync._pre_merge_wait("v2.0.0", {"first_seen": _first_seen_hours_ago(24 * 8)}, sha, base) is None
+    sync.state["last_land"] = {"tag": "v1.0.6", "sha": "c" * 40, "at": _first_seen_hours_ago(30)}
+    assert sync._pre_merge_wait("v1.0.7", {"first_seen": _first_seen_hours_ago(30)}, sha, base) == 0  # unpromoted
+    sync.state["promoted"] = {"sha": "c" * 40}
+    assert sync._pre_merge_wait("v1.0.7", {"first_seen": _first_seen_hours_ago(30)}, sha, base) is None
