@@ -260,3 +260,18 @@ def test_parse_junit_refuses_documents_that_declare_entities(tmp_path: Path) -> 
     xml.write_text('<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "aaaa">]><testsuites><testsuite>'
                    '<testcase classname="t" name="n">&a;</testcase></testsuite></testsuites>')
     assert rs.parse_junit(xml) == []
+
+
+def test_resolution_ready_is_rederived_for_each_base_so_a_stale_flag_never_starts_a_check(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sync = _sync(tmp_path)
+    monkeypatch.setattr(sync, "classify", lambda base, sha: (2, ["apps/a.ts"]))
+    monkeypatch.setattr(sync, "sensitive_diff", lambda base, sha: [])
+    monkeypatch.setattr(sync, "_request_resolution", lambda *a, **k: tmp_path / "pending.json")
+    record: dict = {"resolution_ready": True}  # left over from the previous base
+    monkeypatch.setattr(sync, "_load_resolution", lambda *a, **k: None)
+    sync._preview_during_soak("v1.0.7", record, "a" * 40, "b" * 40)
+    assert record["resolution_ready"] is False
+    monkeypatch.setattr(sync, "_load_resolution", lambda *a, **k: {"apps/a.ts": {"action": "delete"}})
+    sync._preview_during_soak("v1.0.7", record, "a" * 40, "c" * 40)
+    assert record["resolution_ready"] is True

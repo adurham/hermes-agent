@@ -1087,6 +1087,7 @@ class Sync:
         tier, conflicts = result
         sensitive = self.sensitive_diff(base, sha) if (not self._is_rehearsal() and not self.args.allow_sensitive) else []
         record["preview"] = {"tier": tier, "conflicts": conflicts, "sensitive": sensitive, "base": base, "sha": sha, "at": now()}
+        record["resolution_ready"] = False  # re-derived for this base: a resolution is only valid for the base it was made on
         if sensitive:
             record["status"] = "held"
             self.notify(
