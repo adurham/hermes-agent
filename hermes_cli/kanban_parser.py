@@ -374,8 +374,11 @@ _SPECS = [
     _cmd("reclassify-silent-bursts", [
         _arg("--dry-run", action="store_true",
              help="List the cards that would be re-opened; write nothing"),
-        _arg("--limit", type=int, default=kbd.INFRA_REOPEN_PER_TICK,
-             help=f"Re-open at most N cards (default: {kbd.INFRA_REOPEN_PER_TICK})"),
+        # No ``kbd`` here: upstream moved the parser's constants to ``kanban_constants`` and dropped this
+        # module's dispatcher import, so a fork-only ``kbd.`` reference merges cleanly and then fails
+        # at import. ``kanban_ops`` falls back to the dispatcher's per-tick cap when this is unset.
+        _arg("--limit", type=int, default=None,
+             help="Re-open at most N cards (default: the dispatcher's per-tick cap)"),
         _json_flag(),
     ], help="Re-open sticky give-ups a SILENT cross-lane crash burst caused (a host fault, "
              "not a shared card bug)"),

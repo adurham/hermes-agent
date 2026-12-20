@@ -19,6 +19,25 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-20 — `kanban reclassify-silent-bursts --limit` no longer reads the dispatcher in the parser
+
+- **Symptom**: the full-suite regression check of upstream v1.0.7 against fork main reported 190
+  previously-passing tests now failing; 141 of them were one `NameError: name 'kbd' is not defined` at
+  import of `hermes_cli/kanban_parser.py`, which took the whole `hermes kanban` CLI and ~25 test files
+  with it. The contract gate (1090 tests) was green on the same merge.
+- **Cause**: the fork's `reclassify-silent-bursts` parser entry used `kbd.INFRA_REOPEN_PER_TICK` as the
+  `--limit` default; upstream v1.0.7/v1.0.8 moved the parser's constants to `kanban_constants` and
+  deleted the module's `kanban_db_dispatch as kbd` import. Different hunks, so git merged it cleanly
+  and the result only failed at runtime.
+- **Fix**: `--limit` defaults to `None`; `kanban_ops._cmd_reclassify_silent_bursts` already falls back to
+  `kbd.INFRA_REOPEN_PER_TICK`, so behaviour is unchanged. `tests/hermes_cli/test_kanban_parser_release_compat.py`
+  pins the default. A scratch merge of v1.0.8 now leaves no `kbd.` reference in the parser.
+- **Evidence**: the parser, silent-burst, infrastructure-recovery, kanban CLI and lazy-import tests pass;
+  the 141 tests that failed on the merged v1.0.7 tree passed after the equivalent one-line import.
+- **Still not true**: this covers the one reference the check found. A fork-only line that uses a name an
+  upstream release stops importing elsewhere is still invisible to git; the regression check is what
+  catches it, and the sync does not enforce that check yet.
+
 ### 2026-12-17 — YAML reads use the pure parser with a signature-cached config parse, and capped child scopes cannot spill to swap
 
 - **Symptom**: the gateway died at 01:54:16 with `Fatal Python error: Segmentation fault`
