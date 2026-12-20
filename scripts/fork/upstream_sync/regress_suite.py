@@ -147,6 +147,7 @@ def run_group(repo: Path, python: str, rels: list[str], scratch: Path, timeout: 
     by_file: dict[str, dict[str, str]] = {rel: {} for rel in rels}
     modules = {_module_of(rel): rel for rel in rels}
     for file, tid, outcome in rows:
+        tid = tid.replace(str(repo), "<repo>")  # parametrized ids can embed the tree path
         rel = file if file in by_file else ""
         if not rel:
             parts = tid.split("::", 1)[0].split(".")
@@ -317,6 +318,30 @@ def compare(base: dict, merged: dict, *, removed_files: frozenset[str] = frozens
         "base": base["summary"],
         "merged": merged["summary"],
     }
+
+
+CI_TEST_PREFIXES = ("tests/ci/",)  # assert on .github, which every merge restores from the base on purpose
+
+
+def triage(suspects: list[dict], changed_files: frozenset[str]) -> dict[str, list[dict]]:
+    """Split suspects into those worth a rerun and those the merge explains.
+
+    - ``upstream_changed``: the test is missing/skipped on the merged tree and its file differs
+      from the base, so the release renamed, parametrized or removed it;
+    - ``ci_preserved``: the test asserts on CI config and lives under ``tests/ci/`` (the merge
+      keeps the fork's ``.github`` while the release's test expects its own).
+    Everything else stays a suspect.
+    """
+    out: dict[str, list[dict]] = {"suspects": [], "upstream_changed": [], "ci_preserved": []}
+    for rec in suspects:
+        file = rec.get("file", "")
+        if file.startswith(CI_TEST_PREFIXES):
+            out["ci_preserved"].append(rec)
+        elif rec["merged"] in ("missing", "skipped", "xfailed") and file in changed_files:
+            out["upstream_changed"].append(rec)
+        else:
+            out["suspects"].append(rec)
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:

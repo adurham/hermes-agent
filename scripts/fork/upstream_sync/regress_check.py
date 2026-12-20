@@ -277,10 +277,17 @@ def main(argv: list[str] | None = None) -> int:
     merged_res = json.loads((work / "out-merged" / "results.json").read_text(encoding="utf-8-sig"))
 
     cmp_ = regress_suite.compare(base_res, merged_res, removed_files=frozenset(removed))
-    suspects = cmp_["regressions"] + cmp_["newly_skipped"]
+    changed = frozenset(git(merged, "diff", "--name-only", base, merged_head).stdout.split())
+    sorted_out = regress_suite.triage(cmp_["regressions"] + cmp_["newly_skipped"], changed)
+    suspects = sorted_out["suspects"]
+    cmp_["regressions"] = [r for r in suspects if r["merged"] not in ("skipped", "xfailed")]
+    cmp_["newly_skipped"] = [r for r in suspects if r["merged"] in ("skipped", "xfailed")]
+    report["upstream_changed"] = [r["id"] for r in sorted_out["upstream_changed"]][:200]
+    report["ci_preserved"] = [r["id"] for r in sorted_out["ci_preserved"]][:200]
     files = sorted({r["file"] for r in suspects if r.get("file")})
     summary = {"base": cmp_["base"], "merged": cmp_["merged"], "fixed": cmp_["fixed"],
-               "removed": len(cmp_["removed"]), "unknown": len(cmp_["unknown"]), "suspects": len(suspects)}
+               "removed": len(cmp_["removed"]), "unknown": len(cmp_["unknown"]), "suspects": len(suspects),
+               "upstream_changed": len(sorted_out["upstream_changed"]), "ci_preserved": len(sorted_out["ci_preserved"])}
     if len(files) > MAX_RECHECK_FILES:
         return finish("regression", summary=summary, note=f"{len(files)} files regressed; not rechecked",
                       confirmed=suspects[:200], flaky=[], base_unstable=[])
@@ -298,7 +305,11 @@ def main(argv: list[str] | None = None) -> int:
                 rechecks[label] = json.loads(out_json.read_text(encoding="utf-8-sig"))
     split = confirm(cmp_, rechecks["merged"], rechecks["base"])
     verdict = verdict_for(split["confirmed"], cmp_)
-    return finish(verdict, summary=summary, **{k: v[:200] for k, v in split.items()})
+    by_file: dict[str, int] = {}
+    for rec in split["confirmed"]:
+        by_file[rec.get("file", "?")] = by_file.get(rec.get("file", "?"), 0) + 1
+    top = dict(sorted(by_file.items(), key=lambda kv: -kv[1])[:20])
+    return finish(verdict, summary=summary, confirmed_by_file=top, **{k: v[:200] for k, v in split.items()})
 
 
 if __name__ == "__main__":

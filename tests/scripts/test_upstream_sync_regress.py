@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -418,3 +419,38 @@ def test_major_release_needs_an_ack_and_the_previous_land_must_be_promoted(tmp_p
     assert sync._pre_merge_wait("v1.0.7", {"first_seen": _first_seen_hours_ago(30)}, sha, base) == 0  # unpromoted
     sync.state["promoted"] = {"sha": "c" * 40}
     assert sync._pre_merge_wait("v1.0.7", {"first_seen": _first_seen_hours_ago(30)}, sha, base) is None
+
+
+# -- triage: what the merge itself explains is reported but never blocks -----------------------------
+
+def test_triage_separates_release_churn_and_preserved_ci_from_real_suspects() -> None:
+    suspects = [
+        {"id": "t.a::gone", "file": "tests/a.py", "base": "passed", "merged": "missing"},
+        {"id": "t.b::gone", "file": "tests/b.py", "base": "passed", "merged": "missing"},
+        {"id": "t.a::fails", "file": "tests/a.py", "base": "passed", "merged": "failed"},
+        {"id": "t.ci::fails", "file": "tests/ci/test_gate.py", "base": "passed", "merged": "failed"},
+        {"id": "t.a::skip", "file": "tests/a.py", "base": "passed", "merged": "skipped"},
+    ]
+    out = rs.triage(suspects, frozenset({"tests/a.py"}))
+    assert [r["id"] for r in out["upstream_changed"]] == ["t.a::gone", "t.a::skip"]
+    assert [r["id"] for r in out["ci_preserved"]] == ["t.ci::fails"]
+    # a failing test is never excused by its file having changed; a missing test in an untouched file is a real loss
+    assert [r["id"] for r in out["suspects"]] == ["t.b::gone", "t.a::fails"]
+
+
+def test_test_ids_embedding_the_tree_path_compare_equal_across_trees(tmp_path: Path) -> None:
+    repo = tmp_path / "tree-one"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "conftest.py").write_text("")
+    (repo / "tests" / "test_p.py").write_text(
+        "import pytest\nfrom pathlib import Path\n\n@pytest.mark.parametrize('p', [str(Path(__file__).parent)])\n"
+        "def test_p(p):\n    pass\n")
+    other = tmp_path / "tree-two"
+    shutil.copytree(repo, other)
+    ids = []
+    for tree in (repo, other):
+        (tmp_path / "scratch").mkdir(exist_ok=True)
+        by_file, status = rs.run_group(tree, sys.executable, ["tests/test_p.py"], tmp_path / "scratch", 120)
+        assert status == "ok"
+        ids.append(sorted(by_file["tests/test_p.py"]))
+    assert ids[0] == ids[1] and "<repo>" in ids[0][0]
