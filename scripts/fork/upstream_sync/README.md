@@ -14,7 +14,9 @@ the merge before anything touches `main`.
   `FORK.md` -> `fork_log` (union both sides' dated `### ` entries, newest first). Any path outside
   it makes the run Tier 2.
 - **Tier 2 — anything else.** Also forced when the incoming diff touches a sensitive path
-  (`SENSITIVE_PREFIXES`: the gate, `scripts/fork/**`, `.github/workflows/**`, the home-io guard).
+  (`SENSITIVE_PREFIXES`: `scripts/fork/**` and `hermes_cli/update_contract_gate.py`; `.github/**` is
+  preserved from the base instead). Upstream-authored guards (`scripts/check*`, `scripts/pre_push.py`,
+  `lefthook.yml`) are checked by `candidate_guards.sh`, not held.
   The staging tree stays clean, a handoff file is written under `<state-dir>/handoff/<tag>.md`
   and one Discord line is emitted (repeated every 24h while unresolved).
 
@@ -53,8 +55,7 @@ equals sha256(`MANIFEST.sha256`) — redeploying disarms; re-arm with `scripts/f
 Eligibility: stable semver Releases only; soak from the first sighting of the (tag, SHA) pair —
 72h patch / 7d minor / 14d major; at most one minor line per land; one land per 24h; newer hotfix
 wait capped at 10 days. `.github/**` is restored to the pre-merge tree inside every merge (deferred
-delta reported); fork-controlled tooling (`scripts/fork/**`, `scripts/check`, `scripts/pre_push.py`,
-`hermes_cli/update_contract_gate.py`) is held for handoff; other conflicts and sensitive hits go to
+delta reported); fork-controlled tooling (`scripts/fork/**`, `hermes_cli/update_contract_gate.py`) is held for handoff; other conflicts and sensitive hits go to
 Tier 2 handoff. Every push is signed with the bot key, verified locally (first-parent commits
 against the bot public key), ancestry-checked, and checked on GitHub (`verified: true`). Gate
 failures are cached per (tag SHA, main tip, manifest) with at most two attempts. The gate runs in a
@@ -90,6 +91,18 @@ tmpfs exposing only the staging repo (rw), a fresh gate work dir, the pinned dep
 `~/.hermes` config/plugins, no tokens, no network. `--sandbox auto|on|off` overrides (auto
 sandboxes the default pinned gate only; custom `--gate-cmd` test commands run unsandboxed).
 Dependency-changing releases may fail the sandboxed gate closed and go to handoff.
+
+## Candidate guards
+
+`gate.sh` judges a merge with the base copies of `scripts/`, `tests/` and the lint configs, so a
+merged `scripts/check*` or `scripts/pre_push.py` never runs there, yet after the land those copies are
+the fork's guards for every later commit, push and gate. When the release changes one (or
+`lefthook.yml`), `candidate_guards.sh` runs last in the gate, on the merged tree: (1) every guard
+file on the base still exists and `lefthook.yml` still wires `scripts/pre_push.py`; (2) the merged
+`pre_push.py` (which runs the merged `scripts/check` guards) exits 0 over base..merged. A failure
+fails the gate like any other. The guards' own tests run in the full-suite regression check. Not
+covered yet: fork-owned bad-input fixtures per guard (a release that rewrites a guard and its test
+together is trusted like any other upstream code).
 
 ## Machine-account helper, promotion deployers, dead-man
 

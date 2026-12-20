@@ -9,7 +9,7 @@ src="$repo/scripts/fork/upstream_sync"
 dst="${UPSTREAM_SYNC_DEPLOY_DIR:-$HOME/.hermes/scripts/upstream_sync}"
 
 mkdir -p "$dst"
-for f in sync_upstream_release.py regress_check.py regress_suite.py gate.sh foreman_scan.py arm.sh; do
+for f in sync_upstream_release.py regress_check.py regress_suite.py gate.sh candidate_guards.sh foreman_scan.py arm.sh; do
   install -m 0755 "$src/$f" "$dst/$f"
 done
 # Pin the Foreman detector beside the gate so the judge does not depend on ~/.hermes/plugins.
@@ -21,7 +21,7 @@ find "$dst/foreman_plugin" -name '__pycache__' -type d -prune -exec rm -rf {} +
 (
   cd "$dst"
   {
-    sha256sum sync_upstream_release.py regress_check.py regress_suite.py gate.sh foreman_scan.py arm.sh
+    sha256sum sync_upstream_release.py regress_check.py regress_suite.py gate.sh candidate_guards.sh foreman_scan.py arm.sh
     find foreman_plugin -type f -print0 | sort -z | xargs -0 sha256sum
   } > "$dst/MANIFEST.sha256"
 )

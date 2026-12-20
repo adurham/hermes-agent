@@ -68,12 +68,12 @@ REGRESS_KEEP_DAYS = 14.0
 RESOLVERS: dict[str, str] = {"FORK.md": "fork_log"}
 
 # Incoming upstream changes touching these paths always go to a human, even when
-# the merge itself is clean: they change the gate, the fork's own tooling, or CI.
-# Fork-controlled tooling: upstream changing it is an anomaly -> hold and alert.
+# the merge itself is clean: they are the fork's own gate and tooling, which upstream never
+# authors, so a change is an anomaly -> hold and alert. Upstream-authored guard scripts
+# (scripts/check*, scripts/pre_push.py, lefthook.yml) are NOT here: a release that edits them is
+# normal, and gate.sh's candidate_guards.sh stage checks the merged copies instead.
 SENSITIVE_PREFIXES = (
     "scripts/fork/",
-    "scripts/check",
-    "scripts/pre_push.py",
     "hermes_cli/update_contract_gate.py",
 )
 

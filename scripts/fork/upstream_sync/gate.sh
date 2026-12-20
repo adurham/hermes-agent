@@ -87,6 +87,19 @@ scripts/hermes-python -c 'from hermes_cli.update_contract_gate import run_contra
 echo "gate: pre-push guards over ${base}..${judge_sha:0:12} (pinned)"
 scripts/hermes-python scripts/pre_push.py --repo . --base "$base" --head HEAD || fail=1
 
+# 4. Candidate guards: the release's own scripts/check*, pre_push.py and lefthook.yml become the
+#    fork's guards once merged, so run the merged copies against the merged tree (only when the
+#    release changed one). The judge above never executes them.
+guards="$gate_dir/candidate_guards.sh"
+[ -f "$guards" ] || guards="scripts/fork/upstream_sync/candidate_guards.sh"
+echo "gate: candidate guards (merged guard scripts against the merged tree)"
+if git -C "$repo" -c core.hooksPath=/dev/null checkout -q -f --detach "$merged"; then
+  bash "$guards" "$repo" "$base" "$merged" || fail=1
+else
+  echo "gate: FAILED — could not check out the merged tree for the candidate guards"
+  fail=1
+fi
+
 if [ "$fail" -ne 0 ]; then
   echo "gate: FAILED"
   exit 1
