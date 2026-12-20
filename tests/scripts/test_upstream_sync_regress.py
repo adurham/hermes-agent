@@ -308,7 +308,7 @@ def test_gate_does_not_graduate_on_a_regression_thin_coverage_or_report_only_mod
     assert not sync._gate_enforced()
     thin = _gate_sync(tmp_path / "thin")
     thin._regress_graduate("v1.0.7", _report("clean"))
-    thin._regress_graduate("v1.0.8", _report("clean", passed=30))  # most tests could not pass in the sandbox
+    thin._regress_graduate("v1.0.8", _report("clean", passed=60))  # the sandbox hides too much of the suite
     assert not thin._gate_enforced() and thin.state["regress_gate"]["tags"]["v1.0.8"] == "low-coverage"
     errors = _gate_sync(tmp_path / "err")
     errors._regress_graduate("v1.0.7", _report("clean"))
@@ -352,9 +352,9 @@ def test_land_gate_waits_for_a_report_then_follows_its_verdict(tmp_path: Path, m
     assert sync._regress_land_gate("v1.0.7", record, sha, base) is False  # owner override
 
 
-def test_land_gate_is_inert_unless_enforcing_and_a_new_base_needs_its_own_report(tmp_path: Path,
+def test_land_gate_is_inert_in_report_mode_and_a_new_base_needs_its_own_report(tmp_path: Path,
                                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
-    assert _gate_sync(tmp_path)._regress_land_gate("v1.0.7", {}, "a" * 40, "b" * 40) is False
+    assert _gate_sync(tmp_path, "--regress", "report")._regress_land_gate("v1.0.7", {}, "a" * 40, "b" * 40) is False
     sync = _gate_sync(tmp_path / "e", "--regress", "enforce")
     monkeypatch.setattr(drv.subprocess, "run", lambda cmd, **_kw: SimpleNamespace(returncode=3, stdout="", stderr=""))
     monkeypatch.setattr(drv.shutil, "which", lambda name: None)  # cannot start: still holds
@@ -454,3 +454,69 @@ def test_test_ids_embedding_the_tree_path_compare_equal_across_trees(tmp_path: P
         assert status == "ok"
         ids.append(sorted(by_file["tests/test_p.py"]))
     assert ids[0] == ids[1] and "<repo>" in ids[0][0]
+
+
+# -- review follow-ups: collection errors, relative floor, blocking vs shortened soak, ack demotion ----------
+
+def _full(results: dict[str, str], origin: dict[str, str]) -> dict:
+    return {"summary": {"passed": sum(v == "passed" for v in results.values()), "tests": len(results), "incomplete": False},
+            "results": results, "origin": origin, "not_run": []}
+
+
+def test_a_module_that_stops_importing_is_a_regression_the_triage_cannot_excuse() -> None:
+    base = _full({"tests.m::test_a": "passed", "tests.m::test_b": "passed"},
+                 {"tests.m::test_a": "tests/m.py", "tests.m::test_b": "tests/m.py"})
+    merged = _full({"::tests.m": "error"}, {"::tests.m": "tests/m.py"})
+    out = rs.compare(base, merged)
+    assert out["collection_errors"] == ["::tests.m"] and out["verdict"] == "regression"
+    errors = [r for r in out["regressions"] if r["merged"] == "collection-error"]
+    broken = frozenset(e["file"] for e in errors)
+    triaged = rs.triage(out["regressions"], frozenset({"tests/m.py"}), broken)  # the file "changed" in the merge
+    assert triaged["upstream_changed"] == [] and len(triaged["suspects"]) == 3
+    # an import error the base already had is not the merge's
+    assert rs.compare(merged, merged)["collection_errors"] == []
+
+
+def test_confirm_handles_collection_errors_by_rerunning_the_import() -> None:
+    reg = {"id": "::tests.m", "file": "tests/m.py", "base": "collected", "merged": "collection-error"}
+    cmp_ = {"regressions": [reg], "newly_skipped": []}
+    still_broken = rc.confirm(cmp_, {"tests/m.py": [{"::tests.m": "error"}, {"::tests.m": "error"}]}, {"tests/m.py": [{}]})
+    assert [r["id"] for r in still_broken["confirmed"]] == ["::tests.m"]
+    fixed = rc.confirm(cmp_, {"tests/m.py": [{}, {}]}, {"tests/m.py": [{}]})
+    assert [r["id"] for r in fixed["flaky"]] == ["::tests.m"]
+    base_had_it = rc.confirm(cmp_, {"tests/m.py": [{"::tests.m": "error"}]}, {"tests/m.py": [{"::tests.m": "error"}]})
+    assert [r["id"] for r in base_had_it["base_unstable"]] == ["::tests.m"]
+
+
+def test_clean_needs_the_merged_run_to_cover_what_the_base_run_did(tmp_path: Path) -> None:
+    sync = _gate_sync(tmp_path)
+    data = _report("clean")
+    data["summary"] = {"base": {"passed": 970, "tests": 1000}, "merged": {"passed": 940, "tests": 1000}}
+    assert not sync._regress_coverage_ok(data)  # 3 points below the base
+    data["summary"]["merged"]["passed"] = 965
+    assert sync._regress_coverage_ok(data)
+    data["summary"]["base"]["passed"] = 600
+    data["summary"]["merged"]["passed"] = 600
+    assert not sync._regress_coverage_ok(data)  # the sandbox hides most of the suite from both sides
+
+
+def test_a_regression_blocks_in_auto_mode_before_the_soak_is_shortened(tmp_path: Path) -> None:
+    sync = _gate_sync(tmp_path)  # default: auto, not graduated
+    assert sync._gate_blocking() and not sync._gate_enforced()
+    assert not _gate_sync(tmp_path / "r", "--regress", "report")._gate_blocking()
+    sha, base = "a" * 40, "b" * 40
+    _write_report(sync, sync._regress_id("v1.0.7", sha, base), _report("regression", confirmed=[{"id": "tests.x::t"}]))
+    record: dict = {}
+    assert sync._regress_land_gate("v1.0.7", record, sha, base) is True and record["status"] == "regression-hold"
+
+
+def test_using_an_ack_demotes_the_gate_and_resets_the_clean_count(tmp_path: Path) -> None:
+    sync = _gate_sync(tmp_path)
+    sync._regress_graduate("v1.0.7", _report("clean"))
+    sync._regress_graduate("v1.0.8", _report("clean"))
+    assert sync._gate_enforced()
+    ack = sync._ack_path("v1.0.9", "a" * 40)
+    ack.parent.mkdir(parents=True)
+    ack.write_text("")
+    assert sync._regress_land_gate("v1.0.9", {}, "a" * 40, "b" * 40) is False
+    assert not sync._gate_enforced() and sync.state["regress_gate"]["tags"] == {}

@@ -151,27 +151,48 @@ kept). A fork commit moves the base and so restarts the check (and re-requests t
 resolution, a cloud agent run each time: batch commits to main); a check that dies without a report
 is retried after 12h. Reports older than 14 days are pruned.
 
-### Graduation: from report-only to a gate (`--regress auto`, the default)
+### Blocking, then a shorter soak (`--regress auto`, the default)
 
-`--regress` is `off`, `report` (never gates), `auto` or `enforce`. In `auto` the driver counts each
-release's latest report in `state.json` under `regress_gate.tags`; `error` and `incomplete` reports say
-nothing about the release and are skipped, and a `clean` report only counts when at least
-`UPSTREAM_SYNC_REGRESS_MIN_PASS_RATIO` (0.8) of the tests that ran passed on both sides (otherwise the
-sandbox is hiding too much of the suite and it is recorded as `low-coverage`). When the two newest
-reported releases are both clean, `regress_gate.enforcing` turns on (sticky, announced on Discord) and:
+`--regress` is `off`, `report` (never gates), `auto` or `enforce`. Two separate switches:
 
-- the pre-land soak drops from 72h/7d/14d to **24h patch / 48h minor / 7d major**, counted from our
-  own first sighting of the (tag, SHA) pair; a major release additionally waits for
-  `touch state/ack/<tag>__<sha12>`;
-- a land needs a `clean` report for the exact (tag, base, resolution): no report starts the check and
-  waits, `regression`/`regression-skips` **holds** the land (`status: regression-hold`, Discord alert
-  every 24h), and `error`/`incomplete` reports are rerun up to three times before they too hold;
-- the previous land must be promoted before the next one;
-- the hotfix wait cap drops from 10 days to 48h.
+- **Blocking** (`auto` and `enforce`, always on): a land needs a `clean` report for the exact (tag,
+  base, resolution). No report starts the check and waits; `regression`/`regression-skips` **holds** the
+  land (`status: regression-hold`, Discord alert every 24h); `error`/`incomplete` reports are rerun up
+  to three times before they hold too. A hold is keyed to the tag SHA, so a newer patch gets a fresh
+  evaluation. `touch state/ack/<tag>__<sha12>` overrides the gate for that one SHA and **demotes** the
+  soak shortening below (the clean count restarts). `--tag` runs and rehearsals (`--target-ref`) bypass it.
+- **Shorter soak** (`enforce`, or `auto` after graduation): the driver counts each release's latest
+  report in `state.json` under `regress_gate.tags` (`error`/`incomplete` say nothing about the release
+  and are skipped; a `clean` report only counts when the base run passed at least
+  `UPSTREAM_SYNC_REGRESS_MIN_PASS_RATIO` (0.9) of the tests that ran and the merged run is within a point
+  of the base, else it is `low-coverage`). When the two newest reported releases are both clean,
+  `regress_gate.enforcing` turns on (announced on Discord) and the pre-land soak drops from 72h/7d/14d to
+  **24h patch / 48h minor / 7d major**; a major additionally waits for the ack file, the previous land must
+  be promoted before the next one, and the hotfix wait cap drops from 10 days to 48h.
 
-A hold is keyed to the tag SHA, so a newer patch gets a fresh evaluation. `touch
-state/ack/<tag>__<sha12>` overrides the gate for that one SHA. The rehearsal path (`--target-ref`)
-bypasses it.
+A collection error (a module the merged tree can no longer import, an `::tests.pkg.mod` junit row) is
+always a regression: the triage never excuses it as release churn. The first full run on v1.0.7 found
+exactly this class (see FORK.md 2026-12-20); replaying its stored results against the triage rules
+leaves the kanban-parser cluster plus three explained ids.
+
+### Line-age soak
+
+Upstream ships a patch every ~2 days, shorter than the 72h soak, so each newer tag replaced the
+candidate and restarted the clock: nothing could land. For a patch or minor bump the soak is now counted
+from the first sighting of the **oldest unlanded release in the same minor line** (`state.releases`),
+and the newest tag itself must still have been sighted for 24h (`LINE_OWN_MIN_HOURS`) so the regression
+check and the conflict resolver had a window on that exact SHA. A moved tag resets its own sighting, so it
+still costs a full soak; majors, `--min-age-hours` overrides and rehearsals keep the per-tag rule. The
+trade-off is plainly a shorter yank/hotfix exposure per tag (about 24h) when upstream is releasing every
+two days; the 24h land gap and minimum release age are unchanged.
+
+### Static check
+
+`static_checks.py` (gate stage 3b) runs ruff F821 over the merged, base and tag trees and fails on an
+undefined name the merge itself introduces (more hits for the same file and name than base and tag show).
+Git merges by hunk, so a fork-only line can use a name a release stopped importing and still merge
+cleanly; the contract suite does not see it. Seconds, no tests. Upstream's own tree carries thousands of
+F821 hits from runtime-injected names, so the baseline is what base and tag already show, never zero.
 
 Not yet covered: new upstream dependencies the sandbox cannot build (they show as mass failures and
 are reported as such), and a resolver edit that touches test files.

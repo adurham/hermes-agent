@@ -87,6 +87,14 @@ scripts/hermes-python -c 'from hermes_cli.update_contract_gate import run_contra
 echo "gate: pre-push guards over ${base}..${judge_sha:0:12} (pinned)"
 scripts/hermes-python scripts/pre_push.py --repo . --base "$base" --head HEAD || fail=1
 
+# 3b. Static check: an undefined name the merge itself creates (a fork-only line using a name the
+#     release stopped importing merges cleanly and then dies at import, while the contract suite
+#     stays green). Seconds; runs under the judge tree's pinned ruff.
+statics="$gate_dir/static_checks.py"
+[ -f "$statics" ] || statics="scripts/fork/upstream_sync/static_checks.py"
+echo "gate: static checks (undefined names introduced by the merge)"
+scripts/hermes-python "$statics" --repo . --base "$base" --head "$merged" ${tag:+--tag "$tag"} || fail=1
+
 # 4. Candidate guards: the release's own scripts/check*, pre_push.py and lefthook.yml become the
 #    fork's guards once merged, so run the merged copies against the merged tree (only when the
 #    release changed one). The judge above never executes them.

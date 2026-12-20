@@ -179,6 +179,14 @@ def confirm(compare: dict, rechecks_merged: dict, rechecks_base: dict) -> dict:
             confirmed.append({**reg, "note": "not rechecked"})
             continue
         tid = reg["id"]
+        if reg["merged"] == "collection-error":
+            if not any(run.get(tid) in ("error", "crash") for run in merged_runs):
+                flaky.append(reg)  # imported fine on the rerun
+            elif any(run.get(tid) in ("error", "crash") for run in base_runs):
+                base_unstable.append(reg)
+            else:
+                confirmed.append(reg)
+            continue
         if any(run.get(tid) == regress_suite.PASSED for run in merged_runs):
             flaky.append(reg)
         elif not any(run.get(tid) == regress_suite.PASSED for run in base_runs):
@@ -278,7 +286,8 @@ def main(argv: list[str] | None = None) -> int:
 
     cmp_ = regress_suite.compare(base_res, merged_res, removed_files=frozenset(removed))
     changed = frozenset(git(merged, "diff", "--name-only", base, merged_head).stdout.split())
-    sorted_out = regress_suite.triage(cmp_["regressions"] + cmp_["newly_skipped"], changed)
+    broken = frozenset(e["file"] for e in cmp_["regressions"] if e["merged"] == "collection-error" and e.get("file"))
+    sorted_out = regress_suite.triage(cmp_["regressions"] + cmp_["newly_skipped"], changed, broken)
     suspects = sorted_out["suspects"]
     cmp_["regressions"] = [r for r in suspects if r["merged"] not in ("skipped", "xfailed")]
     cmp_["newly_skipped"] = [r for r in suspects if r["merged"] in ("skipped", "xfailed")]

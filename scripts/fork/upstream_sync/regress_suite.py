@@ -299,6 +299,14 @@ def compare(base: dict, merged: dict, *, removed_files: frozenset[str] = frozens
             newly_skipped.append({"id": tid, "file": src, "base": was, "merged": now})
         else:
             regressions.append({"id": tid, "file": src, "base": was, "merged": now})
+    # A module that no longer imports shows as one "::<dotted.module>" error row, not as failing tests;
+    # one the base collected fine is a regression however the tests under it are accounted for.
+    collection_errors = []
+    for tid, now in m.items():
+        if tid.startswith("::") and now in ("error", "crash") and b.get(tid) not in ("error", "crash"):
+            src = merged.get("origin", {}).get(tid, "")
+            collection_errors.append({"id": tid, "file": src, "base": "collected", "merged": "collection-error"})
+    regressions.extend(collection_errors)
     incomplete = bool(base["summary"].get("incomplete") or merged["summary"].get("incomplete"))
     if regressions:
         verdict = "regression"
@@ -314,6 +322,7 @@ def compare(base: dict, merged: dict, *, removed_files: frozenset[str] = frozens
         "newly_skipped": sorted(newly_skipped, key=lambda r: r["id"]),
         "removed": sorted(removed),
         "unknown": sorted(unknown),
+        "collection_errors": sorted(e["id"] for e in collection_errors),
         "fixed": fixed,
         "base": base["summary"],
         "merged": merged["summary"],
@@ -323,19 +332,24 @@ def compare(base: dict, merged: dict, *, removed_files: frozenset[str] = frozens
 CI_TEST_PREFIXES = ("tests/ci/",)  # assert on .github, which every merge restores from the base on purpose
 
 
-def triage(suspects: list[dict], changed_files: frozenset[str]) -> dict[str, list[dict]]:
-    """Split suspects into those worth a rerun and those the merge explains.
+def triage(suspects: list[dict], changed_files: frozenset[str],
+           broken_files: frozenset[str] = frozenset()) -> dict[str, list[dict]]:
+    """Split suspects into those worth a rerun and those the merge itself explains.
 
     - ``upstream_changed``: the test is missing/skipped on the merged tree and its file differs
       from the base, so the release renamed, parametrized or removed it;
     - ``ci_preserved``: the test asserts on CI config and lives under ``tests/ci/`` (the merge
       keeps the fork's ``.github`` while the release's test expects its own).
+    Neither excuse applies to a file the merged tree failed to import (``broken_files``): a module that
+    stopped collecting is how the one real v1.0.7 break looked, and "the file changed" would hide it.
     Everything else stays a suspect.
     """
     out: dict[str, list[dict]] = {"suspects": [], "upstream_changed": [], "ci_preserved": []}
     for rec in suspects:
         file = rec.get("file", "")
-        if file.startswith(CI_TEST_PREFIXES):
+        if file in broken_files or rec["merged"] == "collection-error":
+            out["suspects"].append(rec)
+        elif file.startswith(CI_TEST_PREFIXES):
             out["ci_preserved"].append(rec)
         elif rec["merged"] in ("missing", "skipped", "xfailed") and file in changed_files:
             out["upstream_changed"].append(rec)

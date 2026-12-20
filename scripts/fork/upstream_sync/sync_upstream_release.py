@@ -54,8 +54,9 @@ SOAK_HOURS_BY_BUMP = {"patch": 72.0, "minor": 7 * 24.0, "major": 14 * 24.0}
 # Once the regression gate has graduated the soak no longer has to stand in for tests.
 SOAK_HOURS_GATED = {"patch": 24.0, "minor": 48.0, "major": 7 * 24.0}
 MAX_WAIT_HOURS_GATED = 48.0
+LINE_OWN_MIN_HOURS = 24.0  # the newest tag itself must have been sighted this long, whatever its line's age
 REGRESS_GRADUATE_TAGS = 2  # this many newest reported releases must be clean before the gate enforces
-REGRESS_MIN_PASS_RATIO = float(os.environ.get("UPSTREAM_SYNC_REGRESS_MIN_PASS_RATIO", "0.8"))
+REGRESS_MIN_PASS_RATIO = float(os.environ.get("UPSTREAM_SYNC_REGRESS_MIN_PASS_RATIO", "0.9"))
 REGRESS_MAX_ATTEMPTS = 3  # error/incomplete reports retried this many times, then an owner ack is needed
 GATE_TIMEOUT_SECONDS = 3600
 MAX_GATE_ATTEMPTS_PER_TRIPLE = 2
@@ -1216,23 +1217,40 @@ class Sync:
         self._regress_graduate(tag, data)
 
     def _regress_coverage_ok(self, data: dict) -> bool:
-        """A clean verdict only counts if most of the suite actually ran green in the sandbox."""
+        """A clean verdict only counts when the merged run covered what the base run did.
+
+        The sandbox hides some of the suite from both sides alike, so the base must pass most of it
+        (``REGRESS_MIN_PASS_RATIO``) and the merged tree must be within a point of the base.
+        """
         summ = data.get("summary") or {}
+        ratio = {}
         for side in ("base", "merged"):
             tests = (summ.get(side) or {}).get("tests") or 0
             passed = (summ.get(side) or {}).get("passed") or 0
-            if not tests or passed / tests < REGRESS_MIN_PASS_RATIO:
+            if not tests:
                 return False
-        return True
+            ratio[side] = passed / tests
+        return ratio["base"] >= REGRESS_MIN_PASS_RATIO and ratio["merged"] >= ratio["base"] - 0.01
 
     def _gate_state(self) -> dict:
         gate = self.state.setdefault("regress_gate", {})
         gate.setdefault("tags", {})
         return gate
 
+    def _gate_blocking(self) -> bool:
+        """A land waits for a clean report and a regression holds it (``auto`` and ``enforce``)."""
+        return self.args.regress in ("auto", "enforce")
+
     def _gate_enforced(self) -> bool:
+        """The soak may be short: ``enforce``, or ``auto`` once two clean driver-run reports graduated it."""
         mode = self.args.regress
         return mode == "enforce" or (mode == "auto" and bool(self._gate_state().get("enforcing")))
+
+    def _gate_demote(self, why: str) -> None:
+        gate = self._gate_state()
+        if gate.get("enforcing") or gate["tags"]:
+            gate.update({"enforcing": False, "tags": {}, "demoted": now(), "demoted_why": why})
+            self.log(f"regression gate demoted to the full soak: {why}")
 
     def _regress_graduate(self, tag: str, data: dict) -> None:
         gate = self._gate_state()
@@ -1260,11 +1278,12 @@ class Sync:
         return self._ack_path(tag, sha).exists()
 
     def _regress_land_gate(self, tag: str, record: dict, sha: str, base: str) -> bool:
-        """True = hold the land. Enforcing only: a clean report for this exact (tag, base, resolution)."""
-        if not self._gate_enforced() or self._is_rehearsal():
-            return False
+        """True = hold the land: it needs a clean report for this exact (tag, base, resolution)."""
+        if not self._gate_blocking() or self._is_rehearsal() or self.args.tag:
+            return False  # --tag is an operator-directed run, exempt from the soak and the gap the same way
         if self._acked(tag, sha):
             self.log(f"{tag}: regression gate overridden by ack {self._ack_path(tag, sha)}")
+            self._gate_demote(f"owner ack used for {tag}")
             return False
         try:
             data = self._regress_step(tag, record, sha, base)
@@ -1323,6 +1342,7 @@ class Sync:
             self.log(f"{tag}: tag moved {prior_sha[:12]} -> {sha[:12]} during soak; restarting the soak clock")
             record.clear()
             record.update({"tag": tag, "sha": sha, "first_seen": now(), "status": "soaking"})
+            self.state.setdefault("releases", {}).setdefault(tag, {})["first_seen"] = record["first_seen"]
             self.notify(
                 f"tagmoved:{tag}", sha[:12],
                 f"upstream-sync: {tag} tag moved to {sha[:12]} during soak — clock restarted",
@@ -1344,6 +1364,23 @@ class Sync:
         self.state["last_origin_tip"] = base
         return None
 
+    def _line_anchor(self, ver: tuple[int, int, int], record: dict) -> float:
+        """Epoch of the first sighting of the oldest unlanded release in ``ver``'s minor line.
+
+        Superseded candidates keep their ``releases`` entry, so a newer patch inherits the age of
+        the line; a tag that moved had its entry reset, so a moved tag still costs a full soak.
+        """
+        merged_max = self._merged_max()
+        own = _ts(str(record["first_seen"]))
+        times = [own]
+        for name, seen in self.state.get("releases", {}).items():
+            other = _semver(name)
+            if other is None or other[:2] != ver[:2] or (merged_max is not None and other <= merged_max):
+                continue
+            if seen.get("first_seen"):
+                times.append(_ts(str(seen["first_seen"])))
+        return min(t for t in times if t)
+
     def _pre_merge_wait(self, tag: str, record: dict, sha: str, base: str) -> int | None:
         if git(self.repo, "merge-base", "--is-ancestor", sha, base).returncode == 0:
             record.update({"status": "merged", "updated": now()})
@@ -1356,7 +1393,19 @@ class Sync:
             bump = _bump_kind(self._merged_max(), ver) if ver else "major"
             table = SOAK_HOURS_GATED if self._gate_enforced() else SOAK_HOURS_BY_BUMP
             soak_hours = float(self.args.min_age_hours) if self.args.min_age_hours is not None else table[bump]
-            age_h = (time.time() - _ts(str(record["first_seen"]))) / 3600
+            own_age_h = (time.time() - _ts(str(record["first_seen"]))) / 3600
+            age_h = own_age_h
+            if self.args.min_age_hours is None and ver and bump in ("patch", "minor"):
+                # Line-age soak: upstream patches arrive faster than the soak, and a newer tag replacing
+                # the candidate would restart the clock forever. Count from the first sighting of the
+                # oldest unlanded release in this line, but never land a tag sighted < LINE_OWN_MIN_HOURS ago.
+                anchor = self._line_anchor(ver, record)
+                age_h = (time.time() - anchor) / 3600
+                record["soak_anchor"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(anchor))
+                if age_h >= soak_hours and own_age_h < LINE_OWN_MIN_HOURS:
+                    self.log(f"{tag}: line soaked {age_h:.1f}h but the tag itself only {own_age_h:.1f}h "
+                             f"(< {LINE_OWN_MIN_HOURS:g}h) — waiting")
+                    age_h = min(age_h, soak_hours - 0.001)
             if age_h >= soak_hours and bump == "major" and self._gate_enforced() and not self._acked(tag, sha):
                 record.update({"status": "held", "updated": now()})
                 self.notify(
@@ -1625,9 +1674,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="ARMED latch file containing sha256(MANIFEST.sha256) (default: beside this script).")
     parser.add_argument("--regress", choices=["off", "report", "auto", "enforce"],
                         default=os.environ.get("UPSTREAM_SYNC_REGRESS", "auto"),
-                        help="Full-suite regression check during the soak. off; report: report only; auto: report "
-                             "until the newest releases report clean, then enforce (short soak, land needs a clean "
-                             "report); enforce: always.")
+                        help="Full-suite regression check during the soak. off; report: report only; auto: a land "
+                             "needs a clean report and a regression holds it; the soak shortens once the two newest "
+                             "reported releases are clean; enforce: both, always.")
     parser.add_argument("--resolver-job-id", default=os.environ.get("UPSTREAM_SYNC_RESOLVER_JOB_ID", ""),
                         help="Hermes cron job id that resolves Tier-2 conflicts during the soak window.")
     return parser.parse_args(argv)
