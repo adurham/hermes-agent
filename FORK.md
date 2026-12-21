@@ -50,14 +50,27 @@ what is still not true.
   are verdict `provision_error` (retried 12h, alerted after 24h, `provision-hold` after three
   attempts; never a land). The resolver trigger and the regression check both run as their own
   `systemd-run --user` units.
-- **Evidence**: 67 upstream-sync tests pass (49 new/updated across lockfile, provision, regress);
-  the real v1.0.8 tree provisioned in the sandbox (`provision_testenv` 9.6 s, pinned pnpm 12.15
-  fetch + offline install) and both lockfile checks passed on it; a conflicted `pnpm-lock.yaml`
-  merge test regenerated through the merge path.
-- **Still not true**: a new dependency that cannot be built offline after `pnpm fetch` still
-  surfaces as `provision_error`; a resolver edit touching test files remains uncovered; the
-  per-install-key cost is ~750 MB Python + ~1 GB `node_modules`, so only two candidates are kept
-  and a fresh base still needs its own check.
+- **Evidence**: 68 upstream-sync tests pass across lockfile, provision, regress and release
+  suites; the real v1.0.8 tree provisioned in the sandbox (`provision_testenv` 9.6 s, pinned
+  pnpm 12.15 fetch + offline install) and both lockfile checks passed on it; a conflicted
+  `pnpm-lock.yaml` merge test regenerated through the merge path. A true end-to-end gate
+  rehearsal on the resolver worktree's real v1.0.8 merge (base `7fd49c76`, tag `v1.0.8`,
+  28 conflicts packaged locally) ran every new stage: foreman clean, lockfile source pre-check
+  OK, conflicted `pnpm-lock.yaml` regenerated from the merged manifests, merged env provisioned
+  and passed to the gate (`typecheck (desktop)` OK with react-colorful 5.9.0), static checks OK,
+  candidate-guards run with the merged interpreter. The gate failed only on v1.0.8 content gaps
+  outside dependency provisioning: pinned base contract tests import `TRANSCRIPT_BATCH_MAX`
+  removed by v1.0.8 (plus three managed-scope default assertions), pre_push health on three
+  upstream-growth findings (`session-states.ts` openSessionTile CC 23>22,
+  `use-session-tile-delegate.ts` resumeTile CC 24>23, `update_cmd.py` 2059>2051 lines),
+  `oxlint (desktop)` two unused imports in the resolver's `list.tsx`, and candidate-guards
+  `backend-imports` on `agent/account_usage_google.py`.
+- **Still not true**: v1.0.8's resolver blocked on those non-conflicted health findings, so it
+  has no resolution or regression report yet and will stay blocked until the fork carries the
+  contract-test bridge and health allowances (v1.0.6 precedent); a new dependency that cannot be
+  built offline after `pnpm fetch` still surfaces as `provision_error`; a resolver edit touching
+  test files remains uncovered; the per-install-key cost is ~750 MB Python + ~1 GB
+  `node_modules`, so only two candidates are kept and a fresh base still needs its own check.
 
 ### 2026-12-20 — `kanban reclassify-silent-bursts --limit` no longer reads the dispatcher in the parser
 
