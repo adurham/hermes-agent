@@ -106,3 +106,23 @@ def test_a_soak_that_ends_on_a_new_base_waits_for_the_resolver_instead_of_handin
     assert sync._wait_for_resolution("v1.0.8", {}, SHA, BASE, conflicts, []) is False
     assert sync._wait_for_resolution("v1.0.8", {}, SHA, BASE, ["FORK.md"], []) is False  # mechanical only
     assert sync._wait_for_resolution("v1.0.8", {}, SHA, BASE, conflicts, ["scripts/fork/gate.sh"]) is False
+
+
+def test_a_failed_request_for_another_base_does_not_suppress_the_resolver_for_this_one(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    sync = _sync(tmp_path, monkeypatch, {"v1.0.8": 80})
+    triggered: list[str] = []
+    monkeypatch.setattr(sync, "_trigger_resolver", triggered.append)
+    pending = sync.state_dir / "pending_resolution.json"
+    old_rid = sync._resolution_id("v1.0.8", SHA, "c" * 40)
+    pending.write_text(json.dumps({"id": old_rid, "status": "failed", "failed_at": drv.now(), "triggered_at": drv.now(),
+                                   "requested_at": drv.now(), "error": "blocked"}), encoding="utf-8")
+    sync._request_resolution("v1.0.8", SHA, BASE, ["agent/estop.py"])
+    data = json.loads(pending.read_text(encoding="utf-8"))
+    assert triggered == [sync._resolution_id("v1.0.8", SHA, BASE)]
+    assert data["id"] == sync._resolution_id("v1.0.8", SHA, BASE) and data["status"] == "requested" and data["error"] == ""
+    # the same base asked again within the window does not fire the resolver twice
+    sync._request_resolution("v1.0.8", SHA, BASE, ["agent/estop.py"])
+    assert len(triggered) == 1

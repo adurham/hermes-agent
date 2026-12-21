@@ -1230,15 +1230,17 @@ class Sync:
             prior = json.loads(pending.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             prior = {}
+        if prior.get("id") != rid:
+            prior = {}  # another base's request, however it ended, says nothing about this one
         rdir = self.state_dir / "resolutions" / rid
         rdir.mkdir(parents=True, exist_ok=True)
         trigger = False
-        if prior.get("id") != rid or prior.get("status") in ("requested", "failed"):
+        if not prior or prior.get("status") in ("requested", "failed"):
             age_h = (time.time() - _ts(str(prior.get("triggered_at", "")))) / 3600 if prior.get("triggered_at") else 999.0
             if prior.get("status") == "failed":
                 age_h = (time.time() - _ts(str(prior.get("failed_at", "")))) / 3600 if prior.get("failed_at") else 999.0
                 trigger = age_h >= 24.0
-            elif prior.get("id") != rid:
+            elif not prior:
                 trigger = True
             else:
                 trigger = age_h >= 6.0
