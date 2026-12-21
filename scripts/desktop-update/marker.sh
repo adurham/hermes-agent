@@ -216,9 +216,19 @@ marker_canonical() { # pid started ct-text [delegate-pid delegate-ct] -> body, r
 }
 
 # ── A7: the sidecar kernel lock ──────────────────────────────────────────────
+marker_flock_usable() { # 0 iff the `flock` on PATH is a working util-linux-style flock(1)
+  # `command -v flock` is not proof. devkitPro ships its own `flock` in
+  # /opt/devkitpro/tools/bin (on PATH through /etc/paths.d on macOS), and macOS SIGKILLs
+  # that binary on launch. Every marker claim then failed and the Desktop hand-off
+  # refused with exit 2. Probe the real interface on the sidecar: `<file> <command>`;
+  # a binary that dies or rejects the arguments is not chosen.
+  local probe="${MARKER:-${TMPDIR:-/tmp}/hermes-update-probe}"
+  flock -x -n "$probe.lock" true >/dev/null 2>&1
+}
+
 marker_lock_tool() {
   if [ -z "$MARKER_LOCK_TOOL" ]; then
-    if command -v flock >/dev/null 2>&1; then MARKER_LOCK_TOOL=flock
+    if command -v flock >/dev/null 2>&1 && marker_flock_usable; then MARKER_LOCK_TOOL=flock
     elif command -v perl >/dev/null 2>&1; then MARKER_LOCK_TOOL=perl
     else MARKER_LOCK_TOOL=none
     fi

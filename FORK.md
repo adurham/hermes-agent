@@ -19,6 +19,28 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-21 — the Desktop update hand-off skips a `flock` that cannot lock
+
+- **Symptom**: every in-app Update on the MacBook aborted with "The updater couldn't start, so
+  nothing was changed and Hermes keeps running as before"; `desktop-update-handoff.log` showed
+  `update marker lock is busy (or no flock/perl to take it): treating the marker as owned` and
+  `Another Hermes update is already running (process unknown)` (exit 2) while no update ran.
+- **Cause**: `marker_lock_tool()` chose `flock` on `command -v flock` alone. devkitPro installs
+  its own `flock` at `/opt/devkitpro/tools/bin/flock`, and `/etc/paths.d/devkitpro-tools` puts
+  that directory on the PATH of login shells (and so of the Desktop when launched from one);
+  macOS SIGKILLs that binary on launch, so `fd_flock 9 10` failed and `marker_locked` answered
+  75 (busy) before every claim.
+- **Fix**: `marker_flock_usable()` probes `flock -x -n "$MARKER.lock" true` before selecting it;
+  a binary that dies or rejects the util-linux `<file> <command>` interface falls through to
+  perl.
+- **Evidence**: `tests/scripts/desktop_update/test_desktop_update_posix_marker_lock_tool.py`
+  (a `flock` exiting 137 falls back to perl; a working one is still chosen) and the existing
+  posix marker/hand-off protocol suites pass; with the devkitPro directory first on PATH the
+  probe skips its `flock` and `marker_lock_tool` picks perl.
+- **Still not true**: only `marker_lock_tool` is probed; `checkout_lock_held` already prefers
+  perl and python3 ahead of flock. A host with neither perl nor a working flock still fails
+  closed.
+
 ### 2026-12-20 — dependency-changing releases provision their own environment and lockfiles are regenerated, not hand-merged
 
 - **Symptom**: v1.0.8 changes `uv.lock`, `pyproject.toml`, `pm/**`, `pnpm-lock.yaml` and
