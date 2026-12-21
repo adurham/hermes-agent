@@ -1,3 +1,4 @@
 # Files outside persistence/ allowed to keep raw state.db access: path<TAB>reason.
 # A new line needs a persistence-owner review (see Making storage changes in the session storage guide).
 agent/account_usage_google.py	fork: the Google AI Ultra usage pill sums session_model_usage read-only across every profile's state.db; persistence has no verb for a window sum over the ledger
+hermes_cli/backup_sqlite.py	integrity check of the emergency snapshot copy; stdlib-only so Desktop runs it without app imports

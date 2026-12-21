@@ -36,6 +36,8 @@ from agent.file_safety import _hermes_home_path as _hermes_home, _hermes_root_pa
 from agent.i18n import t
 
 SENTINEL_NAME = "ESTOP"
+logger = logging.getLogger(__name__)
+_STAT_ERROR_KEY = "<sentinel stat error>"
 
 # Body key that marks a sentinel as written BY a restart (``hermes pause --restart-token``).
 # Its presence — plus a parseable ``engaged_at`` older than this boot — is the ONLY thing that
@@ -68,16 +70,28 @@ def _candidate_sentinel_paths() -> list:
     return [primary, root] if distinct else [primary]
 
 
+def _sentinel_present(path) -> bool:
+    """True if ``path`` exists OR cannot be checked (fail safe). Uses ``stat()`` because
+    ``Path.exists()`` swallows PermissionError on Python 3.14+, reading a locked home as unpaused."""
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        _logged_components.discard(_STAT_ERROR_KEY)  # re-arm the warning once checks work again
+        return False
+    except OSError as exc:
+        with _log_lock:
+            first = _STAT_ERROR_KEY not in _logged_components
+            _logged_components.add(_STAT_ERROR_KEY)
+        if first:
+            logger.warning("Cannot check pause sentinel %s (%s); treating Hermes as paused", path, exc)
+        return True
+    _logged_components.discard(_STAT_ERROR_KEY)
+    return True
+
+
 def is_engaged() -> bool:
     """True if ANY candidate sentinel exists; fail SAFE (True) on stat errors."""
-    saw_stat_error = False
-    for path in _candidate_sentinel_paths():
-        try:
-            if path.exists():
-                return True
-        except OSError:
-            saw_stat_error = True
-    return saw_stat_error
+    return any(_sentinel_present(path) for path in _candidate_sentinel_paths())
 
 
 def engage(reason: Optional[str] = None, *, restart_token: Optional[str] = None) -> Path:
@@ -122,10 +136,8 @@ def engaged_sentinel() -> Optional[tuple[Path, dict]]:
     """
     for path in _candidate_sentinel_paths():
         try:
-            if not path.exists():
+            if not _sentinel_present(path):
                 continue
-        except OSError:
-            return path, {"reason": None, "engaged_at": None, "restart_token": None}
         except AttributeError:
             continue
         state = {"reason": None, "engaged_at": None, "restart_token": None}

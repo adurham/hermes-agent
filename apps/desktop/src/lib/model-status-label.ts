@@ -43,6 +43,7 @@ export const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   'claude-subscription': 'Claude Subscription',
   'claude-subscription-directsdk': 'Claude Subscription',
   'claude-subscription-directsdk-experimental': 'Claude Subscription',
+  'google-ai-ultra': 'Google AI Ultra plan',
   'minimax-oauth': 'MiniMax',
   nous: 'Nous Portal',
   'ollama-cloud': 'Ollama Cloud',

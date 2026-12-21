@@ -6,7 +6,7 @@ import type { SidebarOrdering } from '@/store/layout'
 import { type SessionDotState, sessionStatusBucket, type SessionStatusBucket, sessionStatusRank } from '@/store/session-dot-state'
 import { sessionCostUsd } from '@/store/sidebar-archive'
 
-import { orderAgentChats } from './agent-chat-order'
+import { orderAgentChats, type TurnActivity } from './agent-chat-order'
 
 const activityOf = (row: SessionInfo): number => row.last_active ?? row.started_at ?? 0
 /** Classic's `manual` ordering tracks Classic's flat-list drag ids; Redesign treats it as `updated`. */
@@ -115,7 +115,8 @@ export function sortPortalSessions(
   rows: readonly SessionInfo[],
   ordering: SidebarOrdering,
   dotStates: Readonly<Record<string, SessionDotState>>,
-  manualOrder?: AgentChatOrder
+  manualOrder?: AgentChatOrder,
+  turnActivity?: TurnActivity
 ): SessionInfo[] {
   const mainChats = rows.filter(row => isMainChat(row))
   const nonMain = rows.filter(row => !isMainChat(row))
@@ -124,7 +125,7 @@ export function sortPortalSessions(
   const rank = sortKeyOf(ordering, dotStates)
   const sorted = rank
     ? chats.sort((a, b) => rank(a) - rank(b) || activityOf(b) - activityOf(a))
-    : orderAgentChats(chats, manualOrder)
+    : orderAgentChats(chats, manualOrder, turnActivity)
   // FORK: the main chat leads the fold under its agent (it is not one of the side threads).
   const mainSorted = rank ? mainChats.sort((a, b) => rank(a) - rank(b) || activityOf(b) - activityOf(a)) : mainChats
 
