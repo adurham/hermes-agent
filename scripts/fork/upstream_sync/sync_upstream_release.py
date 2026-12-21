@@ -948,11 +948,21 @@ class Sync:
         try:
             data = json.loads((work / "report.json").read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
-            return ""
+            return self._provision_for_acked_land(tag, sha)
         if not data.get("dependency_inputs_changed"):
             return ""
         py = str(data.get("merged_test_python") or "")
         return py if py and Path(py).is_file() else ""
+
+    def _provision_for_acked_land(self, tag: str, sha: str) -> str:
+        """An owner-acked land skips the regression check, so no report carries the merged test interpreter."""
+        if not self._acked(tag, sha):
+            return ""
+        prov = provision.provision_testenv(self.repo, tag=tag, state_dir=self.state_dir)
+        if not prov.get("ok"):
+            self.log(f"{tag}: provisioning the merged test environment for the acked land failed: {prov.get('error')}")
+            return ""
+        return str(prov.get("test_python") or "")
 
     def _land_merge_error(self, tag: str, err: str) -> str:
         if not err.startswith("provision-error"):

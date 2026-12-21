@@ -126,3 +126,20 @@ def test_a_failed_request_for_another_base_does_not_suppress_the_resolver_for_th
     # the same base asked again within the window does not fire the resolver twice
     sync._request_resolution("v1.0.8", SHA, BASE, ["agent/estop.py"])
     assert len(triggered) == 1
+
+
+def test_an_acked_land_provisions_its_own_test_interpreter_when_no_report_exists(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sync = _sync(tmp_path, monkeypatch, {"v1.0.8": 80})
+    py = tmp_path / "venv-python"
+    py.write_text("")
+    calls: list[str] = []
+    monkeypatch.setattr(drv.provision, "provision_testenv",
+                        lambda repo, **kw: calls.append(kw["tag"]) or {"ok": True, "test_python": str(py)})
+    assert sync._merged_test_python("v1.0.8", SHA, BASE) == ""  # no report and no ack: the gate cannot run
+    assert calls == []
+    ack = sync._ack_path("v1.0.8", SHA)
+    ack.parent.mkdir(parents=True)
+    ack.write_text("")
+    assert sync._merged_test_python("v1.0.8", SHA, BASE) == str(py)
+    assert calls == ["v1.0.8"]
