@@ -36,6 +36,13 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+import lockfile_check
+import provision
+
 DEFAULT_REPO = Path.home() / "repos" / "hermes-agent-upstream-sync"
 DEFAULT_LIVE_REPO = Path.home() / "repos" / "hermes-agent"
 DEFAULT_STATE_DIR = Path.home() / ".hermes" / "cache" / "upstream_sync"
@@ -62,6 +69,7 @@ GATE_TIMEOUT_SECONDS = 3600
 MAX_GATE_ATTEMPTS_PER_TRIPLE = 2
 PROMOTE_HOURS = float(os.environ.get("UPSTREAM_SYNC_PROMOTE_HOURS", "4"))
 REGRESS_RETRY_HOURS = 12.0  # a regression check that died without a report is retried after this
+PROVISION_ALERT_HOURS = 24.0  # a provisioning failure is retried silently until it persists this long
 REGRESS_KEEP_DAYS = 14.0
 
 # path -> resolver name. A conflict in a listed path is Tier 1: the land path
@@ -525,7 +533,7 @@ class Sync:
             git(self.repo, "add", "--", path)
         return True
 
-    def gate_env(self, base: str, tag: str) -> tuple[dict[str, str], Path]:
+    def gate_env(self, base: str, tag: str, merged_python: str = "") -> tuple[dict[str, str], Path]:
         tmp = Path(tempfile.mkdtemp(prefix="upstream-sync-gate-", dir="/var/tmp"))
         home = tmp / "home"
         hermes = tmp / "hermes"
@@ -540,8 +548,9 @@ class Sync:
             for entry in sorted(tools.iterdir()):
                 if entry.is_dir() and (entry / "bin").is_dir():
                     tool_bins.append(str(entry / "bin"))
+        js_bins = provision.js_tool_dirs(self.repo, real_home)
         existing_path = os.environ.get("PATH", "/usr/bin:/bin")
-        path_value = existing_path + (":" + ":".join(tool_bins) if tool_bins else "")
+        path_value = ":".join([*js_bins, existing_path, *tool_bins])
         env = {
             "PATH": path_value,
             "HOME": str(home),
@@ -563,15 +572,23 @@ class Sync:
             "UPSTREAM_SYNC_GATE_BRANCH": self.args.branch,
             "UPSTREAM_SYNC_GATE_TAG": tag,
         }
-        key = hashlib.sha256(str(self.repo.resolve()).encode("utf-8")).hexdigest()[:16]
-        install = real_home / ".hermes" / "installs" / key
-        facts = install / "facts.json"
-        if facts.is_file():
-            env["__HERMES_ACTIVATED"] = str(facts)
-            pys = sorted((install / "test-environment").glob("*/venv/bin/python"),
-                         key=lambda q: q.stat().st_mtime, reverse=True)
-            if pys:
-                env["__HERMES_TEST_PYTHON"] = str(pys[0])
+        if merged_python and Path(merged_python).is_file():
+            # A dependency-changing merge runs its gate on the environment provisioned for the
+            # merged tree. Leaving __HERMES_ACTIVATED unset makes scripts/run_tests.sh take its
+            # HERMES_PYTHON path instead of trying to sync a checkout env inside the sandbox.
+            env["UPSTREAM_SYNC_TEST_PYTHON"] = merged_python
+            env["HERMES_PYTHON"] = merged_python
+            env["__HERMES_TEST_PYTHON"] = merged_python
+        else:
+            key = hashlib.sha256(str(self.repo.resolve()).encode("utf-8")).hexdigest()[:16]
+            install = real_home / ".hermes" / "installs" / key
+            facts = install / "facts.json"
+            if facts.is_file():
+                env["__HERMES_ACTIVATED"] = str(facts)
+                pys = sorted((install / "test-environment").glob("*/venv/bin/python"),
+                             key=lambda q: q.stat().st_mtime, reverse=True)
+                if pys:
+                    env["__HERMES_TEST_PYTHON"] = str(pys[0])
         return env, tmp
 
     def _sandbox_argv(self, argv: list[str], env: dict[str, str], tmp: Path) -> list[str] | None:
@@ -595,13 +612,27 @@ class Sync:
         args += ["--bind", repo, repo,
                  "--dir", str(real_home / ".hermes"),
                  "--dir", str(real_home / ".hermes" / "scripts"),
+                 "--dir", str(real_home / ".hermes" / "installs"),
                  "--ro-bind", str(pinned), str(pinned)]
         tools = real_home / ".hermes" / "tools"
         if tools.is_dir():
             args += ["--ro-bind", str(tools), str(tools)]
         if install.is_dir():
-            args += ["--dir", str(real_home / ".hermes" / "installs"),
-                     "--ro-bind", str(install), str(install)]
+            args += ["--ro-bind", str(install), str(install)]
+        extra: list[str] = []
+        for name in ("UPSTREAM_SYNC_TEST_PYTHON", "__HERMES_TEST_PYTHON", "HERMES_PYTHON"):
+            py = env.get(name, "")
+            if not py:
+                continue
+            try:
+                rel = Path(py).resolve().relative_to(real_home / ".hermes" / "installs")
+            except (OSError, ValueError):
+                continue
+            directory = real_home / ".hermes" / "installs" / rel.parts[0] if rel.parts else None
+            if directory is not None and directory.is_dir() and str(directory) not in extra and directory != install:
+                extra.append(str(directory))
+        for directory in extra:
+            args += ["--ro-bind", directory, directory]
         args += ["--bind", str(tmp), str(tmp)]
         args += ["--clearenv"]
         for k, v in env.items():
@@ -652,7 +683,7 @@ class Sync:
             return None
         lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
         conflicts = lines[1:] if len(lines) > 1 else []
-        deterministic = all(path in RESOLVERS or path.startswith(PRESERVE_PREFIXES) for path in conflicts)
+        deterministic = all(path in RESOLVERS or path in lockfile_check.LOCKFILES or path.startswith(PRESERVE_PREFIXES) for path in conflicts)
         tier = 1 if conflicts and deterministic else 2
         return tier, conflicts
 
@@ -798,15 +829,21 @@ class Sync:
         if proc.returncode != 0:
             unmerged = git(self.repo, "diff", "--name-only", "--diff-filter=U").stdout.split()
             deterministic = all(
-                path in RESOLVERS or path.startswith(PRESERVE_PREFIXES) or path in resolution for path in unmerged
+                path in RESOLVERS or path in lockfile_check.LOCKFILES or path.startswith(PRESERVE_PREFIXES)
+                or path in resolution for path in unmerged
             )
             if not unmerged or not deterministic:
                 git(self.repo, "merge", "--abort")
                 self.log(f"merge {tag} failed: {proc.stdout.strip()} {proc.stderr.strip()} unmerged={unmerged}")
                 return "merge-failed"
             for path in unmerged:
+                detail = ""
                 if path in RESOLVERS:
                     ok = resolve_conflict(self.repo, path)
+                elif path in lockfile_check.LOCKFILES:
+                    # A lockfile conflict is regenerated from the merged manifests, never hand-merged.
+                    ok, detail = provision.reconcile_lockfile(self.repo, path, tag, conflicted=True)
+                    self.log(f"lockfile {path} for {tag}: {detail}")
                 elif path in resolution:
                     ok = self._apply_resolution(path, resolution[path])
                 else:
@@ -814,13 +851,31 @@ class Sync:
                     ok = self.restore_from_base(base, [path])
                 if not ok:
                     git(self.repo, "merge", "--abort")
-                    self.log(f"deterministic resolution failed for {path} in {tag}")
+                    self.log(f"deterministic resolution failed for {path} in {tag}: {detail}")
+                    if path in lockfile_check.LOCKFILES:
+                        return f"provision-error: {path}: {detail}"
                     return "resolve-failed"
                 git(self.repo, "add", "--", path)
         if self._deferred_github:
             if not self.restore_from_base(base, self._deferred_github):
                 git(self.repo, "merge", "--abort")
                 return "preserve-failed"
+        # Lockfiles are still checked against the merged manifests and regenerated when the
+        # textual merge or a hand edit left them out of date.
+        changed_cached = frozenset(git(self.repo, "diff", "--cached", "--name-only", base).stdout.split())
+        for name in lockfile_check.LOCKFILES:
+            if not (self.repo / name).is_file():
+                continue
+            relevant = (provision.python_deps_changed(changed_cached) if name == "uv.lock"
+                        else provision.node_deps_changed(changed_cached))
+            if not relevant:
+                continue
+            ok, detail = provision.reconcile_lockfile(self.repo, name, tag, conflicted=False)
+            if not ok:
+                git(self.repo, "merge", "--abort")
+                self.log(f"lockfile {name} is inconsistent for {tag}: {detail}")
+                return f"provision-error: {name}: {detail}"
+            git(self.repo, "add", "--", name)
         # Policy assertion: the merged tree carries the pre-merge .github tree exactly.
         chk = git(self.repo, "diff", "--cached", "--quiet", base, "--", *PRESERVE_PREFIXES)
         if chk.returncode != 0:
@@ -839,6 +894,54 @@ class Sync:
                 return "sign-failed"
             self.log(f"landing helper signed merge commit {detail[:12]} (source {source[:12]})")
         return None
+
+    def _merged_test_python(self, tag: str, sha: str, base: str) -> str:
+        """The test interpreter the regression check provisioned for this (tag, base, resolution)."""
+        work = self.state_dir / "regress" / self._regress_id(tag, sha, base)
+        try:
+            data = json.loads((work / "report.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return ""
+        if not data.get("dependency_inputs_changed"):
+            return ""
+        py = str(data.get("merged_test_python") or "")
+        return py if py and Path(py).is_file() else ""
+
+    def _land_merge_error(self, tag: str, err: str) -> str:
+        if not err.startswith("provision-error"):
+            return err
+        git(self.repo, "reset", "--hard", "-q", f"origin/{self.args.branch}")
+        self.log(f"lockfile provisioning failed for {tag}: {err}")
+        return "provision-error"
+
+    def _land_verify_merge(self, tag_sha: str, cur_base: str, head: str, key: Path, target_ref: str) -> str:
+        if git(self.repo, "merge-base", "--is-ancestor", tag_sha, head).returncode != 0:
+            git(self.repo, "reset", "--hard", "-q", f"origin/{self.args.branch}")
+            self.log(f"merge result does not contain tag sha {tag_sha[:12]}")
+            return "tag-not-ancestor"
+        verr = self.verify_first_parent(cur_base, head, key)
+        if verr:
+            git(self.repo, "reset", "--hard", "-q", f"origin/{self.args.branch}")
+            self.disarm(f"unsigned first-parent commit on {target_ref} ({verr})")
+            return "unsigned-commit"
+        return ""
+
+    def _gate_deps(self, cur_base: str, head: str, tag: str, tag_sha: str) -> tuple[str, str]:
+        """Prepare the gate's dependency environment; ("", merged_python) or (error_kind, "")."""
+        changed = frozenset(git(self.repo, "diff", "--name-only", cur_base, head).stdout.split())
+        if provision.node_deps_changed(changed):
+            # typecheck(desktop) in the gate's JS lane has to see the merged dependency set.
+            res = provision.provision_pnpm(self.repo)
+            if not res.get("ok"):
+                self.log(f"pnpm provisioning for {tag} failed: {res.get('error')}")
+                return "provision-error", ""
+        if provision.python_deps_changed(changed):
+            merged_python = self._merged_test_python(tag, tag_sha, cur_base)
+            if not merged_python:
+                self.log(f"no provisioned merged test environment for {tag} on base {cur_base[:12]} — cannot gate")
+                return "provision-error", ""
+            return "", merged_python
+        return "", ""
 
     def _gate_triple(self, tag_sha: str, base: str) -> str:
         manifest = self._manifest_path()
@@ -869,24 +972,22 @@ class Sync:
                     return "resolution-stale"
             err = self._merge_and_commit(tag, key, cur_base, tag_sha)
             if err:
-                return err
+                return self._land_merge_error(tag, err)
             head = git(self.repo, "rev-parse", "HEAD").stdout.strip()
-            if git(self.repo, "merge-base", "--is-ancestor", tag_sha, head).returncode != 0:
+            v_err = self._land_verify_merge(tag_sha, cur_base, head, key, target_ref)
+            if v_err:
+                return v_err
+            ready_err, merged_python = self._gate_deps(cur_base, head, tag, tag_sha)
+            if ready_err:
                 git(self.repo, "reset", "--hard", "-q", f"origin/{self.args.branch}")
-                self.log(f"merge result does not contain tag sha {tag_sha[:12]}")
-                return "tag-not-ancestor"
-            verr = self.verify_first_parent(cur_base, head, key)
-            if verr:
-                git(self.repo, "reset", "--hard", "-q", f"origin/{self.args.branch}")
-                self.disarm(f"unsigned first-parent commit on {target_ref} ({verr})")
-                return "unsigned-commit"
+                return ready_err
             triple = self._gate_triple(tag_sha, cur_base)
             failures = self.state.setdefault("gate_failures", {})
             if int(failures.get(triple, 0)) >= MAX_GATE_ATTEMPTS_PER_TRIPLE:
                 git(self.repo, "reset", "--hard", "-q", f"origin/{self.args.branch}")
                 self.log(f"gate cache: {triple} already failed {failures[triple]} times; not retrying until main/manifest/tag changes")
                 return "gate-blocked"
-            env, tmp = self.gate_env(cur_base, tag)
+            env, tmp = self.gate_env(cur_base, tag, merged_python)
             try:
                 rc, out, errout, timed = self.run_gate(gate_cmd, env, timeout)
             finally:
@@ -961,7 +1062,8 @@ class Sync:
     # -- conflict resolution (agent worker during soak) ------------------
     @staticmethod
     def _agent_conflicts(conflicts: list[str]) -> list[str]:
-        return [p for p in conflicts if p not in RESOLVERS and not p.startswith(PRESERVE_PREFIXES)]
+        return [p for p in conflicts if p not in RESOLVERS and p not in lockfile_check.LOCKFILES
+                and not p.startswith(PRESERVE_PREFIXES)]
 
     def _resolution_id(self, tag: str, sha: str, base: str) -> str:
         return f"{tag}__{sha[:12]}__{base[:12]}"
@@ -1035,6 +1137,31 @@ class Sync:
             self.log("resolver job id missing (RESOLVER_JOB_ID beside driver) — cannot trigger conflict worker")
             return
         hermes = shutil.which("hermes") or str(Path.home() / ".local" / "bin" / "hermes")
+        unit = "upstream-sync-resolve-" + hashlib.sha256(rid.encode("utf-8")).hexdigest()[:10]
+        uid = os.getuid()  # windows-footgun: ok -- the resolver runs on the POSIX workstation
+        env = {**os.environ, "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{uid}")}
+        systemd_run = shutil.which("systemd-run")
+        if systemd_run:
+            active = subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], env=env,
+                                    capture_output=True, check=False, timeout=30).returncode == 0
+            if active:
+                self.log(f"resolver job {job_id} already running ({unit})")
+                return
+            # A child of this cron wrapper dies with the wrapper's cgroup; the resolver is an
+            # agent run of tens of minutes, so it gets its own transient unit.
+            cmd = [systemd_run, "--user", f"--unit={unit}", "--collect", "-p", "Nice=10",
+                   f"--setenv=HOME={os.environ.get('HOME', str(Path.home()))}",
+                   f"--setenv=PATH={os.environ.get('PATH', '/usr/bin:/bin')}",
+                   hermes, "cron", "run", job_id]
+            try:
+                proc = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8",
+                                      errors="replace", timeout=60, check=False)
+                if proc.returncode == 0:
+                    self.log(f"triggered resolver job {job_id} for {rid} ({unit})")
+                    return
+                self.log(f"systemd-run resolver trigger failed ({proc.returncode}): {proc.stderr.strip()[:200]}")
+            except (OSError, subprocess.SubprocessError) as exc:
+                self.log(f"systemd-run resolver trigger failed: {exc}")
         try:
             subprocess.Popen(
                 [hermes, "cron", "run", job_id],
@@ -1150,7 +1277,7 @@ class Sync:
             except (OSError, ValueError):
                 return None
             verdict = data.get("verdict")
-            if verdict in ("error", "incomplete") and self._regress_expired(data):
+            if verdict in ("error", "incomplete", "provision_error") and self._regress_expired(data):
                 rec["attempts"] = int(rec.get("attempts", 0)) + 1
                 self.log(f"{tag}: regression check {rid} ended {verdict} — rerunning (attempt {rec['attempts'] + 1})")
                 shutil.rmtree(work, ignore_errors=True)
@@ -1199,8 +1326,19 @@ class Sync:
         confirmed = data.get("confirmed", [])
         verdict = data.get("verdict")
         rec.update({"id": rid, "verdict": verdict, "finished": data.get("finished"),
-                    "confirmed": len(confirmed), "flaky": len(data.get("flaky", [])), "report": str(report)})
-        if verdict in ("regression", "regression-skips"):
+                    "confirmed": len(confirmed), "flaky": len(data.get("flaky", [])), "report": str(report),
+                    "merged_test_python": data.get("merged_test_python", ""),
+                    "dependency_inputs_changed": bool(data.get("dependency_inputs_changed"))})
+        if verdict == "provision_error":
+            # Transient first: the driver reruns a provisioning failure; only a failure that
+            # outlives PROVISION_ALERT_HOURS is worth an alert.
+            since = rec.get("provision_failed_at") or data.get("finished") or now()
+            rec["provision_failed_at"] = since
+            if time.time() - _ts(str(since)) >= PROVISION_ALERT_HOURS * 3600:
+                self.notify(f"regress:{tag}", f"{rid}:provision_error",
+                            f"upstream-sync: {tag} dependency provisioning keeps failing: {data.get('error')} — {report}",
+                            repeat_hours=REALERT_HOURS)
+        elif verdict in ("regression", "regression-skips"):
             shown = ", ".join(r.get("id", "?") for r in confirmed[:5])
             self.notify(f"regress:{tag}", f"{rid}:{verdict}",
                         f"upstream-sync: {tag} regression check: {len(confirmed)} previously passing test(s) "
@@ -1210,6 +1348,7 @@ class Sync:
                         f"upstream-sync: {tag} regression check could not run: {data.get('error')} — {report}",
                         repeat_hours=REALERT_HOURS)
         else:
+            rec.pop("provision_failed_at", None)
             summary = (data.get("summary") or {}).get("merged") or {}
             self.notify(f"regress:{tag}", f"{rid}:{verdict}",
                         f"upstream-sync: {tag} regression check {verdict}: {summary.get('passed', '?')} tests "
@@ -1257,7 +1396,7 @@ class Sync:
         verdict = data.get("verdict")
         if verdict == "clean" and not self._regress_coverage_ok(data):
             verdict = "low-coverage"
-        if verdict in ("error", "incomplete"):
+        if verdict in ("error", "incomplete", "provision_error"):
             return  # no information about the release itself
         gate["tags"][tag] = verdict
         if self.args.regress != "auto" or gate.get("enforcing"):
@@ -1298,6 +1437,16 @@ class Sync:
         verdict = data.get("verdict")
         if verdict == "clean":
             return False
+        if verdict == "provision_error":
+            if int(rec.get("attempts", 0)) + 1 >= REGRESS_MAX_ATTEMPTS:
+                record["status"] = "provision-hold"
+                self.notify(f"regress-hold:{tag}", f"{sha[:12]}:{verdict}",
+                            f"upstream-sync: {tag} is HELD — dependency provisioning failed "
+                            f"{rec.get('attempts', 0) + 1} times (~24h; {data.get('error') or 'no detail'}). "
+                            f"Override with: touch {self._ack_path(tag, sha)}", repeat_hours=REALERT_HOURS)
+            else:
+                record["status"] = "regress-wait"
+            return True
         if verdict in ("regression", "regression-skips"):
             record["status"] = "regression-hold"
             self.notify(f"regress-hold:{tag}", f"{sha[:12]}:{verdict}",

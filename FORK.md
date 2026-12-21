@@ -19,6 +19,45 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-20 — dependency-changing releases provision their own environment and lockfiles are regenerated, not hand-merged
+
+- **Symptom**: v1.0.8 changes `uv.lock`, `pyproject.toml`, `pm/**`, `pnpm-lock.yaml` and
+  `apps/desktop/package.json` (adding react-colorful 5.9.0). The gate runs in a no-network bwrap
+  with the checkout's base environment and the base `node_modules`; the regression check would
+  have run the merged tree on the base environment; and `pnpm-lock.yaml` was a resolver conflict
+  a model was being asked to hand-merge. A gate trial had checked the bare v1.0.8 tag instead of
+  a merge commit, so none of this path was exercised.
+- **Cause**: nothing provisioned dependencies for a merged checkout, and `scripts/hermes-python`
+  in the sandbox would try to sync the checkout env when the merged lockfile changed input
+  mtimes. `pnpm` for the JS lane resolved from the user's nvm rather than the pinned tool, and
+  the resolver trigger (`Popen` of `hermes cron run`) was a child of the cron wrapper's cgroup,
+  so cron-tick triggers logged "triggered" but never ran.
+- **Fix**: `provision.py` runs `setup-hermes.sh --runtime-only --test-environment` in the merged
+  checkout inside a networked bwrap (empty home; checkout, its `~/.hermes/installs/<key>` and
+  `~/.hermes/tools` bound; no home secrets; env rebuilt from an allow-list) and reads
+  `__HERMES_TEST_PYTHON` from `pm.environments --format sh`; `pnpm fetch` (networked) then
+  `pnpm install --offline --frozen-lockfile --ignore-scripts --frozen-store` (no network) with
+  the metadata cache under `~/.hermes/tools/pnpm-cache`. `regress_check.py` runs the base suite
+  on the base env and the merged suite on the merged env and records both; the driver passes the
+  merged interpreter to `gate.sh` (`UPSTREAM_SYNC_TEST_PYTHON`/`HERMES_PYTHON`, no
+  `__HERMES_ACTIVATED`) and provisions pnpm for the gate. `lockfile_check.py` (gate stage 2b and
+  before the regression suite) rejects conflict markers and any git/url/path/non-PyPI/
+  non-npm-registry source neither base nor tag had; lockfiles are excluded from agent conflicts
+  and a conflicted lockfile is regenerated (`uv lock` / `pnpm install --lockfile-only`, seeded
+  from the tag), an unconflicted one checked (`uv lock --check` / `--frozen-lockfile`) and
+  regenerated if stale. Candidate install dirs are GC'd to the newest two; provisioning failures
+  are verdict `provision_error` (retried 12h, alerted after 24h, `provision-hold` after three
+  attempts; never a land). The resolver trigger and the regression check both run as their own
+  `systemd-run --user` units.
+- **Evidence**: 67 upstream-sync tests pass (49 new/updated across lockfile, provision, regress);
+  the real v1.0.8 tree provisioned in the sandbox (`provision_testenv` 9.6 s, pinned pnpm 12.15
+  fetch + offline install) and both lockfile checks passed on it; a conflicted `pnpm-lock.yaml`
+  merge test regenerated through the merge path.
+- **Still not true**: a new dependency that cannot be built offline after `pnpm fetch` still
+  surfaces as `provision_error`; a resolver edit touching test files remains uncovered; the
+  per-install-key cost is ~750 MB Python + ~1 GB `node_modules`, so only two candidates are kept
+  and a fresh base still needs its own check.
+
 ### 2026-12-20 — `kanban reclassify-silent-bursts --limit` no longer reads the dispatcher in the parser
 
 - **Symptom**: the full-suite regression check of upstream v1.0.7 against fork main reported 190

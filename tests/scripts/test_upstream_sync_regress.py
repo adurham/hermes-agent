@@ -520,3 +520,171 @@ def test_using_an_ack_demotes_the_gate_and_resets_the_clean_count(tmp_path: Path
     ack.write_text("")
     assert sync._regress_land_gate("v1.0.9", {}, "a" * 40, "b" * 40) is False
     assert not sync._gate_enforced() and sync.state["regress_gate"]["tags"] == {}
+
+
+def test_provision_error_is_retried_silently_and_alerted_only_after_a_day(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    sync = _gate_sync(tmp_path, "--regress", "enforce")
+    monkeypatch.setattr(drv.subprocess, "run", lambda cmd, **_kw: SimpleNamespace(returncode=3, stdout="", stderr=""))
+    monkeypatch.setattr(drv.shutil, "which", lambda name: None)
+    sha, base = "a" * 40, "b" * 40
+    rid = sync._regress_id("v1.0.7", sha, base)
+    record: dict = {}
+    fresh = dict(_report("provision_error"), error="setup-hermes failed", finished=drv.now(),
+                 dependency_inputs_changed=True)
+    _write_report(sync, rid, fresh)
+    assert sync._regress_land_gate("v1.0.7", record, sha, base) is True
+    assert record["status"] == "regress-wait"  # retried, not held
+    assert "keeps failing" not in capsys.readouterr().out  # no alert on the first failure
+    assert record["regress"]["provision_failed_at"]
+    # The same failure still present a day later alerts.
+    record["regress"]["provision_failed_at"] = "2026-12-01T00:00:00Z"
+    sync._regress_land_gate("v1.0.7", record, sha, base)
+    assert "keeps failing" in capsys.readouterr().out
+    # After the retry budget the land is held as a provisioning failure.
+    record["regress"]["attempts"] = 2
+    assert sync._regress_land_gate("v1.0.7", record, sha, base) is True
+    assert record["status"] == "provision-hold"
+
+
+def test_gate_env_uses_the_provisioned_merged_env_without_activation(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    (home / ".hermes" / "tools").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    sync = _sync(tmp_path)
+    py = tmp_path / "merged-venv-bin-python"
+    py.write_text("#!/bin/sh\n", encoding="utf-8")
+    env, tmp = sync.gate_env("b" * 40, "v1.0.8", str(py))
+    try:
+        assert env["UPSTREAM_SYNC_TEST_PYTHON"] == str(py)
+        assert env["HERMES_PYTHON"] == str(py)
+        assert env["__HERMES_TEST_PYTHON"] == str(py)
+        assert "__HERMES_ACTIVATED" not in env
+    finally:
+        import shutil as _shutil
+        _shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_merged_test_python_comes_from_the_report_only_when_deps_changed(tmp_path: Path) -> None:
+    sync = _sync(tmp_path)
+    sha, base, tag = "a" * 40, "b" * 40, "v1.0.8"
+    rid = sync._regress_id(tag, sha, base)
+    fake_py = tmp_path / "py"
+    fake_py.write_text("", encoding="utf-8")
+    _write_report(sync, rid, {"dependency_inputs_changed": True, "merged_test_python": str(fake_py)})
+    assert sync._merged_test_python(tag, sha, base) == str(fake_py)
+    _write_report(sync, rid, {"dependency_inputs_changed": False, "merged_test_python": str(fake_py)})
+    assert sync._merged_test_python(tag, sha, base) == ""
+
+
+def test_agent_conflicts_never_include_lockfiles() -> None:
+    assert drv.Sync._agent_conflicts(["pnpm-lock.yaml", "uv.lock", "FORK.md", "apps/a.ts"]) == ["apps/a.ts"]
+    assert drv.Sync._agent_conflicts(["pnpm-lock.yaml", "uv.lock"]) == []
+
+
+# -- dependency provisioning in the regression worker -------------------------------------------
+
+def _staging_with_deps(tmp_path: Path) -> tuple[Path, str, str]:
+    repo = _tiny_repo(tmp_path / "staging")
+    (repo / "pyproject.toml").write_text("[project]\nname = \"tiny\"\nversion = \"1.0\"\n", encoding="utf-8")
+    _git(repo, "init", "-q", "--initial-branch", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "upstream", base)
+    (repo / "pyproject.toml").write_text("[project]\nname = \"tiny\"\nversion = \"1.1\"\n", encoding="utf-8")
+    _git(repo, "commit", "-q", "-am", "upstream release")
+    _git(repo, "tag", "v9.9.1")
+    tag_sha = _git(repo, "rev-parse", "v9.9.1^{commit}")
+    _git(repo, "checkout", "-q", "main")
+    (repo / "fork.txt").write_text("fork\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "fork change")
+    return repo, base, tag_sha
+
+
+def test_worker_provisions_a_merged_env_when_python_dep_inputs_change(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    staging, base, tag_sha = _staging_with_deps(tmp_path)
+    calls: list[Path] = []
+
+    def fake_provision(checkout: Path, **_kw):
+        calls.append(Path(checkout))
+        return {"ok": True, "test_python": sys.executable, "install_dir": "/nonexistent", "key": "k"}
+
+    monkeypatch.setattr(rc.provision, "provision_testenv", fake_provision)
+    monkeypatch.setattr(rc.provision, "gc_installs", lambda *a, **k: [])
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    assert rc.main(["--staging", str(staging), "--state-dir", str(state), "--tag", "v9.9.1", "--tag-sha", tag_sha,
+                    "--base", base, "--python", sys.executable, "--sandbox", "off", "--jobs", "2", "--batch", "3",
+                    "--file-timeout", "120"]) == 0
+    report = json.loads((state / "regress" / rc.report_id(state, "v9.9.1", tag_sha, base) / "report.json").read_text())
+    assert report["verdict"] == "clean", report
+    assert report["dependency_inputs_changed"] is True
+    assert report["merged_test_python"] == sys.executable and calls and calls[0].name == "merged"
+
+
+def test_worker_reports_provision_error_when_lockfile_sources_fail(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    staging, base, tag_sha = _staging_with_deps(tmp_path)
+    monkeypatch.setattr(rc.lockfile_check, "check", lambda *a, **k: ["uv.lock: new non-registry source git=\"x\""])
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    assert rc.main(["--staging", str(staging), "--state-dir", str(state), "--tag", "v9.9.1", "--tag-sha", tag_sha,
+                    "--base", base, "--python", sys.executable, "--sandbox", "off", "--jobs", "2", "--batch", "3",
+                    "--file-timeout", "120"]) == 0
+    report = json.loads((state / "regress" / rc.report_id(state, "v9.9.1", tag_sha, base) / "report.json").read_text())
+    assert report["verdict"] == "provision_error" and "lockfile sources" in report["error"]
+
+
+def test_worker_reports_provision_error_when_setup_hermes_fails(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    staging, base, tag_sha = _staging_with_deps(tmp_path)
+    monkeypatch.setattr(rc.provision, "provision_testenv",
+                        lambda *a, **k: {"ok": False, "error": "setup-hermes.sh exited 1: boom"})
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    assert rc.main(["--staging", str(staging), "--state-dir", str(state), "--tag", "v9.9.1", "--tag-sha", tag_sha,
+                    "--base", base, "--python", sys.executable, "--sandbox", "off", "--jobs", "2", "--batch", "3",
+                    "--file-timeout", "120"]) == 0
+    report = json.loads((state / "regress" / rc.report_id(state, "v9.9.1", tag_sha, base) / "report.json").read_text())
+    assert report["verdict"] == "provision_error" and "dependency provisioning" in report["error"]
+
+
+def test_a_conflicted_lockfile_is_regenerated_not_hand_resolved(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _tiny_repo(tmp_path / "repo")
+    lock = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      a:\n        specifier: 1.0.0\n"
+    (repo / "pnpm-lock.yaml").write_text(lock, encoding="utf-8")
+    _git(repo, "init", "-q", "--initial-branch", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "upstream")
+    (repo / "pnpm-lock.yaml").write_text(lock.replace("1.0.0", "1.5.0"), encoding="utf-8")
+    _git(repo, "commit", "-q", "-am", "upstream release")
+    _git(repo, "tag", "v9.9.0")
+    tag_sha = _git(repo, "rev-parse", "v9.9.0^{commit}")
+    _git(repo, "checkout", "-q", "main")
+    (repo / "pnpm-lock.yaml").write_text(lock.replace("1.0.0", "2.0.0"), encoding="utf-8")
+    _git(repo, "commit", "-q", "-am", "fork pin")
+    base = _git(repo, "rev-parse", "HEAD")
+    state = tmp_path / "state"
+    state.mkdir()
+    sync = drv.Sync(drv.parse_args(["--repo", str(repo), "--state-dir", str(state), "--mode", "report"]))
+    sync.load_state()
+    calls: list[tuple[str, bool]] = []
+
+    def fake_reconcile(worktree: Path, name: str, tag: str, *, conflicted: bool, **_kw):
+        calls.append((name, conflicted))
+        (Path(worktree) / name).write_text(lock + "# regenerated\n", encoding="utf-8")
+        return True, f"{name} regenerated"
+
+    monkeypatch.setattr(drv.provision, "reconcile_lockfile", fake_reconcile)
+    assert sync._merge_and_commit("v9.9.0", None, base, tag_sha, sign=False) is None
+    assert ("pnpm-lock.yaml", True) in calls
+    committed = subprocess.run(["git", "-C", str(repo), "show", "HEAD:pnpm-lock.yaml"],
+                               capture_output=True, text=True, check=True).stdout
+    assert committed == lock + "# regenerated\n"

@@ -15,7 +15,21 @@ base="${UPSTREAM_SYNC_GATE_BASE:-origin/${UPSTREAM_SYNC_GATE_BRANCH:-main}}"
 tag="${UPSTREAM_SYNC_GATE_TAG:-}"
 repo="$(pwd)"
 gate_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+merged="$(git -C "$repo" rev-parse HEAD)"
 fail=0
+
+# The driver provisions a merged test environment when the release changes dependency inputs and
+# passes its interpreter here; with it the gate never asks the no-network sandbox to sync the
+# checkout's base environment (which the merged pyproject/uv.lock would force it to). Without it
+# (an unchanged dependency set, a custom --gate-cmd) the checkout's own activated env is used.
+gate_python() {
+  if [ -n "${UPSTREAM_SYNC_TEST_PYTHON:-}" ] && [ -x "${UPSTREAM_SYNC_TEST_PYTHON}" ]; then
+    env -u __HERMES_ACTIVATED HERMES_PYTHON="$UPSTREAM_SYNC_TEST_PYTHON" \
+      __HERMES_TEST_PYTHON="$UPSTREAM_SYNC_TEST_PYTHON" "$UPSTREAM_SYNC_TEST_PYTHON" "$@"
+  else
+    scripts/hermes-python "$@"
+  fi
+}
 
 scan="$gate_dir/foreman_scan.py"
 [ -f "$scan" ] || scan="scripts/fork/upstream_sync/foreman_scan.py"
@@ -37,7 +51,6 @@ else
 fi
 
 # 2. Build the pinned judge commit: base tree for judge paths, merged tree for everything else.
-merged="$(git -C "$repo" rev-parse HEAD)"
 orig_ref="$(git -C "$repo" rev-parse --abbrev-ref HEAD)"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/upstream-sync-judge.XXXXXX")"
 wt="$tmp/wt"
@@ -73,6 +86,14 @@ if [ "$judge_ok" != 1 ] || [ -z "${judge_sha:-}" ]; then
   exit 1
 fi
 
+# 2b. Lockfile source pre-check on the merged commit (before any provisioning or judge checkout):
+#     a lockfile must not point a dependency at a git/url/path/non-default-registry source that
+#     neither the base nor the upstream tag already had.
+locks="$gate_dir/lockfile_check.py"
+[ -f "$locks" ] || locks="scripts/fork/upstream_sync/lockfile_check.py"
+echo "gate: lockfile source pre-check (merged vs base and tag)"
+/usr/bin/python3 "$locks" --repo . --base "$base" --head "$merged" ${tag:+--tag "$tag"} || fail=1
+
 # 3. Run the pinned judge checks in the staging checkout at the judge commit (same repo path so
 #    the checkout's dev environment stays valid; worktree restored by the trap).
 echo "gate: checkout pinned judge tree ${judge_sha:0:12} (base ${base:0:12})"
@@ -82,10 +103,10 @@ git -C "$repo" -c core.hooksPath=/dev/null checkout -q -f --detach "$judge_sha" 
 }
 
 echo "gate: fork contract gate (pinned)"
-scripts/hermes-python -c 'from hermes_cli.update_contract_gate import run_contract_gate; ok, msg, _ = run_contract_gate("."); print(msg); raise SystemExit(0 if ok else 1)' || fail=1
+gate_python -c 'from hermes_cli.update_contract_gate import run_contract_gate; ok, msg, _ = run_contract_gate("."); print(msg); raise SystemExit(0 if ok else 1)' || fail=1
 
 echo "gate: pre-push guards over ${base}..${judge_sha:0:12} (pinned)"
-scripts/hermes-python scripts/pre_push.py --repo . --base "$base" --head HEAD || fail=1
+gate_python scripts/pre_push.py --repo . --base "$base" --head HEAD || fail=1
 
 # 3b. Static check: an undefined name the merge itself creates (a fork-only line using a name the
 #     release stopped importing merges cleanly and then dies at import, while the contract suite
@@ -93,7 +114,7 @@ scripts/hermes-python scripts/pre_push.py --repo . --base "$base" --head HEAD ||
 statics="$gate_dir/static_checks.py"
 [ -f "$statics" ] || statics="scripts/fork/upstream_sync/static_checks.py"
 echo "gate: static checks (undefined names introduced by the merge)"
-scripts/hermes-python "$statics" --repo . --base "$base" --head "$merged" ${tag:+--tag "$tag"} || fail=1
+gate_python "$statics" --repo . --base "$base" --head "$merged" ${tag:+--tag "$tag"} || fail=1
 
 # 4. Candidate guards: the release's own scripts/check*, pre_push.py and lefthook.yml become the
 #    fork's guards once merged, so run the merged copies against the merged tree (only when the
@@ -102,7 +123,12 @@ guards="$gate_dir/candidate_guards.sh"
 [ -f "$guards" ] || guards="scripts/fork/upstream_sync/candidate_guards.sh"
 echo "gate: candidate guards (merged guard scripts against the merged tree)"
 if git -C "$repo" -c core.hooksPath=/dev/null checkout -q -f --detach "$merged"; then
-  bash "$guards" "$repo" "$base" "$merged" || fail=1
+  if [ -n "${UPSTREAM_SYNC_TEST_PYTHON:-}" ] && [ -x "${UPSTREAM_SYNC_TEST_PYTHON}" ]; then
+    UPSTREAM_SYNC_GUARD_CMD="${UPSTREAM_SYNC_TEST_PYTHON} scripts/pre_push.py --repo . --base ${base} --head HEAD" \
+      bash "$guards" "$repo" "$base" "$merged" || fail=1
+  else
+    bash "$guards" "$repo" "$base" "$merged" || fail=1
+  fi
 else
   echo "gate: FAILED — could not check out the merged tree for the candidate guards"
   fail=1

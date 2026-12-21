@@ -25,6 +25,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import lockfile_check
+import provision
 import regress_suite
 import sync_upstream_release as drv
 
@@ -70,7 +72,18 @@ def test_python_for(staging: Path) -> str:
     return str(pys[0]) if pys else ""
 
 
-def sandbox_argv(argv: list[str], *, work: Path, staging: Path) -> list[str] | None:
+def install_dir_of(python: str) -> Path | None:
+    """The ``~/.hermes/installs/<key>`` directory a provisioned interpreter lives under."""
+    home = Path(os.environ.get("HOME", str(Path.home())))
+    try:
+        rel = Path(python).resolve().relative_to(home / ".hermes" / "installs")
+    except (OSError, ValueError):
+        return None
+    return home / ".hermes" / "installs" / rel.parts[0] if rel.parts else None
+
+
+def sandbox_argv(argv: list[str], *, work: Path, staging: Path,
+                 extra_installs: list[Path] | None = None) -> list[str] | None:
     """bwrap wrapper: read-only host, empty home, no network, only ``work`` writable."""
     bwrap = shutil.which("bwrap")
     if not bwrap:
@@ -89,12 +102,18 @@ def sandbox_argv(argv: list[str], *, work: Path, staging: Path) -> list[str] | N
     vartmp = work.resolve() / "vartmp"
     vartmp.mkdir(parents=True, exist_ok=True)
     args += ["--bind", str(work.resolve()), str(work.resolve()), "--bind", str(vartmp), "/var/tmp",
-             "--dir", str(home / ".hermes"), "--ro-bind", str(HERE), str(HERE)]
+             "--dir", str(home / ".hermes"), "--dir", str(home / ".hermes" / "installs"),
+             "--ro-bind", str(HERE), str(HERE)]
     tools = home / ".hermes" / "tools"
     if tools.is_dir():
         args += ["--ro-bind", str(tools), str(tools)]
-    if install.is_dir():
-        args += ["--dir", str(home / ".hermes" / "installs"), "--ro-bind", str(install), str(install)]
+    installs = [install] + [p for p in (extra_installs or []) if p is not None]
+    seen: set[Path] = set()
+    for path in installs:
+        if path in seen or not path.is_dir():
+            continue
+        seen.add(path)
+        args += ["--ro-bind", str(path), str(path)]
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home), "LANG": "C.UTF-8",
            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
     args += ["--clearenv"]
@@ -104,9 +123,9 @@ def sandbox_argv(argv: list[str], *, work: Path, staging: Path) -> list[str] | N
 
 
 def run_suite_cmd(label: str, argv: list[str], *, work: Path, staging: Path, sandbox: bool, log: Path,
-                  timeout: float) -> int:
+                  timeout: float, extra_installs: list[Path] | None = None) -> int:
     if sandbox:
-        wrapped = sandbox_argv(argv, work=work, staging=staging)
+        wrapped = sandbox_argv(argv, work=work, staging=staging, extra_installs=extra_installs)
         if wrapped is None:
             with log.open("a", encoding="utf-8") as fh:
                 fh.write(f"{now()} {label}: bwrap unavailable\n")
@@ -204,6 +223,38 @@ def verdict_for(confirmed: list[dict], compare: dict) -> str:
     return "incomplete" if (compare["base"].get("incomplete") or compare["merged"].get("incomplete")) else "clean"
 
 
+def prepare_deps(merged: Path, staging: Path, state_dir: Path, base: str, merged_head: str, tag: str,
+                 python: str, report: dict) -> tuple[dict | None, str]:
+    """Lockfile source check and dependency provisioning for the merged tree.
+
+    Returns (``{"merged_python": ...}``, "") or (None, error) when the merge must not run the suite.
+    """
+    changed = frozenset(git(merged, "diff", "--name-only", base, merged_head).stdout.split())
+    report["dependency_inputs_changed"] = provision.python_deps_changed(changed)
+    report["node_deps_changed"] = provision.node_deps_changed(changed)
+    violations = lockfile_check.check(staging, base, merged_head, tag)
+    if violations:
+        report["lockfile_violations"] = violations[:40]
+        return None, "lockfile sources: " + "; ".join(violations[:6])
+    merged_python = python
+    if report["dependency_inputs_changed"]:
+        prov = provision.provision_testenv(merged, tag=tag, state_dir=state_dir)
+        if not prov.get("ok"):
+            return None, f"dependency provisioning: {prov.get('error')}"
+        merged_python = str(prov["test_python"])
+        report["merged_test_python"] = merged_python
+        report["merged_install_dir"] = str(prov.get("install_dir", ""))
+        provision.gc_installs(state_dir, keep=[str(prov.get("key", ""))])
+    else:
+        report["merged_test_python"] = merged_python
+    if report["node_deps_changed"]:
+        pnpm = provision.provision_pnpm(merged)
+        if not pnpm.get("ok"):
+            return None, f"pnpm provisioning: {pnpm.get('error')}"
+    report["base_test_python"] = python
+    return {"changed": changed, "merged_python": merged_python}, ""
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--staging", required=True)
@@ -248,13 +299,22 @@ def main(argv: list[str] | None = None) -> int:
         return finish("error", error=f"merged tree: {cloned}")
     err, merged_head = build_merged(staging, merged, state_dir, tag, sha, base)
     if err:
+        if err.startswith("provision-error"):
+            return finish("provision_error", error=f"merge: {err}")
         return finish("error", error=f"merge: {err}")
     report["merged_head"] = merged_head
+    deps, derr = prepare_deps(merged, staging, state_dir, base, merged_head, tag, python, report)
+    if deps is None:
+        return finish("provision_error", error=derr)
+    changed = deps["changed"]
     removed = git(merged, "diff", "--name-only", "--diff-filter=D", base, merged_head).stdout.split()
+    base_python = python
+    merged_python = str(deps["merged_python"])
+    extra_installs = [d for p in (base_python, merged_python) if (d := install_dir_of(p)) is not None]
 
     cache_dir = state_dir / "regress" / "baseline"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    env_id = Path(python).parents[1].parent.name
+    env_id = Path(base_python).parents[1].parent.name
     cached = cache_dir / f"{base[:12]}__{env_id}.json"
     suite = HERE / "regress_suite.py"
     if cached.is_file():
@@ -265,10 +325,11 @@ def main(argv: list[str] | None = None) -> int:
         if cloned:
             return finish("error", error=f"base tree: {cloned}")
         rc = run_suite_cmd("base suite", ["/usr/bin/python3", str(suite), "run", "--repo", str(base_tree),
-                           "--python", python, "--out", str(work / "out-base"), "--jobs", str(args.jobs),
+                           "--python", base_python, "--out", str(work / "out-base"), "--jobs", str(args.jobs),
                            "--batch", str(args.batch), "--file-timeout", str(args.file_timeout),
                            "--budget", str(args.suite_timeout)],
-                           work=work, staging=staging, sandbox=sandbox, log=log, timeout=args.suite_timeout + 600)
+                           work=work, staging=staging, sandbox=sandbox, log=log, timeout=args.suite_timeout + 600,
+                           extra_installs=extra_installs)
         if rc != 0 or not (work / "out-base" / "results.json").is_file():
             return finish("error", error=f"base suite failed (rc={rc})")
         base_res = json.loads((work / "out-base" / "results.json").read_text(encoding="utf-8-sig"))
@@ -276,16 +337,16 @@ def main(argv: list[str] | None = None) -> int:
             shutil.copyfile(work / "out-base" / "results.json", cached)
         report["baseline"] = "fresh"
     rc = run_suite_cmd("merged suite", ["/usr/bin/python3", str(suite), "run", "--repo", str(merged),
-                       "--python", python, "--out", str(work / "out-merged"), "--jobs", str(args.jobs),
+                       "--python", merged_python, "--out", str(work / "out-merged"), "--jobs", str(args.jobs),
                        "--batch", str(args.batch), "--file-timeout", str(args.file_timeout),
                        "--budget", str(args.suite_timeout)],
-                       work=work, staging=staging, sandbox=sandbox, log=log, timeout=args.suite_timeout + 600)
+                       work=work, staging=staging, sandbox=sandbox, log=log, timeout=args.suite_timeout + 600,
+                       extra_installs=extra_installs)
     if rc != 0 or not (work / "out-merged" / "results.json").is_file():
         return finish("error", error=f"merged suite failed (rc={rc})")
     merged_res = json.loads((work / "out-merged" / "results.json").read_text(encoding="utf-8-sig"))
 
     cmp_ = regress_suite.compare(base_res, merged_res, removed_files=frozenset(removed))
-    changed = frozenset(git(merged, "diff", "--name-only", base, merged_head).stdout.split())
     broken = frozenset(e["file"] for e in cmp_["regressions"] if e["merged"] == "collection-error" and e.get("file"))
     sorted_out = regress_suite.triage(cmp_["regressions"] + cmp_["newly_skipped"], changed, broken)
     suspects = sorted_out["suspects"]
@@ -306,10 +367,12 @@ def main(argv: list[str] | None = None) -> int:
             return finish("error", error="clone for base recheck failed", summary=summary)
         for label, tree, times in (("merged", merged, RECHECK_MERGED_RUNS), ("base", base_tree, RECHECK_BASE_RUNS)):
             out_json = work / f"recheck-{label}.json"
+            tree_python = merged_python if label == "merged" else base_python
             run_suite_cmd(f"recheck {label}", ["/usr/bin/python3", str(suite), "recheck", "--repo", str(tree),
-                          "--python", python, "--out", str(out_json), "--times", str(times),
+                          "--python", tree_python, "--out", str(out_json), "--times", str(times),
                           "--jobs", str(min(args.jobs, 8)), "--file-timeout", str(args.file_timeout), "--files", *files],
-                          work=work, staging=staging, sandbox=sandbox, log=log, timeout=3600)
+                          work=work, staging=staging, sandbox=sandbox, log=log, timeout=3600,
+                          extra_installs=extra_installs)
             if out_json.is_file():
                 rechecks[label] = json.loads(out_json.read_text(encoding="utf-8-sig"))
     split = confirm(cmp_, rechecks["merged"], rechecks["base"])

@@ -80,17 +80,23 @@ Sensitive fork-controlled path changes are held and never sent to the worker.
 ## Pinned judge and gate sandbox
 
 `gate.sh` runs Foreman on the real merged HEAD with the deployed pinned `foreman_scan.py` and
-`foreman_plugin`. It then builds a hybrid "judge" commit from `$PRE` (base) keeping judge paths
+`foreman_plugin`; then the lockfile source pre-check (stage 2b). It then builds a hybrid "judge"
+commit from `$PRE` (base) keeping judge paths
 (`scripts/`, `tests/`, `hermes_cli/update_contract_gate.py`, `ruff.toml`, `pyproject.toml`,
 `uv.lock`, `setup-hermes.sh`, `activate*`, `lefthook.yml`, `.github`) at base and overlaying the
 merged source elsewhere, checks it out detached in the staging checkout, runs the contract gate
 and `scripts/pre_push.py --repo . --base $base --head HEAD` on it, then restores the branch.
 The driver runs the default pinned gate under `bwrap --unshare-net --unshare-pid`: home is a
 tmpfs exposing only the staging repo (rw), a fresh gate work dir, the pinned deploy dir (ro),
-`~/.hermes/tools` (ro) and the checkout's `~/.hermes/installs/<key>` (ro); no `~/.ssh`, no
-`~/.hermes` config/plugins, no tokens, no network. `--sandbox auto|on|off` overrides (auto
-sandboxes the default pinned gate only; custom `--gate-cmd` test commands run unsandboxed).
-Dependency-changing releases may fail the sandboxed gate closed and go to handoff.
+`~/.hermes/tools` (ro), the checkout's `~/.hermes/installs/<key>` (ro) and, when the release
+changes dependencies, the merged test environment's install directory (ro) whose interpreter is
+passed as `UPSTREAM_SYNC_TEST_PYTHON` (the gate's `gate_python` uses it directly, skipping the
+activation sync that the merged lockfile's mtimes would otherwise force inside the sandbox);
+no `~/.ssh`, no `~/.hermes` config/plugins, no tokens, no network. `--sandbox auto|on|off`
+overrides (auto sandboxes the default pinned gate only; custom `--gate-cmd` test commands run
+unsandboxed). Dependency-changing releases provision that merged environment during the
+regression check (see "Dependency provisioning"); a provisioning failure holds the land instead
+of failing the gate closed.
 
 ## Candidate guards
 
@@ -194,8 +200,42 @@ Git merges by hunk, so a fork-only line can use a name a release stopped importi
 cleanly; the contract suite does not see it. Seconds, no tests. Upstream's own tree carries thousands of
 F821 hits from runtime-injected names, so the baseline is what base and tag already show, never zero.
 
-Not yet covered: new upstream dependencies the sandbox cannot build (they show as mass failures and
-are reported as such), and a resolver edit that touches test files.
+## Dependency provisioning
+
+A release that changes dependency inputs (`uv.lock`, `pyproject.toml`, `setup.py`, `pm/**`
+for Python; `pnpm-lock.yaml`, `pnpm-workspace.yaml`, any `package.json` for the JS workspace)
+gets its own environment rather than borrowing the base one:
+
+- `lockfile_check.py` (gate stage 2b, and before the regression suite) rejects a lockfile that
+  adds a git/url/path/non-PyPI/non-npm-registry source neither the pre-merge base nor the
+  upstream tag already had, and any lockfile still holding conflict markers.
+- Lockfiles are never conflicts for the resolver: a conflicted `uv.lock`/`pnpm-lock.yaml` is
+  regenerated from the merged manifests (`uv lock` / `pnpm install --lockfile-only`), seeded
+  with the tag's copy; an unconflicted one is checked (`uv lock --check` /
+  `pnpm install --lockfile-only --frozen-lockfile`) and regenerated when out of date.
+- `provision.py` runs `setup-hermes.sh --runtime-only --test-environment` in the merged
+  checkout inside a networked bwrap with an empty home (the checkout rw, its
+  `~/.hermes/installs/<key>` rw, `~/.hermes/tools` rw; no `~/.ssh`, no tokens) and reads the
+  resulting `__HERMES_TEST_PYTHON` from `pm.environments --format sh`. The sandbox keeps its uv
+  and pnpm caches under `~/.hermes/tools` (`uv-python`, `uv-cache`, `pnpm-store`, `pnpm-state`,
+  `pnpm-cache`) so a warm store makes it seconds, not minutes.
+- pnpm: `pnpm fetch` (networked sandbox) then `pnpm install --offline --frozen-lockfile
+  --ignore-scripts --frozen-store` (no network) so the desktop typecheck sees the merged
+  dependency set.
+- `regress_check.py` runs the base suite on the base env (the staging checkout's) and the merged
+  suite on the merged env, and records both interpreters in the report. The driver passes the
+  merged interpreter to `gate.sh` (`UPSTREAM_SYNC_TEST_PYTHON`/`HERMES_PYTHON`, with
+  `__HERMES_ACTIVATED` unset so `scripts/run_tests.sh` takes its `HERMES_PYTHON` path) and
+  installs pnpm for the gate's JS lane.
+- Candidate install state directories are garbage-collected to the newest two (current
+  candidate + last landed); the base and live checkouts' environments are never registered or
+  deleted.
+- Provisioning failures are report verdict `provision_error`: the driver retries after 12h,
+  alerts only once the failure persists 24h, holds the land after three attempts (`provision-hold`)
+  and never treats a failure as a land or a test regression.
+
+Not yet covered: a release whose new dependency cannot be built offline even after `pnpm fetch`
+(surfaces as `provision_error`), and a resolver edit that touches test files.
 
 Operational notes: the worker is its own `systemd-run --user` unit (a child would hold the cron
 wrapper's flock for hours, and Hermes worker scopes carry a memory cap); the sandbox needs a writable
