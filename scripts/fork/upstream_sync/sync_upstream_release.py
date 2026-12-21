@@ -811,6 +811,33 @@ class Sync:
             return False
         return True
 
+    def _resolve_merge_conflicts(self, unmerged: list[str], base: str, tag: str, resolution: dict) -> str:
+        """Apply deterministic/resolution conflicts, then regenerate conflicted lockfiles."""
+        lock_conflicts = [path for path in unmerged if path in lockfile_check.LOCKFILES]
+        for path in unmerged:
+            if path in lock_conflicts:
+                continue  # regenerated after every other conflict is resolved
+            if path in RESOLVERS:
+                ok = resolve_conflict(self.repo, path)
+            elif path in resolution:
+                ok = self._apply_resolution(path, resolution[path])
+            else:
+                self._deferred_github = sorted(set(self._deferred_github) | {path})
+                ok = self.restore_from_base(base, [path])
+            if not ok:
+                self.log(f"deterministic resolution failed for {path} in {tag}")
+                return "resolve-failed"
+            git(self.repo, "add", "--", path)
+        for path in lock_conflicts:
+            # A lockfile conflict is regenerated from the merged manifests, never hand-merged.
+            ok, detail = provision.reconcile_lockfile(self.repo, path, tag, conflicted=True)
+            self.log(f"lockfile {path} for {tag}: {detail}")
+            if not ok:
+                self.log(f"lockfile regeneration failed for {path} in {tag}: {detail}")
+                return f"provision-error: {path}: {detail}"
+            git(self.repo, "add", "--", path)
+        return ""
+
     def _merge_and_commit(self, tag: str, key: Path | None, base: str, tag_sha: str, *, sign: bool = True) -> str | None:
         """Merge ``tag`` into staging, resolve deterministic conflicts/preserve .github, commit signed.
 
@@ -836,26 +863,10 @@ class Sync:
                 git(self.repo, "merge", "--abort")
                 self.log(f"merge {tag} failed: {proc.stdout.strip()} {proc.stderr.strip()} unmerged={unmerged}")
                 return "merge-failed"
-            for path in unmerged:
-                detail = ""
-                if path in RESOLVERS:
-                    ok = resolve_conflict(self.repo, path)
-                elif path in lockfile_check.LOCKFILES:
-                    # A lockfile conflict is regenerated from the merged manifests, never hand-merged.
-                    ok, detail = provision.reconcile_lockfile(self.repo, path, tag, conflicted=True)
-                    self.log(f"lockfile {path} for {tag}: {detail}")
-                elif path in resolution:
-                    ok = self._apply_resolution(path, resolution[path])
-                else:
-                    self._deferred_github = sorted(set(self._deferred_github) | {path})
-                    ok = self.restore_from_base(base, [path])
-                if not ok:
-                    git(self.repo, "merge", "--abort")
-                    self.log(f"deterministic resolution failed for {path} in {tag}: {detail}")
-                    if path in lockfile_check.LOCKFILES:
-                        return f"provision-error: {path}: {detail}"
-                    return "resolve-failed"
-                git(self.repo, "add", "--", path)
+            rerr = self._resolve_merge_conflicts(unmerged, base, tag, resolution)
+            if rerr:
+                git(self.repo, "merge", "--abort")
+                return rerr
         if self._deferred_github:
             if not self.restore_from_base(base, self._deferred_github):
                 git(self.repo, "merge", "--abort")
