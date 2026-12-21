@@ -102,8 +102,40 @@ git -C "$repo" -c core.hooksPath=/dev/null checkout -q -f --detach "$judge_sha" 
   exit 1
 }
 
+contract_gate() {
+  gate_python -c 'from hermes_cli.update_contract_gate import run_contract_gate; ok, msg, tail = run_contract_gate("."); print(msg); print(tail[-4000:] if not ok else ""); raise SystemExit(0 if ok else 1)'
+}
 echo "gate: fork contract gate (pinned)"
-gate_python -c 'from hermes_cli.update_contract_gate import run_contract_gate; ok, msg, _ = run_contract_gate("."); print(msg); raise SystemExit(0 if ok else 1)' || fail=1
+if ! contract_gate; then
+  # A release that changes an API changes its own tests in the same release; the pinned base tests then
+  # fail against the new source. Retry once with upstream's copies of the test files the fork never
+  # modified (contract_overlay.py); a failure that survives is a real one. Tests the fork modified or
+  # added stay pinned to the base.
+  overlay="$gate_dir/contract_overlay.py"
+  [ -f "$overlay" ] || overlay="scripts/fork/upstream_sync/contract_overlay.py"
+  echo "gate: pinned contract tests failed; retrying with upstream's updated tests for files the fork never modified"
+  if overlay_out="$(/usr/bin/python3 "$overlay" --repo "$repo" --base "$base" --merged "$merged" --worktree "$wt")" \
+     && git -C "$wt" add -A >/dev/null 2>&1 \
+     && git -C "$wt" -c core.hooksPath=/dev/null -c user.name="Gate Judge" -c user.email="gate@example.invalid" \
+          -c commit.gpgsign=false commit -q -m "gate judge: contract retry with upstream-updated tests" \
+     && judge2_sha="$(git -C "$wt" rev-parse HEAD)" \
+     && git -C "$repo" -c core.hooksPath=/dev/null checkout -q -f --detach "$judge2_sha"; then
+    echo "$overlay_out"
+    if contract_gate; then
+      echo "gate-notice: contract gate passed only with upstream's updated tests ($(echo "$overlay_out" | head -1))"
+    else
+      fail=1
+    fi
+  else
+    echo "$overlay_out"
+    echo "gate: no upstream test updates to retry with; the pinned contract failure stands"
+    fail=1
+  fi
+  git -C "$repo" -c core.hooksPath=/dev/null checkout -q -f --detach "$judge_sha" || {
+    echo "gate: FAILED — judge checkout failed"
+    exit 1
+  }
+fi
 
 echo "gate: pre-push guards over ${base}..${judge_sha:0:12} (pinned)"
 gate_python scripts/pre_push.py --repo . --base "$base" --head HEAD || fail=1

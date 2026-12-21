@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- v1.0.8 merge: upstream grew this file 2051 -> 2059 lines (v1.0.7-v1.0.8) on top of the fork's own delta; the fork adds no lines in that release
 """Hermes update pipeline: dispatchers (``_cmd_update_impl``/``_cmd_update_check``) + git plumbing.
 
 Each concern lives in ``update_cmd_<concern>.py`` and is re-imported here so

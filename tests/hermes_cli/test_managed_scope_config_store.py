@@ -11,8 +11,8 @@ import pytest
 
 from utils import fast_safe_load
 
-USER = "updates:\n  check: true\nlsp:\n  install_strategy: auto\nagent:\n  max_turns: 11\n"
-ENV_LAYER = "lsp:\n  install_strategy: manual\nplugins:\n  disabled: [a]\n"
+USER = "updates:\n  check: true\nlsp:\n  package_manager: pnpm\nagent:\n  max_turns: 11\n"
+ENV_LAYER = "lsp:\n  package_manager: yarn\nplugins:\n  disabled: [a]\n"
 SYSTEM_LAYER = "updates:\n  check: false\n"
 
 
@@ -62,7 +62,7 @@ def test_every_overlay_layer_carries_both_managed_layers(scope, layer, on_error)
     for name, store in _stores(home).items():
         config = store.read(layer, on_error=on_error)
         assert config["updates"]["check"] is False, name            # /etc/hermes beats the user and the env dir
-        assert config["lsp"]["install_strategy"] == "manual", name  # the env dir beats the user where /etc is silent
+        assert config["lsp"]["package_manager"] == "yarn", name  # the env dir beats the user where /etc is silent
         assert config["plugins"]["disabled"] == ["a"], name          # a leaf only a managed layer sets
         assert config["agent"]["max_turns"] == 11, name              # a user-only leaf survives the overlay
 
@@ -72,7 +72,7 @@ def test_a_readonly_read_carries_the_overlay_too(scope, readonly):
     from hermes_cli.config_store import ConfigLayer, ConfigStore
 
     config = ConfigStore.active().read(ConfigLayer.MERGED, readonly=readonly)
-    assert config["updates"]["check"] is False and config["lsp"]["install_strategy"] == "manual"
+    assert config["updates"]["check"] is False and config["lsp"]["package_manager"] == "yarn"
 
 
 def test_the_raw_layer_is_the_users_file_as_written(scope):
@@ -83,7 +83,7 @@ def test_the_raw_layer_is_the_users_file_as_written(scope):
     home, *_ = scope
     for on_error in (OnReadError.EMPTY, OnReadError.RECOVER, OnReadError.RAISE):
         raw = ConfigStore.for_home(home).read(ConfigLayer.RAW, on_error=on_error)
-        assert raw["updates"]["check"] is True and raw["lsp"]["install_strategy"] == "auto"
+        assert raw["updates"]["check"] is True and raw["lsp"]["package_manager"] == "pnpm"
         assert "plugins" not in raw
         gated = managed_scope.apply_managed_overlay(raw)
         assert gated["updates"]["check"] is False and gated["plugins"]["disabled"] == ["a"]
@@ -112,7 +112,7 @@ def test_editing_a_lower_managed_layer_invalidates_the_cached_read(scope):
     assert store.read(ConfigLayer.EFFECTIVE)["plugins"]["disabled"] == ["a", "b"]
 
 
-@pytest.mark.parametrize("key", ["lsp.install_strategy", "updates.check", "plugins.disabled"])
+@pytest.mark.parametrize("key", ["lsp.package_manager", "updates.check", "plugins.disabled"])
 def test_patch_keys_refuses_a_key_either_managed_layer_pins_and_changes_nothing(scope, key):
     from hermes_cli.config_backend import ConfigLockedError
     from hermes_cli.config_store import ConfigStore
@@ -135,7 +135,7 @@ def test_patch_keys_on_an_unmanaged_key_never_copies_policy_into_the_user_file(s
     store.set_key("agent.max_turns", 3)
     on_disk = fast_safe_load((home / "config.yaml").read_text(encoding="utf-8"))
     assert on_disk["agent"]["max_turns"] == 3
-    assert on_disk["updates"] == {"check": True} and on_disk["lsp"] == {"install_strategy": "auto"}
+    assert on_disk["updates"] == {"check": True} and on_disk["lsp"] == {"package_manager": "pnpm"}
     assert "plugins" not in on_disk
     assert store.read(ConfigLayer.MERGED)["updates"]["check"] is False  # still pinned on read
 
@@ -152,7 +152,7 @@ def test_saving_a_store_read_keeps_the_users_own_values(scope):
     on_disk = fast_safe_load((home / "config.yaml").read_text(encoding="utf-8"))
     assert on_disk["agent"]["max_turns"] == 5   # ... the user's own edit lands ...
     assert on_disk["updates"] == {"check": True}                # ... and every managed leaf stays what the user wrote
-    assert on_disk["lsp"] == {"install_strategy": "auto"}
+    assert on_disk["lsp"] == {"package_manager": "pnpm"}
     assert "plugins" not in on_disk
 
 
@@ -178,7 +178,7 @@ def test_strict_mode_with_complete_layers_reads_normally(scope, monkeypatch):
     home, *_ = scope
     monkeypatch.setenv("HERMES_MANAGED_STRICT", "1")
     config = ConfigStore.for_home(home).read(ConfigLayer.MERGED)
-    assert config["updates"]["check"] is False and config["lsp"]["install_strategy"] == "manual"
+    assert config["updates"]["check"] is False and config["lsp"]["package_manager"] == "yarn"
 
 
 def test_the_live_gate_baseline_changes_when_a_lower_managed_layer_is_edited(scope):
@@ -191,5 +191,5 @@ def test_the_live_gate_baseline_changes_when_a_lower_managed_layer_is_edited(sco
     (env_dir / "config.yaml").write_text(ENV_LAYER + "agent:\n  max_turns: 99\n", encoding="utf-8")
     after_env_edit = gate_config_version(home)
     assert after_env_edit != baseline
-    (system / "config.yaml").write_text(SYSTEM_LAYER + "lsp:\n  install_strategy: off\n", encoding="utf-8")
+    (system / "config.yaml").write_text(SYSTEM_LAYER + "lsp:\n  package_manager: off\n", encoding="utf-8")
     assert gate_config_version(home) != after_env_edit

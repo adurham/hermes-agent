@@ -2225,6 +2225,7 @@ if (!isSecondaryWindow() && !isBrowserWindow()) {
  *  An unanchored open (⌘T, ⌘⇧T on a tile that predates anchors) docks into the
  *  FOCUSED chat zone — the same zone ⌘1…⌘9 and ⌘W act on — so a new tab lands
  *  in the strip the user is looking at, not always main's. */
+// health: allow CC -- v1.0.8 merge: upstream grew this function by one branch (HADESK-1017); the fork adds none in that release
 export function openSessionTile(
   storedSessionId: string,
   dir: TileDock = 'right',

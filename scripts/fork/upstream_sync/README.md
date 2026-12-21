@@ -192,6 +192,17 @@ still costs a full soak; majors, `--min-age-hours` overrides and rehearsals keep
 trade-off is plainly a shorter yank/hotfix exposure per tag (about 24h) when upstream is releasing every
 two days; the 24h land gap and minimum release age are unchanged.
 
+### Contract retry
+
+The pinned contract run (`update_contract_gate.CONTRACT_TEST_PATHS`) uses the base copies of `tests/`. A release
+that changes an API changes its own tests in the same release, so those fail against the new source. When the
+pinned run fails, `contract_overlay.py` rebuilds the judge once with upstream's copy of every `tests/` file the
+fork has not modified since the merge base (base blob == merge-base blob) and the merged tree carries
+differently (changed, added or deleted), and the contract gate runs again. Green: the gate continues and logs
+`gate-notice: contract gate passed only with upstream's updated tests (...)`, which the driver notifies. Red: the
+failure stands. Tests the fork modified or added never change, so a fork-owned contract test is never weakened by a
+release; a fork-modified test that needs an upstream-changed helper still needs a pre-merge bridge commit.
+
 ### Static check
 
 `static_checks.py` (gate stage 3b) runs ruff F821 over the merged, base and tag trees and fails on an

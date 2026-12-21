@@ -45,7 +45,7 @@ def _user_file(home) -> dict:
 
 USER = """\
     lsp:
-      install_strategy: auto
+      package_manager: pnpm
     agent:
       disabled_toolsets: [moa]
     updates:
@@ -53,7 +53,7 @@ USER = """\
 """
 MANAGED = """\
     lsp:
-      install_strategy: manual
+      package_manager: yarn
     agent:
       disabled_toolsets: [tts, computer_use]
     plugins:
@@ -71,12 +71,12 @@ def test_a_save_keeps_the_users_own_values_for_managed_leaves(homes, capsys):
     _write(home / "config.yaml", USER, reset)
     _write(managed / "config.yaml", MANAGED, reset)
     cfg = load_config()
-    assert cfg["lsp"]["install_strategy"] == "manual"  # the overlay is what the process runs on
+    assert cfg["lsp"]["package_manager"] == "yarn"  # the overlay is what the process runs on
     cfg["updates"]["check"] = False                      # an ordinary, unmanaged edit
     save_config(cfg)
 
     on_disk = _user_file(home)
-    assert on_disk["lsp"]["install_strategy"] == "auto"          # kept, not deleted, not replaced
+    assert on_disk["lsp"]["package_manager"] == "pnpm"          # kept, not deleted, not replaced
     assert on_disk["agent"]["disabled_toolsets"] == ["moa"]
     assert on_disk["updates"]["check"] is False                  # the real edit landed
     assert "were not saved" not in capsys.readouterr().err       # nothing was refused
@@ -103,16 +103,16 @@ def test_a_changed_managed_leaf_is_refused_and_reported(homes, capsys):
     _write(home / "config.yaml", USER, reset)
     _write(managed / "config.yaml", MANAGED, reset)
     cfg = load_config()
-    cfg["lsp"]["install_strategy"] = "off"
+    cfg["lsp"]["package_manager"] = "npm"
     cfg["plugins"]["disabled"] = ["something-else"]
     save_config(cfg)
 
     on_disk = _user_file(home)
-    assert on_disk["lsp"]["install_strategy"] == "auto"
+    assert on_disk["lsp"]["package_manager"] == "pnpm"
     assert "disabled" not in (on_disk.get("plugins") or {})
     err = capsys.readouterr().err
     assert "2 managed setting(s) were not saved" in err
-    assert "lsp.install_strategy" in err and "plugins.disabled" in err
+    assert "lsp.package_manager" in err and "plugins.disabled" in err
 
 
 def test_the_overlay_still_wins_after_the_save(homes):
@@ -124,7 +124,7 @@ def test_the_overlay_still_wins_after_the_save(homes):
     save_config(load_config())
     reset()
     cfg = load_config()
-    assert cfg["lsp"]["install_strategy"] == "manual"
+    assert cfg["lsp"]["package_manager"] == "yarn"
     assert cfg["agent"]["disabled_toolsets"] == ["tts", "computer_use"]
 
 
@@ -141,6 +141,6 @@ def test_without_a_managed_scope_saves_are_unchanged(tmp_path, monkeypatch):
     cfgmod._RAW_CONFIG_CACHE.clear()
     managed_scope.invalidate_managed_cache()
     cfg = cfgmod.load_config()
-    cfg["lsp"]["install_strategy"] = "manual"
+    cfg["lsp"]["package_manager"] = "yarn"
     cfgmod.save_config(cfg)
-    assert _user_file(home)["lsp"]["install_strategy"] == "manual"
+    assert _user_file(home)["lsp"]["package_manager"] == "yarn"

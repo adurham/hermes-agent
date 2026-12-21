@@ -74,7 +74,12 @@ REGRESS_KEEP_DAYS = 14.0
 
 # path -> resolver name. A conflict in a listed path is Tier 1: the land path
 # resolves it deterministically. Any other conflict makes the run Tier 2 (handoff).
-RESOLVERS: dict[str, str] = {"FORK.md": "fork_log"}
+# Paths with a deterministic conflict resolver. ``union_lines`` keeps every distinct line of both sides
+# (ours first): the state.db allowlist is a list of exceptions each side adds to, never edits.
+RESOLVERS: dict[str, str] = {
+    "FORK.md": "fork_log",
+    "scripts/ci/state_db_access_allowlist.tsv": "union_lines",
+}
 
 # Incoming upstream changes touching these paths always go to a human, even when
 # the merge itself is clean: they are the fork's own gate and tooling, which upstream never
@@ -187,8 +192,31 @@ def resolve_fork_log(text: str) -> str:
         text = text[: m.start()] + prefix + body + text[m.end() :]
 
 
+def resolve_union_lines(text: str) -> str:
+    """Resolve conflict hunks of a line-list file by keeping each distinct line, ours before theirs."""
+    hunk = re.compile(r"<<<<<<< [^\n]*\n(.*?)=======\n(.*?)>>>>>>> [^\n]*\n", re.DOTALL)
+    while True:
+        m = hunk.search(text)
+        if not m:
+            return text
+        seen: set[str] = set()
+        kept: list[str] = []
+        for line in (m.group(1) + m.group(2)).splitlines(keepends=True):
+            key = line.rstrip("\r\n")
+            if key in seen:
+                continue
+            seen.add(key)
+            kept.append(line if line.endswith("\n") else line + "\n")
+        text = text[: m.start()] + "".join(kept) + text[m.end() :]
+
+
 def resolve_conflict(repo: Path, path: str) -> bool:
     name = RESOLVERS.get(path)
+    if name == "union_lines":
+        file = repo / path
+        resolved = resolve_union_lines(file.read_text(encoding="utf-8-sig"))
+        file.write_text(resolved, encoding="utf-8")
+        return "<<<<<<<" not in resolved
     if name == "fork_log":
         file = repo / path
         raw = file.read_text(encoding="utf-8-sig")
@@ -1014,6 +1042,11 @@ class Sync:
                     self.disarm("Foreman canary failed")
                 return "gate-failed"
             failures.pop(triple, None)
+            for line in out.splitlines():
+                if line.startswith("gate-notice:"):
+                    self.log(line)
+                    self.notify(f"gate-notice:{tag}", head[:12], f"upstream-sync: {tag}: {line[len('gate-notice:'):].strip()}",
+                                repeat_hours=REALERT_HOURS)
             proc = self._push_commit(head, target_ref)
             if proc.returncode == 0:
                 remote = git(self.repo, "ls-remote", "origin", target_ref, timeout=120).stdout.split()

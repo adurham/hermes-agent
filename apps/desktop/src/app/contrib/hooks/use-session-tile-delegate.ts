@@ -543,6 +543,7 @@ export function useSessionTileDelegate({
           }
         )
       },
+      // health: allow CC -- v1.0.8 merge: upstream grew this callback by one branch; the fork adds none in that release
       resumeTile: async (storedSessionId, options) => {
         // A retained tile can still own its runtime after the primary view drops
         // its reverse lookup. Reconnect invalidates both bindings.

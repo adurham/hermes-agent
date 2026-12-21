@@ -72,6 +72,34 @@ what is still not true.
   test files remains uncovered; the per-install-key cost is ~750 MB Python + ~1 GB
   `node_modules`, so only two candidates are kept and a fresh base still needs its own check.
 
+### 2026-12-21 — the gate retries pinned contract tests with upstream's own updates; v1.0.8 pre-merge bridge
+
+- **Symptom**: v1.0.8 (patch, soak satisfied) could not land: the resolver refused a clean resolution over three
+  health findings in files it may not edit, and the real-merge gate rehearsal failed on four content gaps.
+- **Cause**: (1) the judge pins `tests/` to the base, so four authority contract test files that upstream changed
+  together with its API (delegation ledger, prune, mutation commands, subagent ledger; the in-memory reference
+  backend gained verbs) failed against the new source; (2) v1.0.8 moved `lsp.install_strategy`'s default to
+  `manual` and migrates a stored `auto` once, which broke three fork-owned managed-scope tests that used that
+  leaf as their example; (3) upstream's accumulated growth (CC 22->23 and 23->24, a 2051->2059-line file) tripped the
+  ratchet that caps units at the fork's value; (4) a NEW upstream guard rule (`state-db-sql`) rejects the fork-only
+  `agent/account_usage_google.py`; (5) the resolver ran the gate itself and withheld its output.
+- **Fix**: `contract_overlay.py` + a gate retry: when the pinned contract run fails, rerun once with upstream's copy of
+  every `tests/` file the fork never modified since the merge base (changed, added or deleted by the release);
+  tests the fork modified or added stay pinned, and a passing retry is logged and notified as a `gate-notice`. The
+  managed-scope tests use `lsp.package_manager` instead (no migration). Three `# health: allow` comments carry the
+  upstream growth, as for v1.0.3 and v1.0.6. `scripts/ci/state_db_access_allowlist.tsv` lists the fork's usage-pill reader
+  and merges by a `union_lines` resolver so the release's own entries survive. The resolver prompt now forbids
+  running the gate or refusing for anything outside the conflict markers.
+- **Evidence**: a full gate rehearsal on the real v1.0.8 merge (resolver output re-keyed to the new base) passes the
+  pinned contract retry, every pre-push guard including health, oxlint and desktop typecheck, the static F821 check and
+  the candidate guards; the Foreman scan is clean. Unit tests cover the overlay planner, the worktree edit and
+  the union resolver.
+- **Still not true**: the retry is still a per-release trust in upstream's tests for fork-unmodified files. Not
+  automated yet: per-metric credit for upstream growth in the ratchet (this release took the three comments), a
+  grandfathering of new upstream guard rules for files the merge did not touch, and reuse of a resolution when the
+  base moves without touching its files. A fork-modified test that depends on an upstream-changed helper still
+  needs a bridge.
+
 ### 2026-12-20 — `kanban reclassify-silent-bursts --limit` no longer reads the dispatcher in the parser
 
 - **Symptom**: the full-suite regression check of upstream v1.0.7 against fork main reported 190
