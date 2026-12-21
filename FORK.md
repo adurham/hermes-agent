@@ -19,6 +19,33 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-21 — the Mac canary deployer verifies a remote-mode Mac's own gateway, not ports 9120/9119
+
+- **Symptom**: `upstream_sync_deploy.py --mode mac` rejected `v1.0.6-promoted` on 2026-12-17 with
+  `health: port 9120 health did not match fe7c5e5382d0: Connection refused`, rolled the checkout
+  back and marked the SHA rejected; the MacBook's live checkout stayed on `fe7c5e5382d` while the
+  workstation moved on, and any later promoted tag with Hermes.app open would hit the same reject.
+- **Cause**: the MacBook's Hermes.app is a remote-mode client of the workstation backend
+  (`connection.json` has `mode: remote`), so no local `hermes-desktop-serve` listens on 9119 and
+  the local launchd gateway has no `webapp:` section, so it serves `/api/health` on an ephemeral
+  loopback port (e.g. 127.0.0.1:49224) rather than 9120. `check_health` still required both fixed
+  ports whenever Hermes.app was running.
+- **Fix**: `mac_expected_local_ports()` returns `[]` for a remote-mode client without a webapp
+  (local mode and an unreadable config keep 9120/9119); `check_health` then probes the running
+  launchd gateway on the port its pid actually listens on (lsof), requiring `ok`, `commit ==
+  target`, a new pid after an update and the same pid across a settle re-check. A health failure
+  whose pre-update probe never answered rolls back and alerts `COULD NOT VERIFY` for up to three
+  attempts instead of rejecting the SHA. A green deploy with Hermes.app open records
+  `bundle_pending`; the next idle tick after the app quits re-runs `hermes update` to install the
+  rebuilt bundle and checks the installed app stamp.
+- **Evidence**: `tests/scripts/test_upstream_sync_deploy.py` (remote mode never expects
+  9120/9119; ephemeral-port gateway health; unverified rollback; app-open deploy via the gateway
+  probe; bundle pending then refreshed after quit); `scripts/pre_push.py --files` and
+  `scripts/check --only health` clean.
+- **Still not true**: the installed copies on both machines (`~/.local/bin/upstream_sync_deploy.py`)
+  must be replaced from this commit; a Mac whose gateway is already dead before an update is
+  retried three times rather than diagnosed further.
+
 ### 2026-12-21 — the Desktop update hand-off skips a `flock` that cannot lock
 
 - **Symptom**: every in-app Update on the MacBook aborted with "The updater couldn't start, so

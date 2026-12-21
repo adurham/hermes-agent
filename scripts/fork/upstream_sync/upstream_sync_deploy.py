@@ -28,6 +28,12 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 PROMOTED_RE = re.compile(r"^v[0-9][0-9A-Za-z.+_-]*-promoted$")
 SYNC_JOB_ID = "bea0e411b4b0"
 OWNER_PUB_NAMES = ("hermes_owner_signing.pub", "id_ed25519_amdworkstation_signing.pub")
+MAX_UNVERIFIED_ATTEMPTS = 3
+HEALTH_SETTLE_SECONDS = 30.0
+HEALTH_WAIT_SECONDS = 60.0
+MAC_APP_EXE = "/Applications/Hermes.app/Contents/MacOS/Hermes"
+MAC_APP_STAMP = "/Applications/Hermes.app/Contents/Resources/install-stamp.json"
+MAC_CONNECTION_JSON = "Library/Application Support/Hermes/connection.json"
 
 
 def now() -> str:
@@ -59,6 +65,7 @@ class Deployer:
         self.env["PATH"] = ":".join([str(home / ".local" / "bin"), str(home / ".hermes" / "bin"),
                                      *tool_bins, self.env.get("PATH", "/usr/bin:/bin")])
         self.env["GIT_TERMINAL_PROMPT"] = "0"
+        self._pre_probe: dict = {}  # local gateway /api/health read just before an update runs
 
     def log(self, message: str) -> None:
         line = f"{now()} [{self.args.mode}] {message}\n"
@@ -143,11 +150,13 @@ class Deployer:
         return True, ""
 
     def check_health(self, target: str) -> tuple[bool, str]:
-        ports = [9120, 9119]
+        ports = [9120, 9119] if self.args.mode != "mac" else self.mac_expected_local_ports()
+        if self.args.mode == "mac" and not ports:
+            return self.mac_gateway_health(target)
         checked = 0
         app_running = True
         if self.args.mode == "mac":
-            app_running = self.run_cmd(["pgrep", "-f", "/Applications/Hermes.app/Contents/MacOS/Hermes"], timeout=10).returncode == 0
+            app_running = self.mac_app_running()
         for port in ports:
             if self.args.mode == "mac" and not app_running:
                 try:
@@ -179,6 +188,113 @@ class Deployer:
         if checked == 0 and self.args.mode == "mac":
             return True, ""
         return True, ""
+
+    # -- macOS: remote-mode client vs local backend ------------------------
+    def mac_app_running(self) -> bool:
+        return self.run_cmd(["pgrep", "-f", MAC_APP_EXE], timeout=10).returncode == 0
+
+    def mac_connection_mode(self) -> str:
+        """The Hermes.app connection mode; "remote" means it is a client of another backend."""
+        try:
+            data = json.loads((self.home / MAC_CONNECTION_JSON).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return ""
+        return str(data.get("mode") or "").strip().lower() if isinstance(data, dict) else ""
+
+    def mac_webapp_enabled(self) -> bool:
+        try:
+            text = (self.home / ".hermes" / "config.yaml").read_text(encoding="utf-8-sig")
+        except OSError:
+            return False
+        in_webapp = False
+        for raw in text.splitlines():
+            if raw[:1] and not raw[:1].isspace() and not raw.startswith("#"):
+                in_webapp = raw.split(":", 1)[0].strip() == "webapp"
+                continue
+            if in_webapp and raw.strip().startswith("enabled:"):
+                return raw.split(":", 1)[1].strip().strip("\"'").lower() == "true"
+        return False
+
+    def mac_expected_local_ports(self) -> list[int]:
+        """Local HTTP health ports a Mac install should serve; [] for a remote-mode client.
+
+        A remote-mode Hermes.app runs no hermes-desktop-serve and the local gateway serves no
+        webapp, so 9120/9119 are never expected there — probing them rejected a good promoted
+        release (v1.0.6-promoted, 2026-12-17) while the app was open.
+        """
+        if self.mac_connection_mode() == "remote" and not self.mac_webapp_enabled():
+            return []
+        return [9120, 9119]
+
+    def mac_gateway_probe(self) -> dict:
+        """``/api/health`` of the running local launchd gateway on the port it actually bound."""
+        try:
+            state = json.loads((self.home / ".hermes" / "gateway_state.json").read_text(encoding="utf-8-sig"))
+            pid = int(state.get("pid") or 0)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}
+        if pid <= 0:
+            return {}
+        lsof = self.run_cmd(["lsof", "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"], timeout=15)
+        port = 0
+        for line in lsof.stdout.splitlines():
+            if line.startswith("n") and ":" in line:
+                try:
+                    port = int(line.rsplit(":", 1)[1])
+                except ValueError:
+                    port = 0
+                break
+        if not port:
+            return {}
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except (OSError, ValueError):
+            return {"pid": pid, "port": port, "ok": False, "commit": ""}
+        return {"pid": pid, "port": port, "ok": bool(data.get("ok")), "commit": str(data.get("commit") or "")}
+
+    def mac_gateway_health(self, target: str) -> tuple[bool, str]:
+        """Remote-mode Mac: the local gateway (fresh pid after an update) must serve ``target``.
+
+        Polls for the restarted gateway's state (a fresh process takes seconds to bind and write
+        gateway_state.json), then probes twice with the same pid so a gateway that starts and
+        then dies cannot pass.
+        """
+        old_pid = int(self._pre_probe.get("pid") or 0)
+        wait = float(getattr(self.args, "health_wait_seconds", HEALTH_WAIT_SECONDS))
+        deadline = time.time() + wait
+        probe = self.mac_gateway_probe()
+        while not probe and time.time() < deadline:
+            time.sleep(2)
+            probe = self.mac_gateway_probe()
+        if not probe:
+            return False, f"no local gateway listener to verify {target[:12]}"
+        if old_pid and probe.get("pid") == old_pid:
+            return False, f"gateway pid {old_pid} did not change after the update to {target[:12]}"
+        if not probe.get("ok") or probe.get("commit") != target:
+            return False, (f"gateway pid {probe.get('pid')} port {probe.get('port')} reports "
+                           f"ok={probe.get('ok')} commit={str(probe.get('commit'))[:12]}, not {target[:12]}")
+        settle = float(getattr(self.args, "health_settle_seconds", HEALTH_SETTLE_SECONDS))
+        if settle > 0:
+            time.sleep(settle)
+            again = self.mac_gateway_probe()
+            if again.get("pid") != probe.get("pid") or not again.get("ok") or again.get("commit") != target:
+                return False, f"gateway pid {probe.get('pid')} changed or stopped answering within {settle:g}s"
+        return True, ""
+
+    def mac_bundle_stamp(self) -> str:
+        try:
+            data = json.loads(Path(MAC_APP_STAMP).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return ""
+        return str(data.get("commit") or "") if isinstance(data, dict) else ""
+
+    def _port_answers(self, port: int) -> bool:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=3) as resp:
+                return bool(json.loads(resp.read().decode("utf-8")).get("ok"))
+        except (OSError, ValueError):
+            return False
 
     def check_version(self, target: str) -> tuple[bool, str]:
         proc = self.run_cmd([self.hermes, "--version"], timeout=60)
@@ -297,11 +413,9 @@ class Deployer:
             self.log(f"HEAD already at {target[:12]}; verifying instead of re-running update")
             failures = self.run_checks(target)
             if not failures:
-                state["last_success"] = {"tag": tag, "sha": target, "requested_sha": requested_sha,
-                                        "old_sha": old_sha, "at": now()}
-                self.save_state(state)
-                self.log(f"verified {tag} {target[:12]} already deployed (no update needed)")
-                self.notify(f"upstream-sync DEPLOYED on {self.args.mode}: {tag} {target[:11]} (already at target)")
+                pending = self.record_success(tag, requested_sha, target, old_sha, state, already=True)
+                self.log(f"verified {tag} {target[:12]} already deployed"
+                         f"{' (Hermes.app bundle refresh pending)' if pending else ' (no update needed)'}")
                 return 0
             self.log(f"HEAD already at {target[:12]} but checks failed ({failures[0]}); running update")
         snapdir = self.state_dir / "deploy_snapshots" / f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{old_sha[:12]}"
@@ -314,8 +428,9 @@ class Deployer:
         if self.args.dry_run:
             print(f"DRY-RUN would deploy {tag} {target}")
             return 0
+        self._pre_probe = self.mac_gateway_probe() if self.args.mode == "mac" else {}
         upd = self.run_cmd([self.hermes, "update", "--yes", "--no-backup", "--branch", "main", "--channel", "main"],
-                       timeout=1800, cwd=self.repo)
+                           timeout=1800, cwd=self.repo)
         if upd.returncode != 0:
             tail = (upd.stderr or upd.stdout).strip()[-400:]
             self.rollback(old_sha, old_branch, quick, "hermes update failed")
@@ -331,11 +446,77 @@ class Deployer:
         failures = self.run_checks(head)
         if failures:
             self.rollback(old_sha, old_branch, quick, failures[0])
-            return self.reject(requested_sha, tag, failures[0], state)
-        state["last_success"] = {"tag": tag, "sha": head, "requested_sha": requested_sha, "old_sha": old_sha, "at": now()}
+            return self.check_failed(requested_sha, tag, failures, state)
+        pending = self.record_success(tag, requested_sha, head, old_sha, state)
+        self.log(f"deployed {tag} {head[:12]} (was {old_sha[:12]}){' (bundle pending)' if pending else ''}")
+        return 0
+
+    def check_failed(self, requested_sha: str, tag: str, failures: list[str], state: dict) -> int:
+        """Attribute a post-update failure: a health probe that never answered before the update
+        says nothing about the release, so retry that case instead of rejecting the SHA."""
+        only_health = all(item.startswith("health:") for item in failures)
+        if self.args.mode == "mac" and only_health and not self._pre_probe.get("ok"):
+            return self.unverified(requested_sha, tag, failures[0], state)
+        return self.reject(requested_sha, tag, failures[0], state)
+
+    def unverified(self, requested_sha: str, tag: str, reason: str, state: dict) -> int:
+        counts = state.setdefault("unverified", {})
+        counts[requested_sha] = int(counts.get(requested_sha, 0)) + 1
+        if counts[requested_sha] >= MAX_UNVERIFIED_ATTEMPTS:
+            return self.reject(requested_sha, tag,
+                               f"could not verify after {counts[requested_sha]} attempts: {reason}", state)
         self.save_state(state)
-        self.log(f"deployed {tag} {head[:12]} (was {old_sha[:12]})")
-        self.notify(f"upstream-sync DEPLOYED on {self.args.mode}: {tag} {head[:11]} (was {old_sha[:11]})")
+        self.log(f"rolled back {requested_sha[:12]} unverified "
+                 f"({counts[requested_sha]}/{MAX_UNVERIFIED_ATTEMPTS}): {reason}")
+        self.notify(f"upstream-sync COULD NOT VERIFY on {self.args.mode}: {tag} {requested_sha[:11]} — "
+                    f"rolled back, attempt {counts[requested_sha]}/{MAX_UNVERIFIED_ATTEMPTS}: {reason}")
+        return 0
+
+    def record_success(self, tag: str, requested_sha: str, head: str, old_sha: str, state: dict,
+                       *, already: bool = False) -> bool:
+        """Record last_success; on a Mac whose app is open leave the bundle refresh pending."""
+        state["last_success"] = {"tag": tag, "sha": head, "requested_sha": requested_sha,
+                                 "old_sha": old_sha, "at": now()}
+        state.get("unverified", {}).pop(requested_sha, None)
+        if self.args.mode == "mac" and self.mac_app_running() and self.mac_bundle_stamp() != head:
+            state["bundle_pending"] = {"sha": head, "tag": tag, "at": now()}
+            self.save_state(state)
+            self.log(f"Hermes.app is running; bundle refresh pending for {head[:12]}")
+            self.notify(f"upstream-sync DEPLOYED on mac: {tag} {head[:11]} (checkout + gateway) — Hermes.app "
+                        f"still on {self.mac_bundle_stamp()[:11] or 'unknown'} until you quit it")
+            return True
+        state.pop("bundle_pending", None)
+        self.save_state(state)
+        if already:
+            self.notify(f"upstream-sync DEPLOYED on {self.args.mode}: {tag} {head[:11]} (already at target)")
+        else:
+            self.notify(f"upstream-sync DEPLOYED on {self.args.mode}: {tag} {head[:11]} (was {old_sha[:11]})")
+        return False
+
+    def refresh_bundle(self, state: dict) -> int:
+        """Hermes.app was open when the release deployed; finish the bundle now that it quit."""
+        pending = state.get("bundle_pending") or {}
+        tag = str(pending.get("tag") or "")
+        want = str(pending.get("sha") or "")
+        self.log(f"refreshing Hermes.app bundle for {tag or want[:12]}")
+        upd = self.run_cmd([self.hermes, "update", "--yes", "--no-backup", "--branch", "main", "--channel", "main"],
+                           timeout=1800, cwd=self.repo)
+        head = self.git("rev-parse", "HEAD").stdout.strip()
+        if upd.returncode != 0:
+            failures = [f"hermes update rc={upd.returncode}: {(upd.stderr or upd.stdout).strip()[-200:]}"]
+        else:
+            failures = self.run_checks(head)
+            if not failures and self.mac_bundle_stamp() != head:
+                failures = [f"Hermes.app still on {self.mac_bundle_stamp()[:11] or 'unknown'} after update to {head[:11]}"]
+        if failures:
+            self.log(f"bundle refresh failed: {failures[0]}")
+            self.notify(f"upstream-sync MAC BUNDLE REFRESH FAILED on mac: {tag} {want[:11]} — {failures[0]}")
+            return 0
+        state.pop("bundle_pending", None)
+        state["last_success"] = {"tag": tag, "sha": head, "requested_sha": want, "old_sha": want, "at": now()}
+        self.save_state(state)
+        self.log(f"refreshed Hermes.app bundle to {head[:12]} ({tag})")
+        self.notify(f"upstream-sync DEPLOYED on mac: {tag} {head[:11]} (Hermes.app refreshed)")
         return 0
 
     def deploy_workstation(self) -> int:
@@ -390,11 +571,17 @@ class Deployer:
     def deploy_mac(self) -> int:
         if not self.mac_idle():
             return 0
+        state = self.load_state()
+        if (state.get("bundle_pending") or {}) and not self.mac_app_running():
+            return self.refresh_bundle(state)
         tag, sha = self.newest_promoted()
         if not tag or not sha:
             return 0
-        state = self.load_state()
         if (state.get("last_success") or {}).get("sha") == sha or sha in (state.get("rejected") or {}):
+            return 0
+        ports = self.mac_expected_local_ports()
+        if ports and self.mac_app_running() and not any(self._port_answers(port) for port in ports):
+            self.log("Hermes.app is running with no local backend answering; waiting for it to quit")
             return 0
         allowed, tmp = self.make_allowed()
         if allowed is None:
@@ -447,6 +634,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--skip-agent-turn", action="store_true")
+    ap.add_argument("--health-settle-seconds", type=float, default=HEALTH_SETTLE_SECONDS,
+                    help="mac remote-mode health probe: seconds between the two gateway checks")
+    ap.add_argument("--health-wait-seconds", type=float, default=HEALTH_WAIT_SECONDS,
+                    help="mac remote-mode health probe: max seconds to wait for the restarted gateway")
     return ap.parse_args(argv)
 
 
