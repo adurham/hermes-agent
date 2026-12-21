@@ -667,6 +667,13 @@ class Sync:
             args += ["--setenv", k, v]
         return args + ["--", *argv]
 
+    def _announce_gate_notices(self, tag: str, head: str, out: str) -> None:
+        """Log and notify the gate's ``gate-notice:`` lines (a pass that needed a fallback, e.g. upstream's tests)."""
+        for line in (ln for ln in out.splitlines() if ln.startswith("gate-notice:")):
+            self.log(line)
+            self.notify(f"gate-notice:{tag}", head[:12], f"upstream-sync: {tag}: {line[len('gate-notice:'):].strip()}",
+                        repeat_hours=REALERT_HOURS)
+
     def run_gate(self, gate_cmd: str, env: dict[str, str], timeout: int) -> tuple[int, str, str, bool]:
         """Run the gate in its own process group (optionally under bwrap) so a timeout kills everything."""
         argv = shlex.split(gate_cmd)
@@ -1042,11 +1049,7 @@ class Sync:
                     self.disarm("Foreman canary failed")
                 return "gate-failed"
             failures.pop(triple, None)
-            for line in out.splitlines():
-                if line.startswith("gate-notice:"):
-                    self.log(line)
-                    self.notify(f"gate-notice:{tag}", head[:12], f"upstream-sync: {tag}: {line[len('gate-notice:'):].strip()}",
-                                repeat_hours=REALERT_HOURS)
+            self._announce_gate_notices(tag, head, out)
             proc = self._push_commit(head, target_ref)
             if proc.returncode == 0:
                 remote = git(self.repo, "ls-remote", "origin", target_ref, timeout=120).stdout.split()

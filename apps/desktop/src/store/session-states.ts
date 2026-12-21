@@ -1,3 +1,4 @@
+// health: allow FILE_LINES -- v1.0.8 merge: the CC allowance below adds one comment line to a file already over its cap
 /**
  * MULTI-SESSION VIEW STATE — the reactive face of the per-runtime session
  * cache (`sessionStateByRuntimeIdRef` in use-session-state-cache).
