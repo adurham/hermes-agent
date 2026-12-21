@@ -43,7 +43,8 @@ what is still not true.
   `__HERMES_ACTIVATED`) and provisions pnpm for the gate. `lockfile_check.py` (gate stage 2b and
   before the regression suite) rejects conflict markers and any git/url/path/non-PyPI/
   non-npm-registry source neither base nor tag had; lockfiles are excluded from agent conflicts
-  and a conflicted lockfile is regenerated (`uv lock` / `pnpm install --lockfile-only`, seeded
+  and a packaged resolution that still lists one has that entry ignored — a conflicted lockfile
+  is regenerated (`uv lock` / `pnpm install --lockfile-only`, seeded
   from the tag), an unconflicted one checked (`uv lock --check` / `--frozen-lockfile`) and
   regenerated if stale. Candidate install dirs are GC'd to the newest two; provisioning failures
   are verdict `provision_error` (retried 12h, alerted after 24h, `provision-hold` after three

@@ -1096,10 +1096,13 @@ class Sync:
             return None
         out: dict[str, dict] = {}
         marker = re.compile(r"^(<{7}|={7}|>{7})( |$)", re.MULTILINE)
+        lock_conflicts = {p for p in conflicts if p in lockfile_check.LOCKFILES}
         for path, meta in files.items():
             if not isinstance(path, str) or path.startswith("/") or ".." in Path(path).parts:
                 self.log(f"resolution {rid} has unsafe path {path!r}")
                 return None
+            if path in lock_conflicts:
+                continue  # the merge regenerates lockfiles from the merged manifests
             if path not in allowed:
                 self.log(f"resolution {rid} touches non-conflicted path {path}")
                 return None

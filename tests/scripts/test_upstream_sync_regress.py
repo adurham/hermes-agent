@@ -583,6 +583,25 @@ def test_agent_conflicts_never_include_lockfiles() -> None:
     assert drv.Sync._agent_conflicts(["pnpm-lock.yaml", "uv.lock"]) == []
 
 
+def test_a_packaged_resolution_may_include_a_lockfile_and_it_is_ignored(tmp_path: Path) -> None:
+    sync = _sync(tmp_path)
+    sha, base, tag = "a" * 40, "b" * 40, "v1.0.8"
+    conflicts = ["pnpm-lock.yaml", "apps/a.ts"]
+    rdir = sync.state_dir / "resolutions" / sync._resolution_id(tag, sha, base)
+    (rdir / "files" / "apps").mkdir(parents=True)
+    (rdir / "files" / "apps" / "a.ts").write_text("resolved\n", encoding="utf-8")
+    (rdir / "files" / "pnpm-lock.yaml").write_text("lock hand edit\n", encoding="utf-8")
+    import hashlib
+    meta = {"tag": tag, "sha": sha, "base": base, "files": {
+        "apps/a.ts": {"action": "write", "sha256": hashlib.sha256(b"resolved\n").hexdigest()},
+        "pnpm-lock.yaml": {"action": "write", "sha256": hashlib.sha256(b"lock hand edit\n").hexdigest()},
+    }}
+    (rdir / "resolution.json").write_text(json.dumps(meta), encoding="utf-8")
+    loaded = sync._load_resolution(tag, sha, base, conflicts)
+    assert loaded is not None and set(loaded) == {"apps/a.ts"}
+    assert "lock hand edit" not in str(loaded)
+
+
 # -- dependency provisioning in the regression worker -------------------------------------------
 
 def _staging_with_deps(tmp_path: Path) -> tuple[Path, str, str]:
