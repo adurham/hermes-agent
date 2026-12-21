@@ -82,3 +82,27 @@ def test_the_override_flag_keeps_the_old_per_tag_behaviour(tmp_path: Path, monke
     sync = _sync(tmp_path, monkeypatch, {"v1.0.7": 500, "v1.0.8": 1})
     sync.args.min_age_hours = 0.0
     assert _wait(sync, "v1.0.8", 1) is None  # rehearsals and tests are not subject to the line rule
+
+
+def test_a_soak_that_ends_on_a_new_base_waits_for_the_resolver_instead_of_handing_off(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    sync = _sync(tmp_path, monkeypatch, {"v1.0.8": 80})
+    triggered: list[str] = []
+    monkeypatch.setattr(sync, "_trigger_resolver", triggered.append)
+    conflicts = ["agent/estop.py"]
+    record: dict = {}
+    assert sync._wait_for_resolution("v1.0.8", record, SHA, BASE, conflicts, []) is True
+    assert record["status"] == "resolving" and len(triggered) == 1
+    pending = sync.state_dir / "pending_resolution.json"
+    data = json.loads(pending.read_text(encoding="utf-8"))
+    # a resolver that blocked on this base, a human-only conflict, a sensitive diff and a late wait all hand off
+    data["status"], data["failed_at"] = "failed", drv.now()
+    pending.write_text(json.dumps(data), encoding="utf-8")
+    assert sync._wait_for_resolution("v1.0.8", {}, SHA, BASE, conflicts, []) is False
+    data.update({"status": "requested", "requested_at": _ago(drv.RESOLUTION_WAIT_HOURS + 1)})
+    pending.write_text(json.dumps(data), encoding="utf-8")
+    assert sync._wait_for_resolution("v1.0.8", {}, SHA, BASE, conflicts, []) is False
+    assert sync._wait_for_resolution("v1.0.8", {}, SHA, BASE, ["FORK.md"], []) is False  # mechanical only
+    assert sync._wait_for_resolution("v1.0.8", {}, SHA, BASE, conflicts, ["scripts/fork/gate.sh"]) is False

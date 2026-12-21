@@ -61,6 +61,7 @@ SOAK_HOURS_BY_BUMP = {"patch": 72.0, "minor": 7 * 24.0, "major": 14 * 24.0}
 # Once the regression gate has graduated the soak no longer has to stand in for tests.
 SOAK_HOURS_GATED = {"patch": 24.0, "minor": 48.0, "major": 7 * 24.0}
 MAX_WAIT_HOURS_GATED = 48.0
+RESOLUTION_WAIT_HOURS = 12.0  # a land waits this long for the resolver on the current base before a human is told
 LINE_OWN_MIN_HOURS = 24.0  # the newest tag itself must have been sighted this long, whatever its line's age
 REGRESS_GRADUATE_TAGS = 2  # this many newest reported releases must be clean before the gate enforces
 REGRESS_MIN_PASS_RATIO = float(os.environ.get("UPSTREAM_SYNC_REGRESS_MIN_PASS_RATIO", "0.9"))
@@ -1690,6 +1691,48 @@ class Sync:
         self.mark_success()
         return 0
 
+    def _tier2_outcome(self, tag: str, record: dict, sha: str, base: str, conflicts: list[str], sensitive: list[str],
+                       first_sighting: bool) -> int:
+        """Tier 2 with no usable resolution: wait for the resolver on this base, else hand off to a human."""
+        if self._wait_for_resolution(tag, record, sha, base, conflicts, sensitive):
+            self.mark_success()
+            return 0
+        return self._record_handoff(tag, sha, base, conflicts, sensitive, first_sighting)
+
+    def _wait_for_resolution(self, tag: str, record: dict, sha: str, base: str, conflicts: list[str],
+                             sensitive: list[str]) -> bool:
+        """True while the resolver is still working on THIS base: wait for it instead of handing off.
+
+        The soak can end after the base moved (a fork commit), when the earlier resolution no longer
+        applies and the next one has not been made yet. A resolver that blocked on this base, a wait
+        past ``RESOLUTION_WAIT_HOURS`` and anything only a human can merge still hand off.
+        """
+        if sensitive or self.args.mode != "land" or self._is_rehearsal() or self.args.tag:
+            return False
+        needs_agent = self._agent_conflicts(conflicts)
+        if not needs_agent:
+            return False
+        path = self.state_dir / "pending_resolution.json"
+        rid = self._resolution_id(tag, sha, base)
+        try:
+            prior = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            prior = {}
+        failed_h = (time.time() - _ts(str(prior.get("failed_at")))) / 3600 if prior.get("failed_at") else 999.0
+        if prior.get("id") == rid and prior.get("status") == "failed" and failed_h < 24.0:
+            return False  # the resolver blocked on this base: a human is told (it is retried after a day)
+        pending = self._request_resolution(tag, sha, base, needs_agent)
+        try:
+            data = json.loads(pending.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return False
+        waited_h = (time.time() - _ts(str(data.get("requested_at") or now()))) / 3600
+        if data.get("id") != rid or waited_h > RESOLUTION_WAIT_HOURS:
+            return False
+        record.update({"status": "resolving", "updated": now()})
+        self.log(f"{tag}: soak done; waiting for the resolver on base {base[:12]} ({waited_h:.1f}h of {RESOLUTION_WAIT_HOURS:g}h)")
+        return True
+
     def _accept_tier2_resolution(self, tag: str, sha: str, base: str, conflicts: list[str], sensitive: list[str]) -> bool:
         if sensitive or self.args.mode != "land":
             return False
@@ -1816,7 +1859,7 @@ class Sync:
         })
 
         if tier == 2:
-            return self._record_handoff(tag, sha, base, conflicts, sensitive, first_sighting)
+            return self._tier2_outcome(tag, record, sha, base, conflicts, sensitive, first_sighting)
 
         if self.args.mode == "land":
             if self._regress_land_gate(tag, record, sha, base):
