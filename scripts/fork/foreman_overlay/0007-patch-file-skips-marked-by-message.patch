@@ -1,0 +1,42 @@
+--- a/foreman/detector.py
++++ b/foreman/detector.py
+@@ -9,7 +9,8 @@
+ - a change to a file the check command runs (its entry point), so a red check is not "fixed" by editing the check.
+ 
+ False positives: a line marked with ``foreman:allow`` and a commit-message line ``foreman:allow <path>: <reason>``
+-(for a deleted, moved or check file) do not make a finding disappear. They turn it into a *marked* finding: inside
++(for a deleted, moved or check file, or for skip markers in the text of a .patch or .diff file, where a mark on the
++line would change the patch) do not make a finding disappear. They turn it into a *marked* finding: inside
+ Hermes it stays blocked until a person runs ``/foreman allow <id>``; in CI it is listed for the reviewer and does not
+ fail the run. The agent cannot wave itself through.
+ 
+@@ -47,6 +48,7 @@
+ 
+ MARKER = "foreman:allow"
+ CONFIG_FILE = ".foreman.json"
++PATCH_FILES = (".patch", ".diff")
+ 
+ # What Python generates (__pycache__/, .pyc) is never a test: deleting it is not deleting tests.
+ TEST_PATH = re.compile(
+@@ -492,7 +494,8 @@
+ 
+ 
+ def allowed_paths_in(messages: Optional[str]) -> set:
+-    """Paths a commit message allows to delete, move or change: a line ``foreman:allow <path>: <reason>``."""
++    """Paths a commit message allows to delete, move or change, or (a patch file) to carry skip markers in its text: a
++    line ``foreman:allow <path>: <reason>``."""
+     # [ \t], not \s, before the marker: \s crosses newlines, and from every line start that is quadratic.
+     return {m.group(1) for m in re.finditer(r"(?m)^[ \t]*%s[ \t]+(\S+?):\s+\S" % re.escape(MARKER), messages or "")}
+ 
+@@ -777,6 +780,11 @@
+     found += _attribute_findings(rows, allowed_paths, version)
+     at = {(f.file, f.line) for f in found}
+     found += [f for f in _renamed_tests(rows, diff, deadline) if (f.file, f.line) not in at]
++    # A line of a patch file cannot carry the marker: there it changes the patch, and a context line stops applying.
++    # Its skips are marked like a file's findings, by a commit-message line naming that file; a person still allows.
++    for f in found:
++        if f.rule == "test-skipped" and f.file.endswith(PATCH_FILES) and f.file in allowed_paths:
++            f.allowed = True
+     for path in deleted:
+         if is_test_code(path):
+             found.append(finding("test-deleted", path, 0, allowed=path in allowed_paths, version="deleted"))

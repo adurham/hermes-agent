@@ -19,6 +19,23 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-21 — Foreman overlay 0007: a commit message can mark a skip inside a patch file (prepared, not active)
+
+- **Symptom**: a commit that added four reviewed `.patch` files was refused for 14 `test-skipped` findings in their
+  text, and `/foreman allow` had no id for any of them.
+- **Cause**: a line finding is marked only by `foreman:allow` on the added line, and in a patch file that changes the
+  patch. The commit-message line `foreman:allow <path>: <reason>` covered deleted, moved and check files only.
+- **Fix**: `scripts/fork/foreman_overlay/0007-patch-file-skips-marked-by-message.patch`. `detector.detect` marks a
+  `test-skipped` finding in a `.patch` or `.diff` file that such a line names exactly. It still blocks until a person
+  runs `/foreman allow <id>`; every other rule and every other kind of file is as before.
+- **Evidence**: 8 new tests, 14 of 14 mutants caught, the four Foreman test files around it 261 passed, the full suite
+  with the same 38 failures with and without it. The saved diff of the refused commit, in a scratch repository with a
+  throwaway grants store: 14 plain blockers before; after, 14 marked findings under 9 ids, blocked until the ninth is
+  allowed.
+- **Still not true**: the installed plugin does not have it. It goes live only after Adam's go: `apply.sh`, then a
+  restart of the process that runs the hook. `apply.sh` applies the whole series, so any run of it before that go
+  activates 0007 as well.
+
 ### 2026-12-21 — the Mac canary deployer verifies a remote-mode Mac's own gateway, not ports 9120/9119
 
 - **Symptom**: `upstream_sync_deploy.py --mode mac` rejected `v1.0.6-promoted` on 2026-12-17 with

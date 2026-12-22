@@ -32,6 +32,45 @@ patch is reported as not applying) and leaves no `.orig` files.
 | `0004-push-of-several-branches.patch` | A push that publishes more than one branch is read branch by branch instead of asking a person: `--all`/`--branches`, two or more refspecs, a wildcard refspec, `:`/`push.default=matching`, and `remote.<name>.push` in the configuration or after `-c`. Below. |
 | `0005-multi-ref-release-exclusion.patch` | A branch in a multi-branch push with no remote-tracking tip is read from the base branch by `_multi_ref_report`'s bare `detector.scan_range` call, which skipped the verified upstream release exclusion: a push of `main` + a merged-release branch blocked on the release's own skip markers/fixtures/deletions (`git push origin main merge/v1.0.4`, v1.0.4 merge). It now verifies the release for that head (sharing the push's cached upstream listing) and passes `exclude` + the note, as the single-branch path does. Below. |
 | `0006-fd-redirection-is-not-a-refspec.patch` | `gate.tokenize` flushed a file-descriptor prefix as its own word before `<`/`>`, so `git push origin main merge/v1.0.4 2>&1` parsed `2` as an extra refspec and asked a person to approve `2`, which Foreman cannot resolve to a commit. Unquoted digits written against a redirection are now absorbed as its descriptor and no word is emitted; quoted or escaped digits stay words. Below. |
+| `0007-patch-file-skips-marked-by-message.patch` | **Prepared, not active: apply it only after Adam's go.** A `test-skipped` finding in the text of a `.patch` or `.diff` file could never be marked, so no person could allow it: the marker has to sit on the line, and there it changes the patch. A commit-message line `foreman:allow <path>: <reason>` that names the file now marks it. It then waits for `/foreman allow <id>` like any marked finding. Below. |
+
+## 0007
+
+**Not applied to the installed plugin (2026-12-21).** It loosens a guard that constrains the agent, so it goes live only
+after Adam's go. `apply.sh` applies the whole series: from this commit on, any run of it, for whatever reason,
+activates 0007 too.
+
+A line finding is marked (it waits for a person) only when `foreman:allow` sits on the added line itself. In a patch
+file that changes the patch, and a context line that carries it no longer applies. The commit-message line
+`foreman:allow <path>: <reason>` covered deleted, moved and check files only. So a commit that added four reviewed
+patches of the sunnypilot fork was refused for 14 skip markers in their text (upstream's own lines the patch passes by,
+marks one patch adds and a later one removes, one inherited test skipped in two test-only modes), and there was no id
+to allow.
+
+`detector.detect` now marks a finding when its rule is `test-skipped`, its path ends in `.patch` or `.diff`, and that
+exact path is named by such a line. Marked is all it is: the commit and the push stay blocked until a person runs
+`/foreman allow <id>`. Unchanged: every other rule (a secret in a patch still blocks) and every other kind of file (a
+line that can carry the marker still needs it).
+
+Measured on the saved diff of that commit, in a scratch repository with a throwaway grants store: 14 plain blockers and
+nothing to allow without 0007; with it 14 marked findings under 9 ids, blocked until the ninth is allowed.
+
+What a grant covers is as before: that line of that file above that next line, for 24 hours. The patch's content as a
+whole is not in the id, so equal lines in one patch share it (six of the 14 do).
+
+Not changed, and worth knowing:
+
+- `allowed_paths_in` accepts a line with no reason when more text follows it (its `\s+` crosses the newline). That was
+  so for deleted, moved and check files before.
+- `upstream_sync/foreman_scan.py` has no person to ask and counts a marked finding as passed, as it already did for the
+  file rules.
+
+Tests: `tests/0007-patch-file-skips-marked-by-message-tests.patch` applies on top of the 0004-0006 test patches. It adds
+`SkipsInPatchFiles` to `tests/test_detector.py` (7 tests) and one to `tests/test_gate.py` (blocked, listed, allowed,
+pushed under the same grant, blocked again for another skip in the same patch). 14 mutants of the change each fail at
+least one of them. With the series applied: `test_detector`, `test_gate`, `test_many_branches` and `test_sarif_gate` 261
+passed (253 before); the full suite fails the same 38 tests with and without 0007 (host adapters and four of the
+board's, in a clean environment on this workstation).
 
 ## 0006
 
