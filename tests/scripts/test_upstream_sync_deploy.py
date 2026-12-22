@@ -299,3 +299,31 @@ def test_bundle_pending_while_app_open_then_refreshed_when_it_quits(tmp_path: Pa
     assert any("Hermes.app refreshed" in note for note in fake.notes)
     updates = [cmd for cmd in fake.commands if len(cmd) > 1 and Path(cmd[0]).name == "hermes" and cmd[1] == "update"]
     assert updates, "the pending bundle refresh must run hermes update"
+
+
+def test_promoted_tag_already_deployed_before_tip_moved_is_a_quiet_noop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """v1.0.8-promoted landed at TAG_SHA; untagged commits then moved main to LATER. The next
+    30-minute tick must not re-verify and re-post \"already at target\" forever."""
+    later = "4" * 40
+    fake = FakeDeployer(tmp_path, monkeypatch, app_running=True, head=later, tip=later, update_to=later)
+    _wire_env(tmp_path, fake, monkeypatch, remote=True, stamp=later)
+    fake.promoted_sha = TAG_SHA
+    fake.check_version = lambda target: (True, "")  # type: ignore[method-assign]
+    fake.check_health = lambda target: (True, "")  # type: ignore[method-assign]
+
+    fake.deploy_mac()
+    state = json.loads((tmp_path / "state" / "deploy_state_mac.json").read_text(encoding="utf-8"))
+    assert state["last_success"]["sha"] == later
+    assert state["last_success"]["requested_sha"] == TAG_SHA
+    assert len(fake.notes) == 1 and "(already at target)" in fake.notes[0]
+
+    # Next tick: same promoted tag, tip still LATER. Must be silent and must not touch anything.
+    fake.deploy_mac()
+    assert fake.notes == [fake.notes[0]], fake.notes
+    updates = [cmd for cmd in fake.commands if len(cmd) > 1 and Path(cmd[0]).name == "hermes" and cmd[1] == "update"]
+    assert not updates
+
+    # The guard keys on the requested commit, not only on the deployed tip.
+    assert fake.already_handled({"last_success": {"sha": later, "requested_sha": TAG_SHA}}, TAG_SHA)
+    assert not fake.already_handled({"last_success": {"sha": later, "requested_sha": TAG_SHA}}, "5" * 40)
+    assert fake.already_handled({"rejected": {TAG_SHA: {"tag": "v1.0.8-promoted"}}}, TAG_SHA)

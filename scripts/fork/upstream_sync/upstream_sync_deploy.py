@@ -519,6 +519,19 @@ class Deployer:
         self.notify(f"upstream-sync DEPLOYED on mac: {tag} {head[:11]} (Hermes.app refreshed)")
         return 0
 
+    def already_handled(self, state: dict, sha: str) -> bool:
+        """True when this requested/promoted SHA was already deployed or rejected.
+
+        ``last_success.sha`` is the origin/main tip the deploy landed on; when untagged
+        commits are pushed after the land/promotion the tip differs from ``sha``, so keying
+        only on ``sha`` re-ran the deployer (and repeated the "already at target" Discord
+        post) on every tick.  ``requested_sha`` is the landed/promoted commit itself.
+        """
+        if sha in (state.get("rejected") or {}):
+            return True
+        last = state.get("last_success") or {}
+        return sha in (last.get("sha"), last.get("requested_sha"))
+
     def deploy_workstation(self) -> int:
         req_path = self.state_dir / "deploy_request.json"
         try:
@@ -531,7 +544,7 @@ class Deployer:
             self.log(f"bad deploy request: {req}")
             return 0
         state = self.load_state()
-        if (state.get("last_success") or {}).get("sha") == sha or sha in (state.get("rejected") or {}):
+        if self.already_handled(state, sha):
             return 0
         allowed, tmp = self.make_allowed()
         if allowed is None:
@@ -577,7 +590,7 @@ class Deployer:
         tag, sha = self.newest_promoted()
         if not tag or not sha:
             return 0
-        if (state.get("last_success") or {}).get("sha") == sha or sha in (state.get("rejected") or {}):
+        if self.already_handled(state, sha):
             return 0
         ports = self.mac_expected_local_ports()
         if ports and self.mac_app_running() and not any(self._port_answers(port) for port in ports):
