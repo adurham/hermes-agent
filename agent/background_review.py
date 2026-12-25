@@ -329,11 +329,73 @@ def load_background_review_settings() -> tuple[bool, dict[str, Any]]:
         return True, {}
 
 
+def _review_fallback_chain(task_cfg: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
+    """``auxiliary.background_review.fallback_chain`` as routes the review fork can walk.
+
+    Same entry shape as every other auxiliary task's chain: ``provider`` and ``model`` pick the
+    route; ``base_url`` / ``api_key`` / ``key_env`` are optional. Normalization is the shared
+    ``get_fallback_chain`` one (strips/dedupes and warns about malformed entries); an empty list
+    means the fork keeps its pre-existing single-route behaviour.
+    """
+    chain = _background_review_task_config(task_cfg).get("fallback_chain")
+    if not isinstance(chain, list) or not chain:
+        return []
+    try:
+        from hermes_cli.fallback_config import get_fallback_chain
+        return get_fallback_chain({"fallback_providers": chain})
+    except Exception:
+        logger.debug("Background review fallback_chain normalization failed", exc_info=True)
+        return []
+
+
+def _resolve_review_fallback_runtime(
+    agent: Any, task_cfg: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """First usable ``auxiliary.background_review.fallback_chain`` entry as a routed runtime.
+
+    Used only when the task's primary route cannot be resolved at all — the same point other
+    auxiliary tasks walk their configured chain, before falling back to the main agent model.
+    Never raises: a broken entry/config leaves the caller's existing parent fallback intact.
+    """
+    try:
+        chain = _review_fallback_chain(task_cfg)
+        if not chain:
+            return None
+        from hermes_cli.fallback_config import resolve_entry_api_key
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+        for index, entry in enumerate(chain):
+            provider = str(entry.get("provider") or "").strip()
+            model = str(entry.get("model") or "").strip()
+            try:
+                rp = resolve_runtime_provider(
+                    requested=provider, target_model=model,
+                    explicit_api_key=resolve_entry_api_key(entry),
+                    explicit_base_url=str(entry.get("base_url") or "").strip() or None,
+                )
+            except Exception as exc:
+                logger.debug("Background review fallback entry %s/%s could not be resolved: %s",
+                             provider, model, exc, exc_info=True)
+                continue
+            return {
+                "provider": rp.get("provider") or provider, "model": rp.get("model") or model,
+                **{key: rp.get(key) for key in ("api_key", "base_url", "api_mode", "credential_pool", "command")},
+                "request_overrides": dict(rp.get("request_overrides") or {}),
+                "args": list(rp.get("args") or []), "routed": True,
+                # Which chain entry became the primary, so the fork walks only the entries after it.
+                "_review_fallback_index": index,
+            }
+        return None
+    except Exception:
+        logger.debug("Background review fallback route resolution failed", exc_info=True)
+        return None
+
+
 def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Resolve provider/model/credentials for the review fork. Default (auto / unset / same as
     parent): the parent's live runtime with ``routed=False`` (codex_app_server -> codex_responses
     downgrade applied). When ``auxiliary.background_review.{provider,model}`` names a different
-    concrete model, resolve that runtime and set ``routed=True``."""
+    concrete model, resolve that runtime and set ``routed=True``. A task route that cannot be
+    resolved falls to the configured ``fallback_chain`` before the parent's runtime."""
     parent_runtime = agent._current_main_runtime()
     parent_api_mode = parent_runtime.get("api_mode") or None
     parent = {
@@ -366,6 +428,14 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
             "args": list(rp.get("args") or []), "routed": True,
         }
     except Exception as e:
+        if (fallback_rt := _resolve_review_fallback_runtime(agent, task_cfg)) is not None:
+            logger.warning(
+                "auxiliary.background_review.provider=%r (model %r) could not be resolved: %s — "
+                "using its configured fallback_chain route %s/%s instead.",
+                task_provider, task_model, str(e).splitlines()[0] if str(e) else "",
+                fallback_rt.get("provider"), fallback_rt.get("model"),
+            )
+            return fallback_rt
         _warn_review_routing_fallback(agent, task_provider, task_model, e)
         return parent
 
@@ -1025,12 +1095,15 @@ def _routed_reasoning_config(task_cfg: Optional[dict[str, Any]]) -> Optional[dic
 
 
 def _fork_init_kwargs(agent: Any, rt: dict[str, Any], routed: bool, max_iterations: int,
-                      task_cfg: Optional[dict[str, Any]] = None, voice: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+                      task_cfg: Optional[dict[str, Any]] = None, voice: Optional[dict[str, Any]] = None,
+                      fallback_chain: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
     """AIAgent constructor kwargs for the review fork. skip_memory=True: an external memory plugin
     scoped to the parent's session_id would leak the harness prompt into the user's real memory
     namespace; built-in MEMORY.md/USER.md state is re-bound by the caller. Toolsets match the
     parent so ``tools[]`` is byte-identical (Anthropic's cache key includes it); the runtime
-    whitelist restricts dispatch."""
+    whitelist restricts dispatch. A configured ``fallback_chain`` becomes the fork's main-agent
+    fallback chain: the loop switches route in place on a provider failure, so a review that
+    already wrote memory/skills continues on the backup instead of being replayed."""
     kwargs: dict[str, Any] = {
         "model": rt.get("model") or agent.model, "max_iterations": max_iterations, "quiet_mode": True,
         "platform": agent.platform, "provider": rt.get("provider") or agent.provider,
@@ -1040,6 +1113,10 @@ def _fork_init_kwargs(agent: Any, rt: dict[str, Any], routed: bool, max_iteratio
         "enabled_toolsets": getattr(agent, "enabled_toolsets", None),
         "disabled_toolsets": getattr(agent, "disabled_toolsets", None), "skip_memory": True,
     }
+    if fallback_chain is None:
+        fallback_chain = _review_fallback_chain(task_cfg)
+    if fallback_chain:
+        kwargs["fallback_model"] = copy.deepcopy(fallback_chain)
     if isinstance(rt.get("max_tokens"), int):
         kwargs["max_tokens"] = rt["max_tokens"]
     if isinstance(rt.get("command"), str) and rt["command"]:
@@ -1067,6 +1144,30 @@ def _inherit_parent_tool_surface(review_agent: Any, agent: Any) -> None:
     review_agent._tool_snapshot_generation = _FROZEN_TOOL_SNAPSHOT_GENERATION
 
 
+def _limit_review_primary_retries(review_agent: Any) -> None:
+    """Spend one attempt on the review's primary route when a backup chain is configured.
+
+    The fork is cancelled by the next live turn, so burning the retry budget on a primary that
+    refuses at once loses the review. The full budget returns as soon as a backup route is bound
+    (a transient blip on the fallback itself still gets normal retries), and fallback activates
+    inside the same turn, so memory/skill writes already made are never replayed.
+    """
+    configured = getattr(review_agent, "_api_max_retries", None)
+    if not isinstance(configured, int) or isinstance(configured, bool) or configured <= 0:
+        configured = 3
+    review_agent._api_max_retries = 1
+    activate = getattr(review_agent, "_try_activate_fallback", None)
+    if configured <= 1 or not callable(activate):
+        return
+
+    def _activate_with_retries(*args: Any, **kwargs: Any) -> Any:
+        activated = activate(*args, **kwargs)
+        if activated:
+            review_agent._api_max_retries = configured
+        return activated
+
+    review_agent._try_activate_fallback = _activate_with_retries
+
 
 def build_cache_parity_fork(
     agent: Any, task_cfg: Optional[dict[str, Any]] = None, *, max_iterations: int,
@@ -1092,7 +1193,17 @@ def build_cache_parity_fork(
     # Read once: the effort and the route verdicts that decide its wire form must come from one capture.
     from agent.voice_turn_route import review_reasoning
     voice = None if _routed else review_reasoning(agent)
-    review_agent: Any = AIAgent(**_fork_init_kwargs(agent, _rt, _routed, max_iterations, task_cfg, voice))
+    fallback_chain = _review_fallback_chain(task_cfg)
+    used_fallback_index = _rt.get("_review_fallback_index")
+    if isinstance(used_fallback_index, int) and used_fallback_index >= 0:
+        # The primary runtime itself came from the chain (resolution fallback): only the entries
+        # after it are backups, and this already-backup primary keeps its normal retry budget.
+        fallback_chain = fallback_chain[used_fallback_index + 1:]
+    review_agent: Any = AIAgent(
+        **_fork_init_kwargs(agent, _rt, _routed, max_iterations, task_cfg, voice, fallback_chain=fallback_chain))
+    if (fallback_chain and not isinstance(used_fallback_index, int)
+            and not getattr(review_agent, "_fallback_activated", False)):
+        _limit_review_primary_retries(review_agent)
     if voice:
         from agent.route_verdicts import apply_route_verdicts
         apply_route_verdicts(review_agent, copy.deepcopy(voice["verdicts"]))

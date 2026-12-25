@@ -19,6 +19,38 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-24 — background review walks `auxiliary.background_review.fallback_chain` on a refused/failed route
+
+- **Symptom**: with the local exo cluster holding its machines and refusing `qwen4-if-loaded`
+  with HTTP 503 immediately, `background_review` retried for ~34 s and the review was lost, while
+  every other auxiliary helper moved to its cloud fallback in ~0.2 s.
+- **Cause**: the review fork is a full `AIAgent`, not an `auxiliary_client` call, and
+  `_resolve_review_runtime` / `build_cache_parity_fork` never read the task's `fallback_chain`
+  or passed one to the fork; a request failure exhausted the agent retry loop and ended the
+  review instead of switching route.
+- **Fix**: `agent/background_review.py` reads `auxiliary.background_review.fallback_chain`
+  (same `provider`/`model`/optional `base_url`/`api_key`/`key_env` entries as other aux tasks,
+  normalized by `get_fallback_chain`), passes valid entries as the fork's `fallback_model` chain,
+  spends one attempt on the primary route when a chain is configured (restoring the normal retry
+  budget once a backup is bound) so a refusing primary fails over at once, and uses the first
+  resolvable chain entry when the primary task route cannot be resolved at all. Fallback
+  activates inside the same turn (main-agent `try_activate_fallback`), so memory/skill writes
+  already made are never replayed. No chain configured → no `fallback_model`, retry cap
+  untouched. Upstream main does not handle this yet (#93592 open; #93664 closed unmerged,
+  #79750 open); its contributor branch `2dff7a5224` also inherits parent/main fallback with no
+  declared chain, which this fork deliberately leaves out to keep no-chain behaviour unchanged.
+- **Evidence**: `tests/agent/test_background_review_fallback.py` (12 tests: chain passed/filtered
+  only when configured, no-chain unchanged, resolution-time fallback, 503 from primary continues
+  on the backup route, transient 503 on the backup keeps normal retries, resolution-fallback
+  primary keeps retries and skips itself, multi-entry order, healthy primary never touches
+  backup, keyless provider credential, memory write before a 503 is not repeated and the backup
+  request carries the tool result); 103 related background-review tests pass, ruff and pre-push
+  guards clean.
+- **Still not true**: the running desktop-serve/gateway processes still hold the pre-change
+  module until restarted (config already has the chain; no config change was made). A primary
+  that resolves but whose failure is not a fallback-eligible class still ends as before, and a
+  chain whose entries also fail leaves the review failed.
+
 ### 2026-12-21 — Foreman overlay 0007: a commit message can mark a skip inside a patch file (prepared, not active)
 
 - **Symptom**: a commit that added four reviewed `.patch` files was refused for 14 `test-skipped` findings in their
