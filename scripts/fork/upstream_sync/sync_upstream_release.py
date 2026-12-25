@@ -654,7 +654,9 @@ class Sync:
             if not py:
                 continue
             try:
-                rel = Path(py).resolve().relative_to(real_home / ".hermes" / "installs")
+                # abspath, not resolve(): a venv's python links into ~/.hermes/tools, and following it
+                # loses the install directory the environment lives in.
+                rel = Path(os.path.abspath(py)).relative_to(real_home / ".hermes" / "installs")
             except (OSError, ValueError):
                 continue
             directory = real_home / ".hermes" / "installs" / rel.parts[0] if rel.parts else None

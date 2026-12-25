@@ -138,7 +138,9 @@ if ! contract_gate; then
 fi
 
 echo "gate: pre-push guards over ${base}..${judge_sha:0:12} (pinned)"
-gate_python scripts/pre_push.py --repo . --base "$base" --head HEAD || fail=1
+patient="$gate_dir/patient_pre_push.py"
+[ -f "$patient" ] || patient="scripts/fork/upstream_sync/patient_pre_push.py"
+gate_python "$patient" --repo . --base "$base" --head HEAD || fail=1
 
 # 3b. Static check: an undefined name the merge itself creates (a fork-only line using a name the
 #     release stopped importing merges cleanly and then dies at import, while the contract suite
@@ -156,7 +158,7 @@ guards="$gate_dir/candidate_guards.sh"
 echo "gate: candidate guards (merged guard scripts against the merged tree)"
 if git -C "$repo" -c core.hooksPath=/dev/null checkout -q -f --detach "$merged"; then
   if [ -n "${UPSTREAM_SYNC_TEST_PYTHON:-}" ] && [ -x "${UPSTREAM_SYNC_TEST_PYTHON}" ]; then
-    UPSTREAM_SYNC_GUARD_CMD="${UPSTREAM_SYNC_TEST_PYTHON} scripts/pre_push.py --repo . --base ${base} --head HEAD" \
+    UPSTREAM_SYNC_GUARD_CMD="${UPSTREAM_SYNC_TEST_PYTHON} ${patient} --repo . --base ${base} --head HEAD" \
       bash "$guards" "$repo" "$base" "$merged" || fail=1
   else
     bash "$guards" "$repo" "$base" "$merged" || fail=1

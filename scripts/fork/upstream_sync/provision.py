@@ -213,9 +213,14 @@ def sandbox_argv(argv: list[str], *, checkout: Path, home: Path | None = None, n
     for path in extra_installs or []:
         if path is not None and Path(path).is_dir() and Path(path) != install:
             args += ["--ro-bind", str(Path(path)), str(Path(path))]
+    mode = "--bind" if tools_rw else "--ro-bind"
+    # pm (upstream v1.1.1) builds test environments in a pool shared by every checkout, beside the
+    # per-checkout state. Unbound, the environment lands on the sandbox's tmpfs and is thrown away.
+    pool = install.parent / "test-environments"
+    pool.mkdir(exist_ok=True)
+    args += [mode, str(pool), str(pool)]
     tools = _tools(home)
     if tools.is_dir():
-        mode = "--bind" if tools_rw else "--ro-bind"
         args += [mode, str(tools), str(tools)]
     env = {
         "PATH": sandbox_path(checkout, home),

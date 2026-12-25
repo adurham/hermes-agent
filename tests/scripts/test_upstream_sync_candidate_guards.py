@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "fork" / "upstream_sync" / "candidate_guards.sh"
@@ -82,6 +83,21 @@ def test_unwiring_the_pre_push_hook_fails_the_stage(tmp_path: Path) -> None:
     _commit(repo, "release")
     result = _run(repo, base)
     assert result.returncode == 1 and "no longer wires scripts/pre_push.py" in result.stdout
+
+
+def test_the_patient_runner_gives_the_hook_longer_step_limits(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import patient_pre_push
+
+    limits: list[float] = []
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **kw: limits.append(kw.get("timeout")))
+    monkeypatch.setattr(sys, "argv", list(sys.argv))
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "pre_push.py").write_text(
+        "import subprocess\nsubprocess.run(['step'], timeout=300)\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    patient_pre_push.main([])
+    assert limits == [300 * patient_pre_push.SCALE]
 
 
 def test_upstream_edits_to_guard_scripts_no_longer_hold_a_release() -> None:

@@ -76,7 +76,8 @@ def install_dir_of(python: str) -> Path | None:
     """The ``~/.hermes/installs/<key>`` directory a provisioned interpreter lives under."""
     home = Path(os.environ.get("HOME", str(Path.home())))
     try:
-        rel = Path(python).resolve().relative_to(home / ".hermes" / "installs")
+        # abspath, not resolve(): a venv's python is a symlink into ~/.hermes/tools.
+        rel = Path(os.path.abspath(python)).relative_to(home / ".hermes" / "installs")
     except (OSError, ValueError):
         return None
     return home / ".hermes" / "installs" / rel.parts[0] if rel.parts else None

@@ -16,6 +16,7 @@
 set -uo pipefail
 
 repo="${1:?repo}"; base="${2:?base}"; merged="${3:?merged}"
+patient="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/patient_pre_push.py"
 cd "$repo" || { echo "candidate-guards: FAILED: cannot enter $repo"; exit 1; }
 
 guard_re='^(scripts/check[^/]*|scripts/pre_push\.py|lefthook\.yml)$'
@@ -43,7 +44,7 @@ if git cat-file -e "$base:lefthook.yml" 2>/dev/null; then
   fi
 fi
 
-cmd="${UPSTREAM_SYNC_GUARD_CMD:-scripts/hermes-python scripts/pre_push.py --repo . --base $base --head HEAD}"
+cmd="${UPSTREAM_SYNC_GUARD_CMD:-scripts/hermes-python $patient --repo . --base $base --head HEAD}"
 echo "candidate-guards: running the merged guards: $cmd"
 if ! bash -c "$cmd"; then
   echo "candidate-guards: FAILED: the merged guards reject the merged tree"

@@ -19,6 +19,26 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-25 — v1.1.1 pre-merge bridge; the sync's sandboxes and step limits fit a minor release
+
+- **Symptom**: rehearsals of the v1.1.1 landing gate got no test interpreter, then failed on a
+  missing `withIncremental` export, on the package `hermes_sdk` and on a 300 s step limit. The
+  regression check uses the same environment steps.
+- **Cause**: upstream's pm builds test environments in a shared pool,
+  `installs/test-environments/`, which the provisioning sandbox did not bind; the gate and suite
+  sandboxes picked the install to bind from `Path(python).resolve()`, which follows a venv's python
+  symlink into `~/.hermes/tools`; the judge pins `scripts/` and `pyproject.toml` to the base while
+  the release's app code needs both newer; the hook's per-step limits are sized for one push.
+- **Fix**: the pool is bound; both sandboxes use `os.path.abspath`; `patient_pre_push.py` runs the
+  gate's hook with four times the limits; `scripts/build/run-tsrs.mjs` is upstream's v1.1.1 copy
+  and `pyproject.toml` lists `hermes_sdk` (the fork never changed either file).
+- **Evidence**: the new tests fail without the fixes; a full gate rehearsal on these changes and the
+  v1.1.1 resolution (four lines of it fixed by hand for ruff, health and oxlint) ended `gate: OK`,
+  with the contract retry after the known `test_coordination` lease flake.
+- **Still not true**: `test_python_for` and `gate_env` still glob the per-checkout
+  `test-environment/*/venv`, so a base environment built in pm's pooled layout would not be found
+  on the next release. The bridge is per release.
+
 ### 2026-12-25 — the upstream sync's Foreman scan keeps its findings again
 
 - **Symptom**: the gate's `foreman scan` could not fail whenever `--upstream-tag` was passed, which

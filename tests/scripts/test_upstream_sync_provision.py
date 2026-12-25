@@ -6,10 +6,14 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 SYNC_DIR = Path(__file__).resolve().parents[2] / "scripts" / "fork" / "upstream_sync"
 sys.path.insert(0, str(SYNC_DIR))
 
 import provision
+import regress_check as rc
+import sync_upstream_release as drv
 
 
 def test_dependency_change_triggers() -> None:
@@ -50,10 +54,30 @@ def test_sandbox_argv_has_an_empty_home_binds_and_never_copies_the_callers_env(t
     assert str(checkout) in argv and str(tools) in argv
     key = provision.install_key(checkout)
     assert str(installs / key) in argv
+    pool = str(installs / "test-environments")  # pm's shared test environments must survive the sandbox
+    assert argv[argv.index(pool) - 1] == "--bind"
     assert ".ssh" not in joined
     assert "TOKEN" not in joined and "SSH_AUTH_SOCK" not in joined
     offline = provision.sandbox_argv(["echo", "hi"], checkout=checkout, home=home, network=False)
     assert offline is not None and "--unshare-net" in offline
+
+
+def test_both_sandboxes_bind_an_install_whose_venv_python_links_into_the_tool_store(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The regression check provisions the test env under its own key; the venv's python is a symlink."""
+    home = tmp_path / "home"
+    tool = home / ".hermes" / "tools" / "python" / "bin" / "python3"
+    venv_python = home / ".hermes" / "installs" / "otherkey" / "venv" / "bin" / "python"
+    tool.parent.mkdir(parents=True)
+    venv_python.parent.mkdir(parents=True)
+    tool.write_text("", encoding="utf-8")
+    venv_python.symlink_to(tool)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(drv.shutil, "which", lambda name: f"/usr/bin/{name}")
+    sync = drv.Sync(drv.parse_args(["--repo", str(home / "staging"), "--state-dir", str(tmp_path / "state")]))
+    argv = sync._sandbox_argv(["true"], {"HERMES_PYTHON": str(venv_python)}, tmp_path / "work")
+    assert str(home / ".hermes" / "installs" / "otherkey") in argv
+    assert rc.install_dir_of(str(venv_python)) == home / ".hermes" / "installs" / "otherkey"
 
 
 def test_gc_keeps_the_newest_two_candidates_and_never_deletes_a_foreign_dir(tmp_path: Path) -> None:
