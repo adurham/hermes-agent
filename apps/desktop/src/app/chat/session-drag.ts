@@ -41,6 +41,7 @@
 import type { PointerEvent as ReactPointerEvent } from 'react'
 
 import { queryAllVisible } from '@/components/pane-shell/pane-visibility'
+import { findGroupOfPane } from '@/components/pane-shell/tree/model'
 import {
   rectContains,
   slotBefore,
@@ -52,9 +53,11 @@ import {
   subZonePosition
 } from '@/components/pane-shell/tree/renderer/drag-session'
 import {
+  $layoutTree,
   $treeDragging,
   closeTreePane,
   type DropHint,
+  noteActiveTreeGroup,
   reorderTreePanes,
   revealTreePane,
   SESSION_TILE_DRAG
@@ -68,6 +71,7 @@ import { requestFreshSession } from '@/store/profile'
 import { moveSessionToProject, projectIdForCwd } from '@/store/projects'
 import { $selectedStoredSessionId, $sessions, sessionMatchesStoredId, sessionPinId } from '@/store/session'
 import { $sessionTiles, nextSessionTileForWorkspace, openSessionTile, type TileDock } from '@/store/session-states'
+import { $portalShell } from '@/store/shell-variant'
 
 import { requestComposerInsertRefs } from './composer/focus'
 import { type SessionDragPayload, sessionInlineRef, sessionLabel } from './composer/inline-refs'
@@ -421,6 +425,15 @@ export function startSessionDrag(
         // `session-tile:` pane that doesn't exist for the main session was a
         // silent no-op.
         revealTreePane(ownPaneId)
+
+        // Pointerdown targeted the drag source. The new split is now the
+        // user's chat target, even before a click inside its transcript.
+        const tree = $layoutTree.get()
+        const dropped = tree && $portalShell.get() && findGroupOfPane(tree, ownPaneId)
+
+        if (dropped) {
+          noteActiveTreeGroup(dropped.id)
+        }
 
         // Dragging MAIN's own tab out is a MOVE. A session lives in exactly one
         // surface (two panes on one runtime would fight over it), so once the

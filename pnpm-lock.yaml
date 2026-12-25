@@ -161,6 +161,9 @@ importers:
       '@assistant-ui/react-streamdown':
         specifier: 0.3.23
         version: 0.3.23(@assistant-ui/react@0.14.29(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(use-sync-external-store@1.7.0(react@19.3.1)))(@streamdown/code@1.1.1(react@19.3.1))(@streamdown/math@1.0.4(react@19.3.1)(supports-color@11.0.0))(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(supports-color@11.0.0)
+      '@assistant-ui/tap':
+        specifier: 0.9.8
+        version: 0.9.8(patch_hash=c7576b1638294a32c036fefe5193a0ead18e8ab09341edf6433d98054a458507)(@types/react@19.3.3)(react@19.3.1)
       '@audiowave/react':
         specifier: 0.6.2
         version: 0.6.2(react-dom@19.3.1(react@19.3.1))(react@19.3.1)

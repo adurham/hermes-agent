@@ -59,10 +59,9 @@ import {
   $removedSessionIds,
   $sessionMutationsInFlight,
   captureSessionTombstoneGenerations,
-  sessionRemovalIntersected,
+  removedFromProjectSnapshot,
   type SessionTombstoneGenerationSnapshot,
-  takeSessionRemovalOwners,
-  tombstoneRowIds
+  takeSessionRemovalOwners
 } from '@/store/session-removal'
 import type { ProjectInfo, ProjectsPayload } from '@/types/hermes'
 
@@ -692,9 +691,7 @@ function dropRemovedProjectSessions(
 
   const tombstones = $removedSessionIds.get()
 
-  return excludeProjectSessions(project, session =>
-    tombstoneRowIds(session).some(id => tombstones.has(id) || sessionRemovalIntersected(removalSnapshot, id))
-  )
+  return excludeProjectSessions(project, session => removedFromProjectSnapshot(session, removalSnapshot, tombstones))
 }
 
 // A drill-in only wants the LATEST request (an older one resolving late would
@@ -703,11 +700,7 @@ function dropRemovedProjectSessions(
 // or a drill-in elsewhere, must not silently leave the first row collapsed.
 export async function fetchProjectSessions(
   projectId: string,
-  {
-    cursor,
-    limit,
-    supersedable = true
-  }: { cursor?: null | string; limit?: number; supersedable?: boolean } = {}
+  { cursor, limit, supersedable = true }: { cursor?: null | string; limit?: number; supersedable?: boolean } = {}
 ): Promise<SidebarProjectTree | null> {
   const generation = supersedable ? ++projectSessionsRefreshGeneration : null
   const profile = projectProfile()

@@ -90,10 +90,11 @@ export const resetPublishedThreadScroll = (publisher: { paneVisible: boolean; se
 // Cross-component bridge: the jump button lives by the composer, the viewport's
 // `scrollToBottom` lives inside the thread. The bridge registers a handler; the
 // button fires it. Mirrors the composer focus/insert emitter pattern.
-const handlers = new Map<string | null, Set<() => void>>()
+type ScrollRequest = (source?: 'submit') => void
+const handlers = new Map<string | null, Set<ScrollRequest>>()
 
-export const onScrollToBottomRequest = (handler: () => void, sessionId: string | null = null) => {
-  const scoped = handlers.get(sessionId) ?? new Set<() => void>()
+export const onScrollToBottomRequest = (handler: ScrollRequest, sessionId: string | null = null) => {
+  const scoped = handlers.get(sessionId) ?? new Set<ScrollRequest>()
 
   scoped.add(handler)
   handlers.set(sessionId, scoped)
@@ -107,8 +108,8 @@ export const onScrollToBottomRequest = (handler: () => void, sessionId: string |
   }
 }
 
-export const requestScrollToBottom = (sessionId: string | null = null) => {
-  handlers.get(sessionId)?.forEach(handler => handler())
+export const requestScrollToBottom = (sessionId: string | null = null, source?: 'submit') => {
+  handlers.get(sessionId)?.forEach(handler => handler(source))
 }
 
 export type ThreadPageDirection = -1 | 1
@@ -191,6 +192,16 @@ export const THREAD_SCROLL_BOTTOM: ThreadScrollState = { kind: 'bottom' }
 // looking at the tail anyway — so the reader who stopped just shy of the edge is yanked by an amount
 // they cannot see, and no position inside the band is meaningfully different from the bottom.
 export const THREAD_SCROLL_STICKY_THRESHOLD_PX = 96
+
+// scrollHeight and clientHeight are independently rounded CSS pixels, but
+// Chromium clamps scrollTop to a device pixel. At fractional zoom the last
+// reachable position can still look more than 1 CSS px short of the end.
+// Read the current scale: zoom and monitor changes need not remount a chat.
+export function threadScrollEndTolerance(): number {
+  const scale = window.devicePixelRatio || 1
+
+  return Number.isInteger(scale) ? 1 : 1 + 1 / scale
+}
 
 export type ThreadScrollMetrics = {
   clientHeight: number

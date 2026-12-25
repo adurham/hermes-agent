@@ -707,6 +707,7 @@ class SubagentSnapshot(Result):
     depth: int | None = None
     goal: str | None = None
     delegation_id: str | None = None
+    task_index: int | None = None
     model: str | None = None
     #: WHO the child runs as, fixed at dispatch: the route/persona label it was dispatched with and the profile
     #: it runs under. The Desktop composer roster renders "model · persona · profile"; older emitters omit them.
@@ -733,11 +734,22 @@ class FailedDelegation(Result):
     completed_at: float | None = None
 
 
+class DelegationOutcome(Result):
+    """``agent.subagents.background.delegation_outcomes_for_session`` row: one finished task of an async delegation."""
+
+    delegation_id: str
+    task_index: int
+    status: str
+
+
 class SubagentListResult(Result):
-    """``delegations``: recently failed async delegation tasks for the session (durable store), newest first."""
+    """``delegations``: recently failed async delegation tasks for the session (durable store), newest first.
+    ``outcomes``: every finished task of the session's recent calls (whole calls only), so a fan-out card
+    settles after a process reload; absent from older backends."""
 
     subagents: list[SubagentSnapshot] = Field(default_factory=list)
     delegations: list[FailedDelegation] = Field(default_factory=list)
+    outcomes: list[DelegationOutcome] = Field(default_factory=list)
 
 
 method("subagent.list", params=SessionParams, result=SubagentListResult,
@@ -750,7 +762,7 @@ class SubagentRosterTask(Result):
     subagent_id: str
     goal: str
     status: SubagentStatus
-    started_at: float
+    started_at: float | None
 
 
 class SubagentRosterEntry(Result):

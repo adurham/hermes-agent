@@ -408,7 +408,7 @@ function openStoredSessionFromWiring(
   session: SessionInfo | undefined,
   navigate: OpenSessionNavigate,
   runtimeIdByStoredSessionId: Map<string, string>,
-  intent: OpenSessionIntent = 'in-place'
+  intent: OpenSessionIntent | 'sidebar' = 'in-place'
 ): void {
   // An omitted row still has durable metadata in the unified list; resolve it
   // before deciding the owner and whether a speculative read is safe.
@@ -1182,13 +1182,9 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     onReload: reloadFromMessage,
     onRemoveAttachment: id => void composer.removeAttachment(id),
     onRestoreToMessage: restoreToMessage,
-    // Already on screen (open tile, or the main session)? Jump to its tab;
-    // otherwise `stack` keeps browser-tab semantics for a plain sidebar
-    // click — an occupied main stays put and the session opens as an
-    // additional tab beside it, while an empty main (fresh draft, or a
-    // full-page route) is loaded directly. Same owner-aware door every other
-    // session link uses (openStoredSession).
-    onResumeSession: (sessionId: string, session?: SessionInfo) => openStoredSession(sessionId, session, 'stack'),
+    // Only a sidebar row targets the last chat split; Cron and Command Center still open in main.
+    onResumeSession: (id, row) =>
+      openStoredSessionFromWiring(id, row, navigate, runtimeIdByStoredSessionIdRef.current, 'sidebar'),
     onRetryResume: sessionId => retryManualRouteResume(resumeSession, sessionId),
     onSteer: steerPrompt,
     onStartVoiceChat: said => createBackendSessionForSend(said, { voiceChat: said }),
