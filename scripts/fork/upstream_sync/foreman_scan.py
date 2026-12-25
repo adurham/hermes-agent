@@ -105,16 +105,14 @@ def main(argv: list[str] | None = None) -> int:
         fork_paths = set(proc.stdout.split())
     blocking = []
     for f in getattr(report, "findings", []):
-        if getattr(f, "allowed", False):
-            continue
-        path = getattr(f, "path", "")
-        if fork_paths is not None and path not in fork_paths:
+        # Plain attribute access: a renamed Finding field must crash the gate, not empty the list.
+        if f.allowed or (fork_paths is not None and f.file not in fork_paths):
             continue
         blocking.append(f)
     if blocking:
         print(f"foreman scan: {len(blocking)} finding(s) in fork-authored content")
         for f in blocking[:40]:
-            print(f"  {getattr(f, 'rule', '?')} {getattr(f, 'path', '?')}:{getattr(f, 'line', '?')} {getattr(f, 'detail', '')}")
+            print(f"  {f.rule} {f.file}:{f.line} {f.message}")
         return 1
     print("foreman scan: clean")
     return 0

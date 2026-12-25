@@ -19,6 +19,19 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-25 — the upstream sync's Foreman scan keeps its findings again
+
+- **Symptom**: the gate's `foreman scan` could not fail whenever `--upstream-tag` was passed, which
+  `gate.sh` always does.
+- **Cause**: `foreman_scan.py` filtered on `f.path`; `foreman.detector.Finding` calls it `file`, so
+  every finding read as an empty path outside the fork's files and was dropped. The canary checks
+  the detector, not this filter.
+- **Fix**: read `f.file` and `f.message` as plain attributes, so a renamed field crashes the gate.
+- **Evidence**: the new test fails without the fix; with it, the scan is clean on the landed v1.0.8
+  merge and on a scratch v1.1.1 merge (266 findings on the latter without the tag filter).
+- **Still not true**: releases v1.0.6 and v1.0.8 landed with the scan unable to block; only v1.0.8
+  was re-scanned here.
+
 ### 2026-12-25 — upstream sync reseeds a lockfile that git merged cleanly but broke
 
 - **Symptom**: the v1.1.0 and v1.1.1 regression checks ended `provision_error` seconds after
