@@ -672,6 +672,32 @@ def test_worker_reports_provision_error_when_setup_hermes_fails(
     assert report["verdict"] == "provision_error" and "dependency provisioning" in report["error"]
 
 
+def test_a_cleanly_merged_but_broken_lockfile_is_reseeded_from_the_tag(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Git merges two lockfiles line by line without a conflict, and the generator cannot read the result."""
+    repo = _tiny_repo(tmp_path / "repo")
+    (repo / "pnpm-lock.yaml").write_text("release\n", encoding="utf-8")
+    _git(repo, "init", "-q", "--initial-branch", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "release")
+    _git(repo, "tag", "v9.9.0")
+    (repo / "pnpm-lock.yaml").write_text("dangling\n", encoding="utf-8")
+    generated_from: list[str] = []
+
+    def fake_check(checkout: Path, name: str, **_kw):
+        return (checkout / name).read_text(encoding="utf-8") == "release\n", "stale"
+
+    def fake_regenerate(checkout: Path, name: str, **_kw):
+        generated_from.append((checkout / name).read_text(encoding="utf-8"))
+        return generated_from[-1] == "release\n", "ERR_PNPM_LOCKFILE_MISSING_DEPENDENCY"
+
+    monkeypatch.setattr(drv.provision, "check_lockfile", fake_check)
+    monkeypatch.setattr(drv.provision, "regenerate_lockfile", fake_regenerate)
+    ok, detail = drv.provision.reconcile_lockfile(repo, "pnpm-lock.yaml", "v9.9.0", conflicted=False)
+    assert ok, detail
+    assert generated_from == ["dangling\n", "release\n"]
+
+
 def test_a_conflicted_lockfile_is_regenerated_not_hand_resolved(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _tiny_repo(tmp_path / "repo")

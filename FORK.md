@@ -19,6 +19,19 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-25 — upstream sync reseeds a lockfile that git merged cleanly but broke
+
+- **Symptom**: the v1.1.0 and v1.1.1 regression checks ended `provision_error` seconds after
+  starting (`ERR_PNPM_LOCKFILE_MISSING_DEPENDENCY`), so neither release could have landed.
+- **Cause**: `pnpm-lock.yaml` merged without a conflict but with dangling entries.
+  `reconcile_lockfile` only seeds from the tag for a conflicted lockfile; otherwise it regenerated
+  in place, and pnpm refuses to read the broken file.
+- **Fix**: `scripts/fork/upstream_sync/provision.py` falls back to the conflicted-file path (tag's
+  lockfile, regenerated against the merged manifests) when in-place regeneration fails.
+- **Evidence**: in a scratch clone the v1.1.1 merge failed with the old code and built with the new
+  one; `provision_pnpm` on that tree returned ok; the new test fails without the fix.
+- **Still not true**: no full-suite result for v1.1.1 yet.
+
 ### 2026-12-24 — background review walks `auxiliary.background_review.fallback_chain` on a refused/failed route
 
 - **Symptom**: with the local exo cluster holding its machines and refusing `qwen4-if-loaded`

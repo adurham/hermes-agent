@@ -467,6 +467,8 @@ def reconcile_lockfile(repo: Path, name: str, tag: str, *, conflicted: bool,
 
     A conflicted lockfile is seeded with the upstream tag's copy and regenerated against the
     merged manifests; an unconflicted one is checked and regenerated only when it is out of date.
+    Git can merge two lockfiles without a conflict and leave dangling entries the generator refuses
+    to read, so an unconflicted one that cannot be regenerated in place is seeded from the tag too.
     """
     repo = Path(repo).resolve()
     path = repo / name
@@ -485,6 +487,8 @@ def reconcile_lockfile(repo: Path, name: str, tag: str, *, conflicted: bool,
             return True, detail
     ok, detail = regenerate_lockfile(repo, name, home=home)
     if not ok:
+        if tag and not conflicted:
+            return reconcile_lockfile(repo, name, tag, conflicted=True, home=home)
         return False, detail
     check_ok, check_detail = check_lockfile(repo, name, home=home)
     if not check_ok:
