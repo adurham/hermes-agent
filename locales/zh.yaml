@@ -286,6 +286,7 @@ gateway:
       timed_out: "⏱ {head} 超过{span}已被停止；将自动重试。"
       blocked: "⏸ {head} 已阻塞{reason}"
       crashed: "✖ {head}——其工作进程意外停止；将自动重试。"
+      interrupted: "⏸ {head}——所有者在卡片被读取前中断了本次尝试（重启、排空或 Stop），因此该尝试已被取代：卡片仍在队列中，下次派发将开始新的运行，且未计入任何尝试次数。"
       status: "🔄 {head} → {status}"
       board_tag: "[{board}] "
       assignee_tag: "@{assignee} "

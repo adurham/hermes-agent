@@ -286,6 +286,7 @@ gateway:
       timed_out: "⏱ {head} は{span}を超過したため停止しました。自動的に再試行されます。"
       blocked: "⏸ {head} がブロックされました{reason}"
       crashed: "✖ {head} — ワーカーが予期せず停止しました。自動的に再試行されます。"
+      interrupted: "⏸ {head} — カードが読み込まれる前にオーナーがこの試行を中断しました（再起動、ドレイン、または Stop）。この試行は置き換えられました：カードはキューに残り、次のディスパッチで新しい実行が始まります。試行回数は消費されていません。"
       status: "🔄 {head} → {status}"
       board_tag: "[{board}] "
       assignee_tag: "@{assignee} "

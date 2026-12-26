@@ -286,6 +286,7 @@ gateway:
       timed_out: "⏱ {head} hat {span} überschritten und wurde gestoppt; es wird automatisch erneut versucht."
       blocked: "⏸ {head} blockiert{reason}"
       crashed: "✖ {head} — der Worker wurde unerwartet beendet; es wird automatisch erneut versucht."
+      interrupted: "⏸ {head} — der Eigentümer hat diesen Versuch unterbrochen, bevor die Karte gelesen wurde (Neustart, Drain oder Stop); der Versuch wurde daher ERSETZT: Die Karte bleibt in der Warteschlange, der nächste Dispatch startet einen neuen Lauf, und es wurde kein Versuch angerechnet."
       status: "🔄 {head} → {status}"
       board_tag: "[{board}] "
       assignee_tag: "@{assignee} "

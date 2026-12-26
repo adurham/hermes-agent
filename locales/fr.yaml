@@ -312,6 +312,7 @@ gateway:
       timed_out: "⏱ {head} a dépassé {span} et a été arrêtée ; elle sera réessayée automatiquement."
       blocked: "⏸ {head} bloquée{reason}"
       crashed: "✖ {head} — son worker s'est arrêté de façon inattendue ; elle sera réessayée automatiquement."
+      interrupted: "⏸ {head} — le propriétaire a interrompu cette tentative avant la lecture de la carte (redémarrage, drain ou Stop) ; cette tentative est donc REMPLACÉE : la carte reste en file, le prochain dispatch lance une nouvelle exécution et aucune tentative n'a été décomptée."
       status: "🔄 {head} → {status}"
       board_tag: "[{board}] "
       assignee_tag: "@{assignee} "

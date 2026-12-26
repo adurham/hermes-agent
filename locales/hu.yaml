@@ -289,6 +289,7 @@ gateway:
       timed_out: "⏱ {head} túllépte {span}, ezért leállítottuk; automatikusan újrapróbáljuk."
       blocked: "⏸ {head} blokkolva{reason}"
       crashed: "✖ {head} — a feldolgozója váratlanul leállt; automatikusan újrapróbáljuk."
+      interrupted: "⏸ {head} — a tulajdonos megszakította ezt a próbálkozást, mielőtt a kártyát beolvasták volna (újraindítás, leürítés vagy Stop), ezért az a próbálkozás FELÜL LETT ÍRVA: a kártya a sorban marad, a következő kiosztás új futást indít, és nem számított be próbálkozás."
       status: "🔄 {head} → {status}"
       board_tag: "[{board}] "
       assignee_tag: "@{assignee} "

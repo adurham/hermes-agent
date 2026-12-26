@@ -286,6 +286,7 @@ gateway:
       timed_out: "⏱ {head} het {span} oorskry en is gestop; dit sal outomaties herprobeer word."
       blocked: "⏸ {head} geblokkeer{reason}"
       crashed: "✖ {head} — sy werker het onverwags gestop; dit sal outomaties herprobeer word."
+      interrupted: "⏸ {head} — die eienaar het hierdie poging onderbreek voordat die kaart gelees is ('n herbegin, dreinering of Stop), dus is daardie poging VERVANG: die kaart bly in die tou, die volgende versending begin 'n nuwe lopie, en geen poging is aangereken nie."
       status: "🔄 {head} → {status}"
       board_tag: "[{board}] "
       assignee_tag: "@{assignee} "

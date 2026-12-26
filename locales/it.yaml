@@ -286,6 +286,7 @@ gateway:
       timed_out: "⏱ {head} ha superato {span} ed è stato interrotto; verrà ritentato automaticamente."
       blocked: "⏸ {head} bloccato{reason}"
       crashed: "✖ {head} — il suo worker si è arrestato in modo imprevisto; verrà ritentato automaticamente."
+      interrupted: "⏸ {head} — il proprietario ha interrotto questo tentativo prima che la scheda venisse letta (riavvio, drain o Stop), quindi quel tentativo è stato SOSTITUITO: la scheda resta in coda, il prossimo dispatch avvia una nuova esecuzione e non è stato addebitato alcun tentativo."
       status: "🔄 {head} → {status}"
       board_tag: "[{board}] "
       assignee_tag: "@{assignee} "

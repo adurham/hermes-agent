@@ -286,6 +286,7 @@ gateway:
       timed_out: "⏱ {head}이(가) {span}을(를) 넘겨 중지됐어요. 자동으로 다시 시도할게요."
       blocked: "⏸ {head} 차단됨{reason}"
       crashed: "✖ {head} — 워커가 예기치 않게 중지됐어요. 자동으로 다시 시도할게요."
+      interrupted: "⏸ {head} — 카드가 읽히기 전에 소유자가 이 시도를 중단했습니다(재시작, 드레인 또는 Stop). 해당 시도는 대체되었습니다: 카드는 대기열에 남고, 다음 디스패치가 새 실행을 시작하며, 시도 횟수는 차감되지 않았습니다."
       status: "🔄 {head} → {status}"
       board_tag: "[{board}] "
       assignee_tag: "@{assignee} "

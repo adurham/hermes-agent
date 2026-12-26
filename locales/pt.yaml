@@ -286,6 +286,7 @@ gateway:
       timed_out: "⏱ {head} ultrapassou {span} e foi interrompida; será tentada novamente automaticamente."
       blocked: "⏸ {head} bloqueada{reason}"
       crashed: "✖ {head} — seu worker parou inesperadamente; será tentada novamente automaticamente."
+      interrupted: "⏸ {head} — o proprietário interrompeu esta tentativa antes de o cartão ser lido (reinício, drenagem ou Stop), portanto essa tentativa foi SUBSTITUÍDA: o cartão permanece na fila, o próximo despacho inicia uma nova execução e nenhuma tentativa foi contabilizada."
       status: "🔄 {head} → {status}"
       board_tag: "[{board}] "
       assignee_tag: "@{assignee} "

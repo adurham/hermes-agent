@@ -286,6 +286,7 @@ gateway:
       timed_out: "⏱ Rith {head} thar {span} agus stopadh é; bainfear triail eile as go huathoibríoch."
       blocked: "⏸ {head} blocáilte{reason}"
       crashed: "✖ {head} — stop a oibrí go tobann; bainfear triail eile as go huathoibríoch."
+      interrupted: "⏸ {head} — chuir an t-úinéir isteach ar an iarracht seo sular léadh an cárta (atosú, draenáil nó Stop), mar sin cuireadh an iarracht sin AR LEATAOBH: fanann an cárta sa scuaine, tosaíonn an chéad seoladh eile rith nua, agus níor gearradh aon iarracht."
       status: "🔄 {head} → {status}"
       board_tag: "[{board}] "
       assignee_tag: "@{assignee} "
