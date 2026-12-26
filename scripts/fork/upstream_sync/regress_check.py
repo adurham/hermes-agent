@@ -109,7 +109,10 @@ def sandbox_argv(argv: list[str], *, work: Path, staging: Path,
     # The suite's conftest keeps its base temp root under /var/tmp; give it a disk-backed dir
     # inside the work tree (not tmpfs, which would count against the unit's memory limit).
     vartmp = work.resolve() / "vartmp"
-    vartmp.mkdir(parents=True, exist_ok=True)
+    (vartmp / "home").mkdir(parents=True, exist_ok=True)
+    # Test runner slots live in the user's runtime dir, which the read-only root would otherwise block.
+    if Path("/run/user").is_dir():
+        args += ["--tmpfs", "/run/user", "--dir", f"/run/user/{os.getuid()}"]  # windows-footgun: ok -- bwrap only
     args += ["--bind", str(work.resolve()), str(work.resolve()), "--bind", str(vartmp), "/var/tmp",
              "--dir", str(home / ".hermes"), "--dir", str(home / ".hermes" / "installs"),
              "--ro-bind", str(HERE), str(HERE)]
@@ -123,7 +126,9 @@ def sandbox_argv(argv: list[str], *, work: Path, staging: Path,
             continue
         seen.add(path)
         args += ["--ro-bind", str(path), str(path)]
-    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home), "LANG": "C.UTF-8",
+    # HOME is outside ~/.hermes: the trees live under it, and the suite's real-home guard refuses
+    # any I/O there, so hundreds of tests failed on both sides and could never show a regression.
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": "/var/tmp/home", "LANG": "C.UTF-8",
            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
     args += ["--clearenv"]
     for k, v in env.items():

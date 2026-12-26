@@ -29,7 +29,8 @@ what is still not true.
   per-checkout ones when anything provisions there, so none is left. The land's cron worker was also
   OOM-killed at its 4 GiB cap in the gate's type check.
 - **Fix**: the comparison builds the base environment in its own clone (`base_testenv`); the gate
-  builds one when the checkout has none; the suite budget is 14400 s; the deployer retries a failed
+  builds one when the checkout has none; the comparison sandbox's HOME is outside `~/.hermes` (the
+  suite's real-home guard failed hundreds of tests on both sides, hiding them); the suite budget is 14400 s; the deployer retries a failed
   test in `hermes update` (3 tries) instead of rejecting at once. Outside the repo,
   `~/.hermes/scripts/upstream_release_sync.sh` now runs the driver in a 24 GiB scope.
 - **Evidence**: the new tests; the 18:00 sync run succeeded inside the new scope. No comparison or

@@ -82,6 +82,21 @@ def test_the_comparison_and_the_gate_build_their_own_test_environment(
     assert seen == [tmp_path / "work" / "envbase", sync.repo]
 
 
+def test_the_comparison_sandbox_gives_the_suite_a_home_outside_the_hermes_tree(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The compared trees live under ~/.hermes, which the suite's real-home guard refuses to touch."""
+    home = tmp_path / "home"
+    work = home / ".hermes" / "cache" / "regress"
+    work.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(rc.shutil, "which", lambda _name: "/usr/bin/bwrap")
+
+    argv = rc.sandbox_argv(["true"], work=work, staging=tmp_path)
+
+    assert not Path(argv[argv.index("HOME") + 1]).is_relative_to(home / ".hermes")
+    assert (work / "vartmp" / "home").is_dir()
+
+
 def test_both_sandboxes_bind_an_install_whose_venv_python_links_into_the_tool_store(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The regression check provisions the test env under its own key; the venv's python is a symlink."""
