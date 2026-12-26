@@ -40,13 +40,15 @@ _RUN_MODE = frozenset({'finite', 'unattended'})
 _LOCAL_AUTOMATION = frozenset({'local_automation_v1'})
 # Sessions launched from an interactive local surface (classic CLI, TUI, Desktop, ACP editor): their
 # plain-text rows are prompt.submit input, whose observers settle a ``steered``/``cancelled`` row.
-# The label is read off the row by ``_launch_labels``: an owner-local row is STORED ``local`` with the
-# creating surface in ``created_source`` (session_local_title), while a chat migrated from main keeps
-# ``desktop`` in ``source`` and an older row keeps its creating label there. ``local`` itself is not a
-# surface and never admits a row on its own (session_policy._NOT_A_SURFACE).
+# An owner-local row is STORED ``local``: its binding names the launcher, and a row without one still
+# keeps the creating surface in ``created_source`` (session_local_title). A chat migrated from main
+# keeps ``desktop`` in ``source``. ``local`` itself is not a surface and never admits a row on its own
+# (session_policy._NOT_A_SURFACE).
 # cron, kanban, a2a and hosted-room (bot_room) producers read a saved result for every outcome they do
 # not name, so a transfer or replacement would strand them: never offered, refused by name.
 _INTERACTIVE_SOURCES = frozenset({'cli', 'tui', 'gui', 'desktop', 'acp'})
+# A producer's label rather than a surface of its own: for these the creating surface decides.
+_CREATOR_DECIDES = frozenset({'local', 'oneshot'})
 _UNREAD = object()
 
 
@@ -59,36 +61,32 @@ def handlers(connection):
             'prompt.resume_queue': partial(resume_queue, connection)}
 
 
-def _launch_labels(value):
-    """The surface labels a session's row records: the ``(source, created_source)`` pair ``_interactive``
-    cached, or a single label a caller seeded into ``launch_sources`` directly."""
-    if isinstance(value, str):
-        return frozenset({value})
-    return frozenset(label for label in value if label)
-
-
 def _interactive(authority, session_id):
-    """Whether the session was launched from an interactive local surface, read as the row's labels.
-    One read per session, cached, done by the readers of ``read_then_lock`` outside the stream lock.
-    ``sessions.get`` is the read that carries ``created_source`` (the picker columns do not), and on
-    the loop its usage barrier never waits (``flush_for_read``). Read into a local: a retirement may
-    drop the cached entry meanwhile."""
+    """Whether the session was launched from an interactive local surface. One label per session,
+    cached, read by the readers of ``read_then_lock`` outside the stream lock (read into a local: a
+    retirement may drop the entry meanwhile). ``list_row`` is the read that never flushes usage."""
     sources = authority.launch_sources
-    labels = sources.get(session_id, _UNREAD)
-    if labels is _UNREAD:
-        row = authority_persistence(authority).sessions.get(session_id)
-        if row is None:
+    label = sources.get(session_id, _UNREAD)
+    if label is _UNREAD:
+        store = authority_persistence(authority)
+        found = store.sessions.list_row(session_id)
+        if found is None:
             return False
-        source = row.source
-        if source == 'local':
-            # The transcript stores a routing label; the immutable binding records the actual
-            # launcher (e.g. gui). A local producer alone is not an interactive viewer.
+        label = found.source
+        if label == 'local':
+            # The transcript stores a routing label; the immutable binding records the actual launcher.
             try:
-                source = authority_persistence(authority).bindings.receipt(session_id).policy.get('source')
+                label = store.bindings.receipt(session_id).policy.get('source') or label
             except AuthorityRefusal:
-                return False
-        labels = sources[session_id] = (source, row.created_source)
-    return bool(_launch_labels(labels) & _INTERACTIVE_SOURCES)
+                pass
+        if label in _CREATOR_DECIDES:
+            # Only ``get`` carries the creating surface (a headless submit into a Desktop chat).
+            row = store.sessions.get(session_id)
+            label = (row.created_source if row is not None else None) or label
+            if label == 'local':
+                return False  # nothing names a surface yet: read again next time
+        sources[session_id] = label
+    return label in _INTERACTIVE_SOURCES
 
 
 def queued_controls(authority, row):
@@ -105,20 +103,17 @@ def queued_controls(authority, row):
     # Desktop sends its batch-clarification preference with plain input. Other per-turn
     # fields (model override, API text, author) must still travel as a whole turn.
     cli = payload.get('cli_turn_v1', {})
-    if (row.get('status') != 'queued' or cli not in ({}, {'clarify_batch': True})
-            or not isinstance(text, str) or not text.strip()
-            or (payload.get('display_v1') or {}).get('kind') == 'hidden'
-            or not _interactive(authority, row['target_session_id'])):
-        return []
     extra = set(payload) - _CARRIED_TEXT - {'cli_turn_v1'}
     run_mode_only = bool(extra) and extra <= _RUN_MODE and all(type(payload[key]) is bool for key in extra)
     local_automation = extra == _LOCAL_AUTOMATION and _automation_descriptor(payload) is not None
-    if run_mode_only or local_automation:
-        replaceable = False
-    elif extra:
+    if (row.get('status') != 'queued' or cli not in ({}, {'clarify_batch': True})
+            or not isinstance(text, str) or not text.strip()
+            or (payload.get('display_v1') or {}).get('kind') == 'hidden'
+            or (extra and not run_mode_only and not local_automation)
+            # Last: the only check that reads the store, and this runs on the event loop.
+            or not _interactive(authority, row['target_session_id'])):
         return []
-    else:
-        replaceable = True
+    replaceable = not extra
     # A quoted row cannot be steered as plain text: the transfer carries no display metadata, so the
     # quote (and the reply header the eventual turn persists) would be dropped. Editing it preserves.
     # Slash commands execute as commands rather than plain model text, so they cannot be steered either.
