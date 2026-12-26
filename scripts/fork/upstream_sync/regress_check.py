@@ -63,13 +63,21 @@ def report_id(state_dir: Path, tag: str, sha: str, base: str) -> str:
     return f"{tag}__{sha[:12]}__{base[:12]}__{resolution_hash(state_dir, tag, sha, base)}"
 
 
-def test_python_for(staging: Path) -> str:
-    """Newest test environment provisioned for the staging checkout (same as the gate uses)."""
-    home = Path(os.environ.get("HOME", str(Path.home())))
-    key = hashlib.sha256(str(staging.resolve()).encode("utf-8")).hexdigest()[:16]
-    pys = sorted((home / ".hermes" / "installs" / key / "test-environment").glob("*/venv/bin/python"),
-                 key=lambda q: q.stat().st_mtime, reverse=True)
-    return str(pys[0]) if pys else ""
+def base_testenv(staging: Path, work: Path, base: str, tag: str, state_dir: Path) -> tuple[str, str]:
+    """(test interpreter for the base tree, "") or ("", error), built from a clone of its own.
+
+    Borrowing the staging checkout's environment does not survive a run: pm retires it when anything
+    provisions in that checkout (an acked land), and its pooled layout leaves none there at all.
+    """
+    envbase = work / "envbase"
+    if not envbase.exists():
+        cloned = clone_at(staging, envbase, base)
+        if cloned:
+            return "", f"base environment clone: {cloned}"
+    prov = provision.provision_testenv(envbase, tag=tag, state_dir=state_dir)
+    if not prov.get("ok"):
+        return "", f"base test environment: {prov.get('error')}"
+    return str(prov["test_python"]), ""
 
 
 def install_dir_of(python: str) -> Path | None:
@@ -267,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jobs", type=int, default=12)
     parser.add_argument("--batch", type=int, default=25)
     parser.add_argument("--file-timeout", type=float, default=600.0)
-    parser.add_argument("--suite-timeout", type=float, default=9000.0)
+    parser.add_argument("--suite-timeout", type=float, default=14400.0)  # v1.1.1 merged ran out of 9000
     parser.add_argument("--sandbox", choices=["on", "off"], default="on")
     parser.add_argument("--keep-trees", action="store_true")
     args = parser.parse_args(argv)
@@ -279,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
     work.mkdir(parents=True, exist_ok=True)
     log = work / "worker.log"
     sandbox = args.sandbox == "on"
-    python = args.python or test_python_for(staging)
+    python = args.python
     report: dict = {"id": rid, "tag": tag, "sha": sha, "base": base, "started": now(), "mode": "report-only"}
     _write(work / "status.json", {"state": "running", "pid": os.getpid(), "started": report["started"]})
 
@@ -288,12 +296,16 @@ def main(argv: list[str] | None = None) -> int:
         _write(work / "report.json", report)
         _write(work / "status.json", {"state": "done", "finished": report["finished"], "verdict": verdict})
         if not args.keep_trees:
-            for sub in ("base", "merged"):
+            for sub in ("base", "merged", "envbase"):
                 shutil.rmtree(work / sub, ignore_errors=True)
         return 0
 
-    if not python or not Path(python).is_file():
-        return finish("error", error="no test environment for the staging checkout")
+    if not python:
+        python, err = base_testenv(staging, work, base, tag, state_dir)
+        if err:
+            return finish("provision_error", error=err)
+    if not Path(python).is_file():
+        return finish("error", error="no test environment for the base tree")
     merged, base_tree = work / "merged", work / "base"
     cloned = clone_at(staging, merged, base)
     if cloned:

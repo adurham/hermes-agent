@@ -62,6 +62,26 @@ def test_sandbox_argv_has_an_empty_home_binds_and_never_copies_the_callers_env(t
     assert offline is not None and "--unshare-net" in offline
 
 
+def test_the_comparison_and_the_gate_build_their_own_test_environment(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """pm's pooled layout keeps no interpreter under a checkout, and retires the old per-checkout ones."""
+    built = tmp_path / "python"
+    built.write_text("", encoding="utf-8")
+    seen: list[Path] = []
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(provision, "provision_testenv",
+                        lambda checkout, **_kw: seen.append(checkout) or {"ok": True, "test_python": str(built)})
+    monkeypatch.setattr(rc, "clone_at", lambda _src, dest, _rev: dest.mkdir(parents=True) or "")
+
+    assert rc.base_testenv(tmp_path / "staging", tmp_path / "work", "abc", "v1", tmp_path) == (str(built), "")
+
+    sync = drv.Sync(drv.parse_args(["--repo", str(tmp_path / "staging"), "--state-dir", str(tmp_path / "state")]))
+    env, tmp = sync.gate_env("abc", "v1")
+    drv.shutil.rmtree(tmp, ignore_errors=True)
+    assert env["HERMES_PYTHON"] == env["UPSTREAM_SYNC_TEST_PYTHON"] == str(built)
+    assert seen == [tmp_path / "work" / "envbase", sync.repo]
+
+
 def test_both_sandboxes_bind_an_install_whose_venv_python_links_into_the_tool_store(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The regression check provisions the test env under its own key; the venv's python is a symlink."""

@@ -248,6 +248,36 @@ def test_health_failure_without_a_pre_update_probe_does_not_reject(tmp_path: Pat
     assert TARGET in state2["rejected"]
 
 
+@pytest.mark.parametrize(("output", "rejected_at_once"), [
+    ("=== 1 failed, 57 passed in 85.80s ===\n=== 1 file with test failures ===", False),
+    ("error: could not resolve dependencies", True),
+])
+def test_a_failing_test_in_the_update_is_retried_and_other_failures_reject(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: str, rejected_at_once: bool) -> None:
+    fake = FakeDeployer(tmp_path, monkeypatch, update_rc=1)
+    real = fake.run_cmd
+
+    def run_cmd(argv: list[str], *, timeout: int = 120, cwd: Path | None = None):
+        proc = real(argv, timeout=timeout, cwd=cwd)
+        if Path(argv[0]).name == "hermes" and argv[1:2] == ["update"]:
+            return subprocess.CompletedProcess(argv, 1, output, "")
+        return proc
+
+    monkeypatch.setattr(fake, "run_cmd", run_cmd)
+    monkeypatch.setattr(fake, "rollback", lambda *_a: None)
+    monkeypatch.setattr(fake, "update_in_progress", lambda: "")
+    state: dict = {}
+
+    def attempt() -> None:
+        fake.update("v1.0.8", TARGET, TARGET, state, tmp_path / "allowed_signers")
+
+    attempt()
+    assert (TARGET in (state.get("rejected") or {})) is rejected_at_once
+    attempt()
+    attempt()
+    assert TARGET in state["rejected"]
+
+
 def test_deploy_mac_remote_mode_with_app_open_uses_gateway_health(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = FakeDeployer(tmp_path, monkeypatch, app_running=True, head=OLD, tip=TARGET, update_to=TARGET)
     stamp = _wire_env(tmp_path, fake, monkeypatch, remote=True, stamp=OLD)

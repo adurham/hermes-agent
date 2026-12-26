@@ -618,7 +618,18 @@ class Sync:
                              key=lambda q: q.stat().st_mtime, reverse=True)
                 if pys:
                     env["__HERMES_TEST_PYTHON"] = str(pys[0])
+            if "__HERMES_TEST_PYTHON" not in env and (built := self._build_gate_python(tag)):
+                env.pop("__HERMES_ACTIVATED", None)
+                env.update(dict.fromkeys(("UPSTREAM_SYNC_TEST_PYTHON", "HERMES_PYTHON", "__HERMES_TEST_PYTHON"), built))
         return env, tmp
+
+    def _build_gate_python(self, tag: str) -> str:
+        """pm's pooled layout keeps no interpreter under the checkout: build (or reuse) one for the gate."""
+        prov = provision.provision_testenv(self.repo, tag=tag, state_dir=self.state_dir)
+        if not prov.get("ok"):
+            self.log(f"{tag}: no test environment for the gate: {prov.get('error')}")
+            return ""
+        return str(prov.get("test_python") or "")
 
     def _sandbox_argv(self, argv: list[str], env: dict[str, str], tmp: Path) -> list[str] | None:
         bwrap = shutil.which("bwrap")

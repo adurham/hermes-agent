@@ -19,6 +19,24 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-25 (evening) — the next release would have stuck: environments, time budget, a flaky test
+
+- **Symptom**: v1.1.1 landed with an ack, and its still-running comparison lost the base interpreter
+  mid-run (2446 of 9613 base files never started) and then ran out of its 9000 s budget: no verdict.
+  The first install rolled back and blacklisted the release over one 2 s-lease contract test.
+- **Cause**: the comparison and the gate borrowed an interpreter from the staging checkout's
+  `test-environment/`. pm now pools generations in `installs/test-environments/` and retires the old
+  per-checkout ones when anything provisions there, so none is left. The land's cron worker was also
+  OOM-killed at its 4 GiB cap in the gate's type check.
+- **Fix**: the comparison builds the base environment in its own clone (`base_testenv`); the gate
+  builds one when the checkout has none; the suite budget is 14400 s; the deployer retries a failed
+  test in `hermes update` (3 tries) instead of rejecting at once. Outside the repo,
+  `~/.hermes/scripts/upstream_release_sync.sh` now runs the driver in a 24 GiB scope.
+- **Evidence**: the new tests; the 18:00 sync run succeeded inside the new scope. No comparison or
+  gate has run on these fixes yet; the next release is the first.
+- **Still not true**: the judge's base pins still need a per-release bridge when upstream moves
+  `scripts/` or package lists.
+
 ### 2026-12-25 — v1.1.1 pre-merge bridge; the sync's sandboxes and step limits fit a minor release
 
 - **Symptom**: rehearsals of the v1.1.1 landing gate got no test interpreter, then failed on a

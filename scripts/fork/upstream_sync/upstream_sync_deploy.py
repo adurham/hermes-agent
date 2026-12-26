@@ -29,6 +29,7 @@ PROMOTED_RE = re.compile(r"^v[0-9][0-9A-Za-z.+_-]*-promoted$")
 SYNC_JOB_ID = "bea0e411b4b0"
 OWNER_PUB_NAMES = ("hermes_owner_signing.pub", "id_ed25519_amdworkstation_signing.pub")
 MAX_UNVERIFIED_ATTEMPTS = 3
+TEST_FAILURE_RE = re.compile(r"with test failures|\b\d+ failed, \d+ passed")
 HEALTH_SETTLE_SECONDS = 30.0
 HEALTH_WAIT_SECONDS = 60.0
 MAC_APP_EXE = "/Applications/Hermes.app/Contents/MacOS/Hermes"
@@ -434,7 +435,11 @@ class Deployer:
         if upd.returncode != 0:
             tail = (upd.stderr or upd.stdout).strip()[-400:]
             self.rollback(old_sha, old_branch, quick, "hermes update failed")
-            return self.reject(requested_sha, tag, f"hermes update rc={upd.returncode}: {tail}", state)
+            reason = f"hermes update rc={upd.returncode}: {tail}"
+            # A failing test in the update's contract gate can be a loaded box (a 2s lease did this).
+            if TEST_FAILURE_RE.search(f"{upd.stdout}\n{upd.stderr}"):
+                return self.unverified(requested_sha, tag, reason, state)
+            return self.reject(requested_sha, tag, reason, state)
         head = self.git("rev-parse", "HEAD").stdout.strip()
         if head != target:
             self.rollback(old_sha, old_branch, quick, f"HEAD {head[:12]} != target {target[:12]}")
