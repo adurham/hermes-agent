@@ -40,15 +40,13 @@ class TestPromptBuilderLazyListing:
         if "lazy_listing" in skills:
             assert skills["lazy_listing"] is False
 
-    def test_lazy_listing_added_to_cache_key(self):
-        """lazy_listing is part of the skills prompt cache key tuple."""
-        import inspect
+    def test_lazy_listing_added_to_cache_key(self, tmp_path):
+        """Toggling lazy_listing must not serve the other mode's cached prompt."""
+        _write_skill(tmp_path, "alpha-skill", "The alpha workflow.")
 
-        from agent.prompt_builder import _build_skills_system_prompt_inner
-
-        source = inspect.getsource(_build_skills_system_prompt_inner)
-        assert "lazy_listing" in source
-        assert "_lazy_listing, tuple(sorted(compact_categories" in source
+        assert "<available_skills>" in _build(tmp_path, lazy=False)
+        assert "<available_skills>" not in _build(tmp_path, lazy=True)
+        assert "<available_skills>" in _build(tmp_path, lazy=False)
 
     def test_lazy_listing_short_circuits_when_true(self, tmp_path):
         """When lazy_listing is True the per-skill index is omitted entirely."""
