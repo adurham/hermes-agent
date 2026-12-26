@@ -13,8 +13,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from agent import turn_empty_response as ter
-from agent.conversation_loop import _EMPTY_TOOL_RESPONSE_NUDGE
-from agent.turn_empty_response import _THINKING_ONLY_STEERS
+from agent.conversation_loop import _CODEX_INCOMPLETE_NUDGE, _EMPTY_TOOL_RESPONSE_NUDGE
+from agent.turn_empty_response import _THINKING_ONLY_ESCALATION
 
 
 def _tool_defs():
@@ -95,24 +95,23 @@ def test_each_thinking_only_retry_sends_a_different_request(loop_agent):
     result = _run(loop_agent, [
         _tool_call_response(),   # tool round
         _thinking_only(),        # -> post-tool nudge
-        _thinking_only(),        # -> steer 1
-        _thinking_only(),        # -> steer 2
+        _thinking_only(),        # -> completion reminder
+        _thinking_only(),        # -> reminder + escalation
         _final(),
     ])
     create = loop_agent.client.chat.completions.create
     assert create.call_count == 5
-    # Requests: 0 initial, 1 after the tool round, 2 after the nudge, 3 after steer 1, 4 after steer 2.
-    nudged, steered_1, steered_2 = (_wire(create, i) for i in (2, 3, 4))
+    # Requests: 0 initial, 1 after the tool round, 2 after the nudge, 3 reminded, 4 escalated.
+    nudged, reminded, escalated = (_wire(create, i) for i in (2, 3, 4))
 
     assert _EMPTY_TOOL_RESPONSE_NUDGE in _text(nudged[-1])
-    assert _THINKING_ONLY_STEERS[0] not in _text(nudged[-1])
-    assert _THINKING_ONLY_STEERS[0] in _text(steered_1[-1])
-    assert _THINKING_ONLY_STEERS[1] not in _text(steered_1[-1])
-    assert _THINKING_ONLY_STEERS[1] in _text(steered_2[-1])
-    assert _text(nudged[-1]) != _text(steered_1[-1]) != _text(steered_2[-1])
+    assert _CODEX_INCOMPLETE_NUDGE in _text(reminded[-1])
+    assert _THINKING_ONLY_ESCALATION not in _text(reminded[-1])
+    assert _THINKING_ONLY_ESCALATION in _text(escalated[-1])
+    assert _text(nudged[-1]) != _text(reminded[-1]) != _text(escalated[-1])
     # The steer rides the canonical tail row as a request-local suffix: the wire keeps the
     # same row sequence on every recovery attempt and never gains a synthetic user/assistant row.
-    for w in (nudged, steered_1, steered_2):
+    for w in (nudged, reminded, escalated):
         assert [m["role"] for m in w] == [m["role"] for m in nudged]
         assert w[-1]["role"] == "tool"
     assert result["final_response"] == "All done."
@@ -123,8 +122,7 @@ def test_steer_scaffolding_never_reaches_the_final_transcript(loop_agent):
         _tool_call_response(), _thinking_only(), _thinking_only(), _final(),
     ])
     blob = "\n".join(_text(m) for m in result["messages"])
-    for steer in _THINKING_ONLY_STEERS:
-        assert steer not in blob
+    assert _THINKING_ONLY_ESCALATION not in blob
     assert not any(m.get("_thinking_steer") or m.get("_thinking_prefill") for m in result["messages"])
     assert result["final_response"] == "All done."
 
@@ -134,14 +132,14 @@ def test_tool_call_after_steer_pops_the_scaffolding(loop_agent):
     result = _run(loop_agent, [
         _tool_call_response(),   # tool round
         _thinking_only(),        # -> nudge
-        _thinking_only(),        # -> steer 1
+        _thinking_only(),        # -> completion reminder
         _tool_call_response(),   # model acts
         _final(),
     ])
     create = loop_agent.client.chat.completions.create
     assert create.call_count == 5
     last_wire = _wire(create, 4)
-    assert all(_THINKING_ONLY_STEERS[0] not in _text(m) for m in last_wire)
+    assert all(_CODEX_INCOMPLETE_NUDGE not in _text(m) for m in last_wire)
     assert last_wire[-1]["role"] == "tool"
     assert not any(m.get("_thinking_steer") or m.get("_thinking_prefill") for m in result["messages"])
     assert loop_agent._thinking_prefill_retries == 0
@@ -200,25 +198,21 @@ def test_steer_after_a_tool_result_rides_the_request_not_the_transcript():
     # The transcript itself is untouched: no synthetic assistant row, no stored steer row.
     assert messages == canonical
     # The outgoing copy gains one text suffix, never a new row.
-    assert suffix and _THINKING_ONLY_STEERS[0] in suffix
+    assert suffix and _CODEX_INCOMPLETE_NUDGE in suffix
     assert [m["role"] for m in wire] == ["user", "assistant", "tool"]
-    assert wire[-1]["content"].endswith(_THINKING_ONLY_STEERS[0])
+    assert wire[-1]["content"].endswith(_CODEX_INCOMPLETE_NUDGE)
     # And the send-time sanitizer leaves the alternation alone: tool -> tool is fine, tool -> user is not.
     assert [m["role"] for m in api_copy] == ["user", "assistant", "tool"]
 
 
-def test_steer_text_escalates_and_stops_at_the_last_entry():
+def test_the_second_reminder_escalates():
     agent = _ladder_agent()
     messages = [{"role": "user", "content": "go"}]
     hints = []
-    for _ in _THINKING_ONLY_STEERS:
+    for _ in range(2):
         _recover(agent, messages)
         hints.append(agent._empty_response_retry_hint)
-    assert _THINKING_ONLY_STEERS[0] in hints[0]
-    assert _THINKING_ONLY_STEERS[1] in hints[1]
-    assert hints[0] != hints[1]
-    # The ladder never asks for an entry past the last one.
-    assert [s for s in _THINKING_ONLY_STEERS if s in hints[-1]] == [_THINKING_ONLY_STEERS[-1]]
-    assert agent._thinking_prefill_retries == len(_THINKING_ONLY_STEERS)
+    assert hints == [_CODEX_INCOMPLETE_NUDGE, f"{_CODEX_INCOMPLETE_NUDGE}\n\n{_THINKING_ONLY_ESCALATION}"]
+    assert agent._thinking_prefill_retries == 2
     # Nothing was written into the transcript along the way.
     assert messages == [{"role": "user", "content": "go"}]
