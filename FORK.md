@@ -19,6 +19,15 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-25 — a message queued behind a background result looped the drain forever
+
+- **Symptom**: a background job's unread result and then a person's message queued during a turn:
+  at the turn boundary `_drain` re-claimed forever and the message never ran.
+- **Cause**: the people-before-wakes order (in since the v1.0.8 merge) lets the head carry a higher
+  `seq` than its batch followers, but `claim_session_input` asked for followers with `seq > head`.
+- **Fix**: the followers are the queued rows right after the head in claim order.
+- **Evidence**: the new parity test and upstream's `already_read[False-True]`, both red before.
+
 ### 2026-12-25 (evening) — the next release would have stuck: environments, time budget, a flaky test
 
 - **Symptom**: v1.1.1 landed with an ack, and its still-running comparison lost the base interpreter

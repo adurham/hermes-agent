@@ -147,6 +147,19 @@ def test_a_person_queued_behind_a_wake_is_claimed_first(backend, scope_a):
     assert claimed.admission_id == person.admission_id != wake.admission_id
 
 
+def test_a_person_and_an_older_wake_claim_as_one_batch(backend, scope_a):
+    """A batch follows the claim order, so a follower's ``seq`` can be LOWER than the head's. Asking for
+    a later one refused every such claim, and the drain re-read and retried forever."""
+    store, epoch = _store(backend, scope_a)
+    wake = _admit(store, epoch, 'automation:agent:main:local:dm:x', 'wake')
+    person = _admit(store, epoch, 'messaging:telegram:42', 'message')
+    claimed = store.admissions.claim(epoch=epoch, session_id=SESSION, head=person.admission_id,
+                                     batch=(wake.admission_id,))
+    assert claimed is not False
+    assert [claimed.admission_id, *(r.admission_id for r in claimed.batch)] == [person.admission_id,
+                                                                               wake.admission_id]
+
+
 @pytest.mark.parametrize('principal', ['Automation:x', 'AUTOMATION:x', 'automation_x', 'automationx',
                                        'x:automation:y', 'automation*'])
 def test_a_near_miss_principal_is_a_person_not_a_wake(backend, scope_a, principal):

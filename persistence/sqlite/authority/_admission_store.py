@@ -266,9 +266,10 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
             return None
         siblings = []
         if batch:
+            # "Right after the head" in claim order, not by seq: a person sorts ahead of an older wake.
             siblings = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' "
-                                    "AND seq>? ORDER BY " + _CLAIM_HEAD_ORDER_SQL + " LIMIT ?",
-                                    (session_id, row['seq'], len(batch))).fetchall()
+                                    "ORDER BY " + _CLAIM_HEAD_ORDER_SQL + " LIMIT ? OFFSET 1",
+                                    (session_id, len(batch))).fetchall()
             if tuple(sibling['admission_id'] for sibling in siblings) != batch:
                 return False
         # A person's Stop holds these rows until they resume the queue (``hold_session_queue``), across restarts.
