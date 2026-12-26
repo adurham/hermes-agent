@@ -54,8 +54,10 @@ what is still not true.
 - **Fix**: the comparison builds the base environment in its own clone (`base_testenv`); the gate
   builds one when the checkout has none; the comparison sandbox's HOME is outside `~/.hermes` (the
   suite's real-home guard failed hundreds of tests on both sides, hiding them); the suite budget is 14400 s; the deployer retries a failed
-  test in `hermes update` (3 tries) instead of rejecting at once. Outside the repo,
-  `~/.hermes/scripts/upstream_release_sync.sh` now runs the driver in a 24 GiB scope.
+  test in `hermes update` (3 tries) instead of rejecting at once. The cron wrapper
+  `upstream_release_sync.sh` runs the driver in a 24 GiB scope; it is tracked beside the driver and
+  `deploy.sh` installs it. A rollback's restart line says why it failed (its 180 s wait timing out
+  read as a bare `rc=127`).
 - **Evidence**: the new tests; the 18:00 sync run succeeded inside the new scope. No comparison or
   gate has run on these fixes yet; the next release is the first.
 - **Still not true**: the judge's base pins still need a per-release bridge when upstream moves

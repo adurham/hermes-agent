@@ -355,7 +355,9 @@ class Deployer:
             if imp.returncode != 0:
                 self.log(f"state restore failed: {(imp.stderr or imp.stdout).strip()[:300]}")
         restart = self.run_cmd([self.hermes, "gateway", "restart"], timeout=180)
-        self.log(f"rollback gateway restart rc={restart.returncode}")
+        # The reason matters: a restart still waiting for idle times out here and reads as rc=127.
+        why = "" if restart.returncode == 0 else f": {(restart.stderr or restart.stdout).strip()[-200:]}"
+        self.log(f"rollback gateway restart rc={restart.returncode}{why}")
 
     def reject(self, sha: str, tag: str, reason: str, state: dict, *, notify: bool = True) -> int:
         state.setdefault("rejected", {})[sha] = {"tag": tag, "at": now(), "reason": reason}

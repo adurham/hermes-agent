@@ -12,6 +12,8 @@ mkdir -p "$dst"
 for f in sync_upstream_release.py regress_check.py regress_suite.py gate.sh candidate_guards.sh patient_pre_push.py contract_overlay.py static_checks.py lockfile_check.py provision.py foreman_scan.py arm.sh; do
   install -m 0755 "$src/$f" "$dst/$f"
 done
+# The cron entry point sits one level above the pinned directory; ARMED still gates landing.
+install -m 0755 "$src/upstream_release_sync.sh" "$(dirname "$dst")/upstream_release_sync.sh"
 # Pin the Foreman detector beside the gate so the judge does not depend on ~/.hermes/plugins.
 rm -rf "$dst/foreman_plugin"
 mkdir -p "$dst/foreman_plugin"

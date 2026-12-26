@@ -40,8 +40,9 @@ Hardening carried by the driver:
   `--state-dir` keeps rehearsal state separate.
 
 Deployment: run `scripts/fork/upstream_sync/deploy.sh` from the fork checkout. It installs the
-three files plus `MANIFEST.sha256` into `~/.hermes/scripts/upstream_sync/`; the cron wrapper
-`~/.hermes/scripts/upstream_release_sync.sh` runs that pinned copy with `--mode report`.
+driver files plus `MANIFEST.sha256` into `~/.hermes/scripts/upstream_sync/`, and the cron wrapper
+`upstream_release_sync.sh` beside that directory. The wrapper runs the pinned copy with `--mode land`
+in its own 24 GiB scope: a cron worker is capped at 4 GiB, where the gate's type check is OOM-killed.
 
 Rollback note (revert trap): reverting a landed release merge does not remove the tag from
 `main`'s ancestry, so the sync would keep recording it as `merged` and later merges would omit
