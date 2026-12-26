@@ -19,6 +19,20 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-25 — queued messages in some desktop chats lost Steer and Edit; fork-only test failures
+
+- **Symptom**: no Steer/Edit on a queued message in a desktop chat whose row has no binding receipt
+  (15 of 91 recent ones).
+- **Cause**: the v1.0.8 merge put upstream's binding lookup, which stops when there is none, in front
+  of the fork's creating-surface check. The fork's own tests had been red since.
+- **Fix**: the creating surface counts when no binding names one; rows that get no verb are ruled out
+  before any store read (upstream's order), which the loop guard needed.
+- **Also cleared**: the other fork-only failures that were real (two test files that hung on the idle
+  reaper, untranslated kanban ping, undocumented settings, a stale contract, small merge drift).
+- **Expected to stay red against plain upstream**: tests of CI config (own `.github`), of strict
+  first-in order (people jump ahead of wakes), the 10 s connect cap's request snapshots, stubs that
+  do not take `order=`, the uncharged restart of a kanban attempt, and the parsed-config cache.
+
 ### 2026-12-25 — a message queued behind a background result looped the drain forever
 
 - **Symptom**: a background job's unread result and then a person's message queued during a turn:

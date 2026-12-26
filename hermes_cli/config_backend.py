@@ -300,12 +300,17 @@ class FileBackend:
     def read_path(path: Path) -> Any:
         import copy
 
-        from utils import fast_safe_load
+        from agent.safe_worker_policy import worker_config_snapshot
+        from utils import fast_safe_load, file_cache_version, file_signature
         cache = FileBackend._READ_PATH_CACHE
-        # Not file_signature: a same-size in-place rewrite inside one timestamp tick keeps
-        # mtime/ctime/size/inode, and the racy content digest is what makes that rewrite miss.
-        # The routed version, so a sealed worker's read adds no open of the profile file.
-        cache_key = config_cache_version(path)
+        # file_cache_version, not file_signature: a same-size in-place rewrite inside one
+        # timestamp tick keeps mtime/ctime/size/inode, and the racy content digest is what
+        # makes that rewrite miss. A sealed worker skips the digest (as ``cache_version``
+        # does), so its read adds no open of the profile file. Local file only: no routing.
+        if worker_config_snapshot() is not None:
+            cache_key = (*file_signature(path.stat()), "")
+        else:
+            cache_key = file_cache_version(path)
         path_key = str(path)
         entry = versioned_cache_entry(cache, path_key, cache_key)
         if entry is not None:
