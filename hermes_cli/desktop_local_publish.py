@@ -93,9 +93,7 @@ def _build_app(project_root: Path, output_dir: Path) -> Path:
 
     desktop_dir = project_root / "apps" / "desktop"
     env = source_build_env(os.environ, explicit=True)
-    pnpm = shutil.which("pnpm", path=env["PATH"])
-    if not pnpm:
-        raise RuntimeError("pnpm was not found in the source build environment")
+    pnpm = "pnpm"  # found on env's PATH, which PM composed (its own copy first)
     prepare_source_dependencies(project_root, ("ui-tui", "web", "apps/desktop"), env=env, explicit=True)
     build_env = dict(env)
     for key in ("CSC_LINK", "CSC_KEY_PASSWORD", "APPLE_SIGNING_IDENTITY"):

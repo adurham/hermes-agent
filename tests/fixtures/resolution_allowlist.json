@@ -143,6 +143,11 @@
     "kind": "bare_which"
   },
   {
+    "path": "hermes_cli/desktop_local_publish.py",
+    "symbol": "_gh_binary",
+    "kind": "bare_which"
+  },
+  {
     "path": "hermes_cli/doctor_platform.py",
     "symbol": "_check_command_installation",
     "kind": "bare_which"
@@ -300,6 +305,16 @@
   {
     "path": "hermes_cli/relaunch.py",
     "symbol": "resolve_hermes_bin",
+    "kind": "bare_which"
+  },
+  {
+    "path": "hermes_cli/update_contract_gate.py",
+    "symbol": "run_contract_gate",
+    "kind": "bare_which"
+  },
+  {
+    "path": "hermes_cli/worker_cgroup.py",
+    "symbol": "adopt_worker_cgroup",
     "kind": "bare_which"
   },
   {

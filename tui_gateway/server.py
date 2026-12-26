@@ -290,6 +290,10 @@ _idle_reaper_lock = threading.Lock()
 _idle_reaper_thread: Optional[threading.Thread] = None
 
 
+# The reaper's own seam: code that runs ``threading.Thread`` targets inline must not capture an endless loop.
+_IdleReaperThread = threading.Thread
+
+
 def _start_idle_reaper() -> None:
     """Start this backend's idle reaper ONCE, when it first serves a session.
 
@@ -314,7 +318,7 @@ def _start_idle_reaper() -> None:
                 with contextlib.suppress(Exception):
                     _reap_idle_sessions()
 
-        _idle_reaper_thread = threading.Thread(
+        _idle_reaper_thread = _IdleReaperThread(
             target=_loop, name=_IDLE_REAPER_THREAD_NAME, daemon=True)
         _idle_reaper_thread.start()
 

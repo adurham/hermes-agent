@@ -6460,7 +6460,9 @@ def _wire_timeout(timeout: Any) -> Any:
     if seconds <= 0:
         return timeout
     # Never RAISE the connect budget above the caller's own: a deliberately tiny timeout stays tiny.
-    return httpx.Timeout(seconds, connect=min(_AUX_CONNECT_TIMEOUT_SECONDS, seconds))
+    # The budget keeps the caller's number type, so a log still says "30s" and not "30.0s".
+    budget = timeout if isinstance(timeout, (int, float)) else seconds
+    return httpx.Timeout(budget, connect=min(_AUX_CONNECT_TIMEOUT_SECONDS, seconds))
 
 
 def _is_positive_timeout(timeout: Any) -> bool:

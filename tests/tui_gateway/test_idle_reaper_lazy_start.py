@@ -132,7 +132,7 @@ def test_reaper_start_is_idempotent_and_names_its_thread(monkeypatch):
             return self._alive
 
     monkeypatch.setattr(server, "_idle_reaper_thread", None)
-    monkeypatch.setattr(server.threading, "Thread", _FakeThread)
+    monkeypatch.setattr(server, "_IdleReaperThread", _FakeThread)
 
     server._ensure_idle_reaper_started()
     first = server._idle_reaper_thread

@@ -1567,6 +1567,20 @@ Plugin engines are **never auto-activated** — you must explicitly set `context
 
 See [Memory Providers](./features/memory-providers.md) for the analogous single-select system for memory plugins.
 
+## Settings specific to this fork
+
+| Key | Default | What it does |
+|---|---|---|
+| `agent.turn_contract` | `false` | A turn that used tools closes by calling `end_turn` instead of just writing text. |
+| `agent.turn_continuations` | `20` | Ceiling on how often a turn is handed back to the model because it closed with work it still owns. `0` delivers any close as written. |
+| `agent.done_claim_gate` | `true` | With the turn contract on, a `done` close that admits open work is judged and sent back. |
+| `agent.done_claim_max_refusals` | `1` | How many times per turn such a `done` is refused before it is delivered anyway. |
+| `approvals.smart_judgeable_classes` | `[]` | Extra dangerous-command classes the smart approval judge may decide; all others stay manual. Only `osascript.literal_wrapped` exists today. |
+| `desktop.nav_rail_width` | `64` | Width in pixels (62–112) of the collapsed sidebar icon rail; the macOS window buttons follow it. |
+| `display.new_tab_target` | `agent` | What ⌘T opens: `agent` (a Hermes tab) or `workspace` (the selected bot). |
+| `fallback.on_policy_refusal` | `false` | Whether a model's safety refusal may move the turn to the fallback chain. When off, the refusal is shown to you. |
+| `skills.lazy_listing` | `false` | Leave the skills index out of the system prompt; the model finds skills with `skills_list` and `skill_view`. |
+
 ## Iteration Budget
 
 When the agent is working on a complex task with many tool calls, it can burn through its iteration budget when you set one (`agent.max_turns`; unlimited by default). Hermes does **not** inject mid-task pressure warnings — earlier builds warned the model at 70%/90% budget, which caused models to abandon complex tasks prematurely and was removed in April 2026.

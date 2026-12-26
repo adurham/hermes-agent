@@ -12,7 +12,7 @@ import queue
 import threading
 import time
 from agent.i18n import t
-from agent.turn_failure_copy import FAILED_TURN_NOTICE, failed_turn_notice
+from agent.turn_failure_copy import failed_turn_notice
 from session_rules.turns import FAILED_TURN_DISPLAY_KIND, OPEN_TURN_TAIL_ROLES, PARTIAL_FAILED_TURN_NOTICE
 from agent.session_activity import format_iteration_progress
 from contextlib import nullcontext, suppress
@@ -363,7 +363,6 @@ class GatewayTurnPersistenceMixin:
         (``agent/conversation_loop.py::_close_durable_failed_turn``) agree on what an interrupt is:
         a stop, not a failed request — "your request was not processed" must never be what a user
         reads after pressing Stop."""
-        import inspect
         from gateway.media_repair import _current_turn_messages
         # Compaction resets the persistence offset to zero to rewrite history, not to
         # attribute retained tool calls to this turn. Prefer the agent's result anchor.
@@ -373,22 +372,12 @@ class GatewayTurnPersistenceMixin:
             turn_messages = messages[start:]
         else:
             turn_messages = _current_turn_messages(messages, agent_result.get("history_offset", 0))
-        # The interrupt-aware family is S1's half of this package; on a tree without it the writer
-        # keeps v1.0.0's two-way choice instead of raising into the failed-turn path.
-        if 'interrupted' in inspect.signature(failed_turn_notice).parameters:
-            return failed_turn_notice(
-                turn_messages,
-                interrupted=bool(agent_result.get("interrupted")),
-                turn_exit_reason=agent_result.get("turn_exit_reason"),
-                interrupt_reason=agent_result.get("interrupt_reason"),
-            )
-        if any(
-            message.get("role") == "tool"
-            or (message.get("role") == "assistant" and message.get("tool_calls"))
-            for message in turn_messages
-        ):
-            return PARTIAL_FAILED_TURN_NOTICE
-        return FAILED_TURN_NOTICE
+        return failed_turn_notice(
+            turn_messages,
+            interrupted=bool(agent_result.get("interrupted")),
+            turn_exit_reason=agent_result.get("turn_exit_reason"),
+            interrupt_reason=agent_result.get("interrupt_reason"),
+        )
 
     async def _hmwa_close_failed_turn(self, session_id, notice):
         """Append the gateway-owned assistant boundary iff the durable tail is open (a user row, or the

@@ -564,7 +564,7 @@ def _route_overrides(route: Any) -> dict[str, Any]:
         "override_reasoning_effort": route.reasoning_effort, "profile_home": route.profile_home,
         # The route's label is the persona/option name the roster shows; unlabelled (default backend) routes
         # dispatch with no persona identity, exactly like a bare fork dispatch.
-        "route_label": route.label,
+        "route_label": getattr(route, "label", None),
         "route_instructions": getattr(route, "instructions", None), "route_toolsets": getattr(route, "toolsets", None),
     }
 
