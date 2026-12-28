@@ -19,6 +19,14 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-27 — Fallback notice: same-route retries stay quiet, named entries print their own name
+
+- **Symptom**: a transient timeout to ollama.com printed `⚠️ Model fallback: deepseek-v4.1-flash:1214 via custom could not respond (request timeout: Connection error.); using deepseek-v4.1-flash:1214 via ollama-cloud-team.` — both halves were the same route (the first `fallback_providers` entry repeats the primary model on the same endpoint), and the configured named entry printed as `custom`.
+- **Cause**: `try_activate_fallback` built the notice unconditionally from `old_provider = agent.provider`, which is the runtime billing-class label `custom` for every named `providers:` entry, and never compared the candidate route with the failed route. Wording reviewed with a Fable 5.2 guarded consult: show the notice only when the answering route actually changes, and name the entry, not the billing class.
+- **Fix**: `agent/chat_completion_helpers.py` compares the bound fallback route with the failed route (model + normalized `base_url`, via `hermes_cli.route_identity.normalize_route_base_url`). Same route → log-only silent retry: no chat notice, and no `_provider_fallback_active` / `_provider_fallback_route` provenance (so no "Primary model restored" line follows). Different route → the notice keeps its template but the old side goes through `hermes_cli.fallback_config.effective_runtime_provider`, printing the entry's `requested_provider` (e.g. `ollama-cloud-team`) instead of `custom`.
+- **Evidence**: new `tests/agent/test_fallback_notice_route_identity.py` (2 tests, both red on the base tree and passing with the change); related fallback suite `scripts/run_tests.sh` 9 files / 87 tests pass.
+- **Still not true**: the init-time `⚠️ Provider fallback:` line (`pre_agent_fallback_notice`) is unchanged — its callers pass provider names, not the runtime label.
+
 ### 2026-12-27 — Foreman overlay 0008: a single-branch push read the whole history when main shares none
 
 - **Symptom**: pushing the hardwared fix to `adurham/sunnypilot` `dev` (`git push adurham <sha>:refs/heads/dev`)

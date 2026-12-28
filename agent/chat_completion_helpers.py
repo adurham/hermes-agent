@@ -2016,12 +2016,16 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
     from agent.fallback_cooldown import (
         _arm_primary_restore_hold, _arm_rate_limit_cooldown, _fallback_chain_exhausted, switch_deferred_by_reset,
     )
-    from agent.fallback_notice import announce_fallback_switch, fallback_trigger_text
+    from agent.fallback_notice import announce_fallback_switch_for_route
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
     # Captured before this walk mutates it: a chain failover away from an already active
     # fallback means the primary was not the failing source (the anti-flap hold must not arm).
     was_fallback_active = bool(getattr(agent, "_fallback_activated", False))
+    # The route the failed request ran on. A fallback entry landing on the same model + endpoint
+    # is a retry, not a provider switch (no chat notice); a chained move still reports this route.
+    failed_requested = str(getattr(agent, "requested_provider", "") or "")
+    failed_base_url = str(getattr(agent, "base_url", "") or "")
     cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
     while True:
         if agent._fallback_index >= len(agent._fallback_chain):
@@ -2048,22 +2052,11 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             fb_model = agent.model  # normalized by the binder
             rewrite_prompt_model_identity(agent, fb_model, fb_provider)
 
-            notice = (
-                f"⚠️ Model fallback: {old_model} via {old_provider} could not respond "
-                f"({fallback_trigger_text(agent, reason)}); using {fb_model} via {fb_provider}.")
             hold_seconds = _arm_primary_restore_hold(agent, reason, was_fallback_active=was_fallback_active)
-            if cooldown_seconds is not None:
-                remaining = max(0, math.ceil(agent._rate_limited_until - hermes_time.deadline_clock()))
-                notice += f" Primary retry eligible in ~{remaining} s; recovery is not guaranteed."
-            elif hold_seconds is not None:
-                notice += (
-                    f" Primary restore probe held ~{math.ceil(hold_seconds)} s "
-                    f"(anti-flap guard); recovery is not guaranteed.")
-            announce_fallback_switch(agent, notice)
-            # ``_fallback_activated`` is also reused by `/model --once` restoration; separate
-            # provenance so the restore path only emits a recovery notice after a real fallback.
-            agent._provider_fallback_active = True
-            agent._provider_fallback_route = (str(fb_model), str(fb_provider))
+            announce_fallback_switch_for_route(
+                agent, old_model=old_model, old_provider=old_provider, fb_model=fb_model,
+                fb_provider=fb_provider, failed_requested=failed_requested, failed_base_url=failed_base_url,
+                reason=reason, cooldown_seconds=cooldown_seconds, hold_seconds=hold_seconds)
             _log_fallback_activated(agent, reason, old_model, old_provider, fb_model, fb_provider)
             from hermes_cli.observability.shared_metrics_events import record_fallback
             record_fallback(from_provider=old_provider, to_provider=fb_provider, reason=reason)

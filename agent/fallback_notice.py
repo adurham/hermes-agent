@@ -9,7 +9,9 @@ while the turn runs. The error handler that classified the failure records the p
 from __future__ import annotations
 
 import logging
+import math
 
+import hermes_time
 from agent.error_classifier import FailoverReason
 
 logger = logging.getLogger(__name__)
@@ -114,6 +116,48 @@ def announce_primary_restored(agent, previous_model: str, previous_provider: str
             f"fallback {previous_model} via {previous_provider} is no longer active.")
     except Exception:  # health: allow BLE001 -- a surface failure must never undo a successful restore
         logger.debug("primary restored notice failed to emit", exc_info=True)
+
+
+def announce_fallback_switch_for_route(
+    agent, *, old_model, old_provider, fb_model, fb_provider, failed_requested, failed_base_url,
+    reason, cooldown_seconds=None, hold_seconds=None,
+) -> bool:
+    """Show the switch notice and record fallback provenance for one bound candidate.
+
+    Returns True for a real switch (a different route) and False for a same-model, same-endpoint
+    retry: that is not a provider change, so no chat notice is shown and no fallback provenance
+    is recorded (no "Primary model restored" line either). A named ``providers:`` entry reports
+    its runtime billing-class label "custom"; the notice names the entry the user picked instead.
+    """
+    from hermes_cli.route_identity import normalize_route_base_url
+    from hermes_cli.fallback_config import effective_runtime_provider
+    old_name = effective_runtime_provider(
+        None, {"provider": old_provider, "requested_provider": failed_requested})
+    same_route = (
+        str(old_model or "").strip().lower() == str(fb_model or "").strip().lower()
+        and normalize_route_base_url(failed_base_url) == normalize_route_base_url(agent.base_url)
+    )
+    if same_route:
+        logger.info(
+            "Fallback: %s via %s is the same model and endpoint that just failed; retrying silently",
+            fb_model, old_name or old_provider)
+        return False
+    notice = (
+        f"⚠️ Model fallback: {old_model} via {old_name or old_provider} could not respond "
+        f"({fallback_trigger_text(agent, reason)}); using {fb_model} via {fb_provider}.")
+    if cooldown_seconds is not None:
+        remaining = max(0, math.ceil(agent._rate_limited_until - hermes_time.deadline_clock()))
+        notice += f" Primary retry eligible in ~{remaining} s; recovery is not guaranteed."
+    elif hold_seconds is not None:
+        notice += (
+            f" Primary restore probe held ~{math.ceil(hold_seconds)} s "
+            f"(anti-flap guard); recovery is not guaranteed.")
+    announce_fallback_switch(agent, notice)
+    # ``_fallback_activated`` is also reused by `/model --once` restoration; separate provenance
+    # so the restore path only emits a recovery notice after a real fallback.
+    agent._provider_fallback_active = True
+    agent._provider_fallback_route = (str(fb_model), str(fb_provider))
+    return True
 
 
 def announce_fallback_switch(agent, notice: str) -> None:
