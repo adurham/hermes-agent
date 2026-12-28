@@ -33,6 +33,42 @@ patch is reported as not applying) and leaves no `.orig` files.
 | `0005-multi-ref-release-exclusion.patch` | A branch in a multi-branch push with no remote-tracking tip is read from the base branch by `_multi_ref_report`'s bare `detector.scan_range` call, which skipped the verified upstream release exclusion: a push of `main` + a merged-release branch blocked on the release's own skip markers/fixtures/deletions (`git push origin main merge/v1.0.4`, v1.0.4 merge). It now verifies the release for that head (sharing the push's cached upstream listing) and passes `exclude` + the note, as the single-branch path does. Below. |
 | `0006-fd-redirection-is-not-a-refspec.patch` | `gate.tokenize` flushed a file-descriptor prefix as its own word before `<`/`>`, so `git push origin main merge/v1.0.4 2>&1` parsed `2` as an extra refspec and asked a person to approve `2`, which Foreman cannot resolve to a commit. Unquoted digits written against a redirection are now absorbed as its descriptor and no word is emitted; quoted or escaped digits stay words. Below. |
 | `0007-patch-file-skips-marked-by-message.patch` | **Prepared, not active: apply it only after Adam's go.** A `test-skipped` finding in the text of a `.patch` or `.diff` file could never be marked, so no person could allow it: the marker has to sit on the line, and there it changes the patch. A commit-message line `foreman:allow <path>: <reason>` that names the file now marks it. It then waits for `/foreman allow <id>` like any marked finding. Below. |
+| `0008-single-branch-push-reads-its-remote-tip.patch` | A push of one branch by commit (`git push origin <sha>:refs/heads/dev`) or of a branch with no upstream configured was read from the base branch (`head@{upstream}` only). In a fork whose prebuilt channel shares no history with main, `base_ref` finds no merge-base, so the whole history was read against the empty tree as one diff (74 MB, 3,932 paths on adurham/sunnypilot's dev); the 18 s hook budget ran out and an ordinary push asked a person to approve what Foreman could not inspect. A new branch at a commit the remote already had was read the same way, so an old, already-pushed skip marker blocked it (and a deleted test was not seen!). Now a single branch plan resolves its destination's remote-tracking tip and reads `tip..head` like the multi-branch path; a new branch reads from the newest remote-tracking branch of that remote already contained in the head. Below. |
+
+## 0008
+
+Found on 2026-12-28 while pushing the hardwared fix to `adurham/sunnypilot` `dev` from the prebuilt `push-wt`
+clone: `git push adurham <sha>:refs/heads/dev` (with `2>&1 | tail -3 | cut -c1-160`) showed Adam a "Foreman could
+not inspect `git push` ... `git diff` timed out" approval card, and his "go" only went through after an approval.
+That clone's `dev` and `main` have unrelated histories (every prebuilt commit is a fresh tree; `dev` is
+force-updated), so `repo.base_ref(head)` returned no merge-base at all and `detector.scan_range(repo, None, head)`
+read the WHOLE history against the empty tree: `git diff -M` 74 MB / 3,932 paths (against 928 bytes for the correct
+`f66421e975..e2dea0e09`), `git log -p --cc` over 96 prebuilt commits; on this box that is 18 s+ under load and it
+also hit a missing alternate object (`fatal: unable to read 22283c75...`). The multi-branch path added by 0004
+already resolved each branch plan's `refs/remotes/<remote>/<dst>` tip; the single-branch path only asked
+`head@{upstream}`, which a sha has none of and a branch without an upstream config has none of either.
+
+- `_push_report`: a single branch plan now resolves the destination's remote-tracking tip
+  (`refs/remotes/<remote>/<dst>`) and, when it is an ancestor of what goes, reads `tip..head` via
+  `_published_push_report` (a tip equal to the head publishes nothing and returns no report). Used only when the
+  destination is certain (`_destination_certain`): an explicit `src:dst`, or one plain branch name with
+  `push.default` simple/current and no `remote.<name>.push` / `.mirror` in config or `-c`.
+- `_already_on_remote`: fallback base when `base_ref` yields none — the newest remote-tracking branch of that
+  remote already contained in the head (every commit under it is already on the remote), so a new branch
+  (`git push origin <sha>:refs/heads/rollback/...`) at an existing commit or above it is read for what it adds.
+  Used by both the single- and multi-branch paths; no such branch leaves the whole-history read as before.
+
+Measured on the real `push-wt` clone (copy at the failing state, `refs/remotes/adurham/dev` = `f66421e975`):
+the exact screenshot command went from 18 s → approval card to 0.24 s → `None` (clean); the rollback-ref push
+that took 95.9 s went to 0.40 s → `None`; `32b24b4efe:dev` 0.25 s → `None`.
+
+Tests: `tests/0008-single-branch-push-reads-its-remote-tip-tests.patch` applies on top of the 0004-0007 test
+patches; it adds `PushToTheChannelTheRemoteTracks` to `tests/test_gate.py` (4 tests: an orphan prebuilt channel
+with a skip marker already on the remote, pushed clean by sha and by branch name passes; a dropped test blocks as
+`test-deleted`; a new branch at a commit the remote already has passes; a new branch with a clean commit passes
+and with a dropped test blocks). All 4 fail on the commit before this one (old code blocked the clean push on the
+already-published skip and returned clean for the dropped test). With the series applied: `test_gate`,
+`test_many_branches`, `test_detector` 242 passed; `test_pipeline`, `test_sarif_gate`, `test_sarif` 114 passed.
 
 ## 0007
 

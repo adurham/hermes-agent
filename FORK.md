@@ -19,6 +19,37 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-27 — Foreman overlay 0008: a single-branch push read the whole history when main shares none
+
+- **Symptom**: pushing the hardwared fix to `adurham/sunnypilot` `dev` (`git push adurham <sha>:refs/heads/dev`)
+  showed Adam a "Foreman could not inspect `git push` ... `git diff` timed out — approve only if you have checked
+  the change yourself" card; every `dev` push and every new `rollback/...` ref push in the prebuilt `push-wt`
+  clone did the same (18 s budget → approval; the rollback push took 95.9 s end to end).
+- **Cause**: the single-branch path asked only `head@{upstream}`. A sha has no upstream, and a branch without
+  `branch.<name>.remote` has none either; `repo.base_ref(head)` then found no merge-base with `main` (prebuilt
+  `dev` commits are fresh trees with no history in common with the source line), so `detector.scan_range(None,
+  head)` read the whole 96-commit history against the empty tree: `git diff -M` 74 MB / 3,932 paths (the correct
+  `f66421e975..e2dea0e09` is 928 bytes), `git log -p --cc` also hit a missing alternate object. The multi-branch
+  path (0004) already resolved each plan's `refs/remotes/<remote>/<dst>` tip; the single path never did.
+- **Fix**: `scripts/fork/foreman_overlay/0008-single-branch-push-reads-its-remote-tip.patch`. `gate._push_report`
+  resolves the single branch plan's destination tip and reads `tip..head` when it is an ancestor (a tip equal to
+  the head publishes nothing); only when the destination is certain (explicit `src:dst`, or plain branch name
+  with `push.default` simple/current and no `remote.<name>.push`/`.mirror`). `gate._already_on_remote` supplies
+  the base `base_ref` cannot name: the newest remote-tracking branch of that remote already contained in the head
+  (so a new branch at an already-pushed commit is empty, and above it reads only what it adds). Same fallback in
+  the multi-branch path.
+- **Evidence**: on a copy of the real `push-wt` at the failing state, the screenshot command 18 s → 0.24 s and
+  `None` (clean); rollback-ref push 95.9 s → 0.40 s `None`; `32b24b4efe:dev` 0.25 s `None`. 4 new tests in
+  `tests/test_gate.py` (`PushToTheChannelTheRemoteTracks`) fail on the old tree (old code blocked the clean push
+  on an already-published skip marker and returned clean for a dropped test) and pass with the patch;
+  `test_gate` + `test_many_branches` + `test_detector` 242 passed; `test_pipeline` + `test_sarif_gate` +
+  `test_sarif` 114 passed.
+- **Still not true**: a push of a genuinely unreferenced prebuilt history (no base-branch merge-base and no
+  remote-tracking ancestor) still reads whole and can meet the 18 s budget; `push.default=upstream/tracking` with
+  a plain branch name still reads from upstream as before (deliberate: that setting sends the branch elsewhere).
+  The installed plugin carries the overlay after `apply.sh`; the running gateway reloads it with
+  `reload-plugins` and old processes keep the old module until their next reload.
+
 ### 2026-12-25 — queued messages in some desktop chats lost Steer and Edit; fork-only test failures
 
 - **Symptom**: no Steer/Edit on a queued message in a desktop chat whose row has no binding receipt

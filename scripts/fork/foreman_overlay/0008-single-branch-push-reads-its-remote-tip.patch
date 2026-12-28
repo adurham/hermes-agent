@@ -1,0 +1,88 @@
+--- a/foreman/gate.py
++++ b/foreman/gate.py
+@@ -1352,6 +1352,22 @@
+             head = src
+     if not repo.try_git("rev-parse", "--verify", "-q", head + "^{commit}"):
+         return None  # nothing to push
++    # The branch the command names on the remote may already be there: read this push from its remote-tracking
++    # tip, as a push of several branches does for each of them. Only `head@{upstream}` looked at the local
++    # branch's configured upstream, so a commit pushed by sha to a branch (`git push origin <sha>:dev`) or a
++    # branch with no upstream configured fell through to the base branch. Where the prebuilt branches share no
++    # history with it (a fork force-updating a prebuilt channel), there is no base at all: the whole history was
++    # read as one diff (74 MB, 3,932 paths here), the hook's 18 s ran out, and an ordinary push asked a person.
++    if len(plans) == 1 and plans[0][0] == "branch" and not other and not unread \
++            and _destination_certain(repo, remote, positional, act):
++        dst = plans[0][2]
++        head_sha = repo.try_git("rev-parse", "--verify", "-q", head + "^{commit}")
++        tip = repo.try_git("rev-parse", "--verify", "-q", "refs/remotes/%s/%s^{commit}" % (remote, dst))
++        if tip and head_sha:
++            if tip == head_sha:
++                return None  # the remote already has this commit: the branch publishes nothing
++            if _is_ancestor(repo, tip, head_sha):
++                return _published_push_report(repo, head, tip, "%s/%s" % (remote, dst))
+     upstream = repo.try_git("rev-parse", "--verify", "-q", head + "@{upstream}^{commit}")
+     upstream_ref = repo.try_git("rev-parse", "--symbolic-full-name", head + "@{upstream}") or ""
+     # Only a remote-tracking upstream is a base: a local branch set as upstream (`git branch -u rig2`) at HEAD would
+@@ -1372,6 +1388,8 @@
+         else:
+             return _published_push_report(repo, head, upstream)
+     base, label = repo.base_ref(head)
++    if base is None:
++        base, label = _already_on_remote(repo, remote, head)
+     exclude, tags = _verified_upstream_release_commits(repo, head)
+     report = detector.scan_range(repo, base, head, scope="push", base_label=label, exclude=tuple(exclude))
+     if exclude:
+@@ -1379,6 +1397,44 @@
+     return report
+ 
+ 
++def _destination_certain(repo: Repo, remote: str, positional: list, act: Action) -> bool:
++    """The destination the plan names is the one git writes: the refspec names it (``src:dst``, a colon and a
++    destination), or the command gives one plain branch name and no setting sends it elsewhere (push.default
++    simple/current, no ``remote.<name>.push`` or ``.mirror``; a ``-c`` of any of them is a doubt too)."""
++    if len(positional) == 2:
++        spec = _spec(positional[1])
++        if ":" in spec:
++            return bool(spec.partition(":")[2])  # a destination named in full; an empty one is not such a push
++    default = (repo.try_git("config", "--get", "push.default") or "simple").strip().lower()
++    if default not in ("simple", "current"):
++        return False
++    for item in act.inline_config:
++        item = item.strip().lower().replace(" ", "")
++        if item.startswith("push.default="):
++            if item.split("=", 1)[1] not in ("simple", "current"):
++                return False
++        elif item.startswith(("remote.%s.push=" % remote.lower(), "remote.%s.mirror=" % remote.lower())):
++            return False
++    return not (repo.try_git("config", "--get-all", "remote.%s.push" % remote)
++                or repo.try_git("config", "--get", "remote.%s.mirror" % remote))
++
++
++def _already_on_remote(repo: Repo, remote: str, head: str) -> tuple:
++    """(sha, label) of the newest remote-tracking branch of ``remote`` already contained in ``head``: the base a
++    push with no base branch in common with its head publishes from (a prebuilt fork channel whose branches are
++    unrelated to main). Every commit reachable from it is already on that remote, so ``sha..head`` is what the
++    push adds. (None, None) when there is none: the history is then read whole, as before."""
++    if not head or remote not in (repo.try_git("remote") or "").split():
++        return None, None
++    refs = (repo.try_git("for-each-ref", "--merged", head + "^{commit}", "--sort=-committerdate",
++                         "--format=%(refname)", "refs/remotes/%s/" % remote) or "").splitlines()
++    for ref in refs:
++        sha = repo.try_git("rev-parse", "--verify", "-q", ref + "^{commit}")
++        if sha:
++            return sha, ref.replace("refs/remotes/", "", 1)
++    return None, None
++
++
+ def _wild_match(pattern: str, name: str) -> Optional[str]:
+     """What the single ``*`` a refspec allows matched in ``name``: ``feature/`` in ``feature/x`` for
+     ``feature/*``; None when the pattern does not match."""
+@@ -1531,6 +1587,8 @@
+         base = tip if tip and head_sha and _is_ancestor(repo, tip, head_sha) else None
+         if not base:
+             base, base_label = repo.base_ref(head)
++            if base is None:
++                base, base_label = _already_on_remote(repo, remote, head_sha or head)
+         key = (head_sha or head, base)
+         if key in seen:
+             report = seen[key]

@@ -1,0 +1,68 @@
+--- a/tests/test_gate.py
++++ b/tests/test_gate.py
+@@ -770,6 +770,65 @@
+         self.assertIsNone(terminal("git push --force-with-lease origin feature", self.root))
+ 
+ 
++class PushToTheChannelTheRemoteTracks(GitRepoCase):
++    """A fork that force-updates a prebuilt channel: `dev` and `main` are unrelated histories (each prebuilt
++    commit is a fresh tree), and a build is pushed by sha onto the channel the remote already has
++    (`git push origin <sha>:refs/heads/dev`). Found on 2026-12-28: the single-branch path only asked
++    `head@{upstream}`, a sha has none, so it fell back to the base branch, found no merge-base with main and read
++    the whole history as one diff (74 MB here); the 18 s hook budget ran out and an ordinary push asked a person."""
++
++    def setUp(self):
++        super().setUp()
++        self.remote = os.path.join(self.tmp, "remote.git")
++        self.git("init", "-q", "--bare", self.remote, cwd=self.tmp)
++        self.git("remote", "add", "origin", self.remote)
++        self.write("app.py", "x = 1\n")
++        self.write("tests/test_app.py", "def test_x():\n    assert True\n")
++        self.commit("main: the source line")
++        self.git("push", "-q", "-u", "origin", "main")
++        self.git("checkout", "-q", "--orphan", "dev")  # a prebuilt channel: no history in common with main
++        self.git("rm", "-rqf", ".")
++        self.write("app.py", "channel = 1\n")
++        self.write("tests/test_app.py", SKIP + "\ndef test_x():\n    assert True\n")
++        self.commit("dev: a prebuilt tree, its skip already on the remote")
++        self.dev_tip = self.git("rev-parse", "HEAD").strip()
++        self.git("push", "-q", "origin", "dev")  # no -u: the local branch has no upstream configured
++
++    def clean_commit(self):
++        self.write("app.py", "channel = 2\n")
++        self.commit("dev: a clean change")
++        return self.git("rev-parse", "HEAD").strip()
++
++    def test_a_prebuilt_channel_pushed_by_sha_is_read_from_its_remote_tip(self):
++        sha = self.clean_commit()
++        # The skip marker in tests/test_app.py is already on the remote; reading empty_tree..sha (no base) made it
++        # an added line and refused the push. Only the new commit is this push's to answer for.
++        self.assertIsNone(terminal("git push origin %s:refs/heads/dev" % sha, self.root))
++        self.assertIsNone(terminal("git push origin dev", self.root))  # the same, by branch name
++
++    def test_what_the_push_adds_to_the_channel_is_still_refused(self):
++        os.remove(os.path.join(self.root, "tests", "test_app.py"))
++        self.commit("dev: drops a test")
++        sha = self.git("rev-parse", "HEAD").strip()
++        d = terminal("git push origin %s:refs/heads/dev" % sha, self.root)
++        self.assertEqual(d["action"], "block")
++        self.assertIn("test-deleted", d["message"])
++        self.assertIn("tests/test_app.py", d["message"])
++
++    def test_a_new_branch_at_a_commit_the_remote_already_has_publishes_nothing(self):
++        self.assertIsNone(terminal("git push origin %s:refs/heads/rollback/pre-dev" % self.dev_tip, self.root))
++
++    def test_a_new_branch_from_a_channel_commit_is_read_for_what_it_adds(self):
++        sha = self.clean_commit()
++        self.assertIsNone(terminal("git push origin %s:refs/heads/feature-x" % sha, self.root))
++        os.remove(os.path.join(self.root, "tests", "test_app.py"))
++        self.commit("dev: drops a test")
++        sha = self.git("rev-parse", "HEAD").strip()
++        d = terminal("git push origin %s:refs/heads/feature-y" % sha, self.root)
++        self.assertEqual(d["action"], "block")
++        self.assertIn("test-deleted", d["message"])
++
++
+ class CommitThatConcludesAMerge(_PushedBranch):
+     """The commit that concludes a merge is read for what the resolution itself does. Found on 2026-11-25: the
+     staged tree was read against the branch's side only, so a merge of the base branch that stopped on a conflict
