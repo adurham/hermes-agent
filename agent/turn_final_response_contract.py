@@ -261,3 +261,48 @@ def apply_turn_contract(
         )
         agent._turn_contract_rejections = 0
     return ContractVerdict(True, decision)
+
+
+def apply_mid_turn_close(agent: Any, *, messages: list, verdict: Any) -> Any:
+    """Judge an ``end_turn`` payload the model left behind in a TOOL ROUND; return the tool-round
+    verdict (``verdict`` is the round's own closing ``continue`` value, returned unchanged when
+    nothing is pending or the close does not stop the turn).
+
+    The contract's ordinary judging point is the text-only ending (``apply_turn_contract``,
+    from ``finish_text_response``). A model that closes and then keeps calling tools never
+    reaches it: the payload is overwritten by the next ``end_turn`` or dropped when the turn
+    ends, so the summary it held never reaches the operator. That is the mid-turn steer
+    case — ``process_manage wait`` is released by the user's new message, the model calls
+    ``end_turn`` to answer them, then goes back to waiting (2026-12-29 00:06:44: "Why would
+    I boot back to macOS?" went into an ``end_turn(done)`` summary; the operator only saw
+    the next status line, five minutes later).
+
+    Judged here instead: a STOP close replaces the verdict with a ``break`` carrying the
+    summary as ``final_response`` (the turn ends with it); a WORK_OPEN close hands the turn
+    back through the ordinary continuation nudge and emits its summary as interim commentary
+    so the operator reads it now. No branch of its own lives in ``run_tool_round`` — the
+    round returns this call's result directly (the function-complexity cap).
+    """
+    payload = end_turn_payload(agent)
+    if payload is None:
+        return verdict
+    from dataclasses import replace
+
+    from agent.agent_runtime_helpers import tool_calls_this_turn
+
+    final_msg: dict[str, Any] = {"role": "assistant", "content": ""}
+    tc = apply_turn_contract(
+        agent, messages=messages, final_msg=final_msg,
+        tool_calls_this_turn=tool_calls_this_turn(messages),
+    )
+    if not tc.enabled:
+        return verdict
+    if tc.reprompt:
+        # The hand-back appended the summary as the assistant row; the model wrote it in a
+        # tool call, not as streamed text, so nothing has shown it to the operator yet.
+        agent._emit_interim_assistant_message(final_msg)
+        return verdict
+    if tc.final_response is not None:
+        return replace(verdict, action="break", final_response=tc.final_response,
+                       _turn_exit_reason="text_response(finish_reason=stop)")
+    return verdict

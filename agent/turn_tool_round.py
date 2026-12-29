@@ -248,7 +248,12 @@ def run_tool_round(
     # follow-up API call can exceed the gateway inactivity timeout (HERMES_AGENT_TIMEOUT, default 1800s) and
     # the gateway kills the session before the next activity touch fires (#69559, #69131).
     agent._touch_activity(f"tool results posted, continuing iteration #{api_call_count}")
-    return _verdict("continue")
+    # A close the model wrote inside this tool round (end_turn called, then it kept calling tools
+    # instead of ending on text) is judged NOW, not held to the next text-only ending where the
+    # payload is overwritten by a later close and the summary — the answer to a mid-turn steer —
+    # never reaches the operator. No payload pending → the ordinary continue verdict comes back.
+    from agent.turn_final_response_contract import apply_mid_turn_close
+    return apply_mid_turn_close(agent, messages=messages, verdict=_verdict("continue"))
 
 
 def stage_tool_call_message(

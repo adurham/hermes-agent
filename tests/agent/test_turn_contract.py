@@ -965,3 +965,197 @@ class TestRejectedDraftIsNotDurable:
         from session_rules.turns import _EPHEMERAL_SCAFFOLDING_FLAGS as durable_flags
 
         assert set(loop_flags) <= set(durable_flags)
+
+
+class TestMidTurnClose:
+    """An ``end_turn`` payload recorded in a tool round — the model called end_turn and then
+    kept calling tools (the mid-turn steer: wait released, end_turn(answer), wait again) — is
+    judged at the end of that round. Held to a text-only ending it was overwritten by the
+    next end_turn, so the answer the operator was owed never reached them (2026-12-29
+    00:06:44, "Why would I boot back to macOS?")."""
+
+    @staticmethod
+    def _agent(tmp_path, monkeypatch):
+        import types
+
+        from agent import end_turn as et
+
+        monkeypatch.setattr(et, "STATS_PATH", tmp_path / "tc.json")
+        agent = types.SimpleNamespace(
+            _turn_contract_enabled=True, _turn_contract_rejections=0,
+            _turn_continuations=0, _turn_continuations_budget=MAX_TURN_CONTINUATIONS,
+            model="m", provider="p", statuses=[],
+        )
+        agent._emit_diagnostic_status = agent.statuses.append
+        agent.interims = []
+        agent._emit_interim_assistant_message = lambda msg: agent.interims.append(msg.get("content"))
+        return agent
+
+    @staticmethod
+    def _rows(*extra):
+        return [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "name": "terminal", "content": "ok"},
+            *extra,
+        ]
+
+    @staticmethod
+    def _verdict(messages):
+        from agent.turn_tool_round import ToolRoundVerdict
+
+        return ToolRoundVerdict(
+            action="continue", messages=messages, conversation_history=[], active_system_prompt="",
+            compression_attempts=0, final_response=None, failed=False, _turn_exit_reason=None,
+            truncated_tool_call_retries=0, current_turn_user_idx=0,
+        )
+
+    def test_a_mid_turn_done_close_is_the_reply(self, tmp_path, monkeypatch):
+        from agent import end_turn as et
+        from agent.turn_final_response_contract import apply_mid_turn_close
+
+        agent = self._agent(tmp_path, monkeypatch)
+        end_turn_tool(status="done", summary="You wouldn't — I only floated it.", open_items=[], agent=agent)
+        messages = self._rows()
+        verdict = apply_mid_turn_close(agent, messages=messages, verdict=self._verdict(messages))
+        assert verdict.action == "break"
+        assert verdict.final_response == "You wouldn't — I only floated it."
+        assert verdict._turn_exit_reason == "text_response(finish_reason=stop)"
+        assert end_turn_payload(agent) is None          # consumed, cannot leak into a later close
+        assert agent.interims == []                      # the reply is delivered, not interim text
+        assert et.read_turn_contract_stats() == {"closed": 1}
+
+    def test_a_mid_turn_deferred_close_hands_back_and_shows_its_summary(self, tmp_path, monkeypatch):
+        from agent import end_turn as et
+        from agent.turn_final_response_contract import apply_mid_turn_close
+
+        agent = self._agent(tmp_path, monkeypatch)
+        end_turn_tool(
+            status="deferred", summary="Yes — those are firmware not shipped in the image.",
+            open_items=[{"item": "Finish the drm_aurora.ko build", "owner": "agent"}], agent=agent,
+        )
+        messages = self._rows()
+        base = self._verdict(messages)
+        verdict = apply_mid_turn_close(agent, messages=messages, verdict=base)
+        assert verdict is base and verdict.action == "continue" and verdict.final_response is None
+        assert end_turn_payload(agent) is None
+        # The answer the model wrote into the tool call is shown now, as interim commentary.
+        assert agent.interims == [render_summary({"status": "deferred",
+                                                  "summary": "Yes — those are firmware not shipped in the image.",
+                                                  "open_items": [{"item": "Finish the drm_aurora.ko build",
+                                                                  "owner": "agent", "needs": None}],
+                                                  "blocker": None})]
+        assert "Yes — those are firmware" in agent.interims[0]
+        assert messages[-1]["role"] == "user" and messages[-1]["_turn_contract_nudge"] is True
+        assert "1. Finish the drm_aurora.ko build" in messages[-1]["content"]
+        assert et.read_turn_contract_stats() == {"continued": 1}
+
+    def test_no_pending_payload_is_a_no_op(self, tmp_path, monkeypatch):
+        from agent.turn_final_response_contract import apply_mid_turn_close
+
+        agent = self._agent(tmp_path, monkeypatch)
+        messages = self._rows()
+        before = [dict(m) for m in messages]
+        base = self._verdict(messages)
+        assert apply_mid_turn_close(agent, messages=messages, verdict=base) is base
+        assert messages == before
+        assert agent.interims == []
+
+
+class TestMidTurnCloseWiring:
+    """``run_tool_round`` judges an ``end_turn`` payload the tools it ran left behind: a STOP
+    close breaks the turn with the summary as the reply, a WORK_OPEN close continues with the
+    nudge and shows the summary as interim commentary."""
+
+    @staticmethod
+    def _agent(tmp_path, monkeypatch):
+        import types
+
+        from agent import end_turn as et
+
+        monkeypatch.setattr(et, "STATS_PATH", tmp_path / "tc.json")
+        agent = types.SimpleNamespace(
+            quiet_mode=True, log_prefix="", verbose_logging=False, provider="p", model="m",
+            session_id="s1", valid_tool_names={"end_turn"}, _tool_guardrail_halt_decision=None,
+            stream_delta_callback=None, _turn_contract_enabled=True, _turn_contract_rejections=0,
+            _turn_continuations=0, _turn_continuations_budget=MAX_TURN_CONTINUATIONS, statuses=[],
+        )
+        agent._emit_diagnostic_status = agent.statuses.append
+        agent.interims = []
+        agent._emit_interim_assistant_message = lambda msg: (
+            agent.interims.append(msg.get("content")) if str(msg.get("content") or "").strip() else None)
+        agent._deduplicate_tool_calls = lambda calls: calls
+        agent._cap_delegate_task_calls = lambda calls: calls
+        agent._flush_messages_to_session_db = lambda messages, history: True
+        agent._touch_activity = lambda note: None
+        return agent
+
+    def _run(self, agent, monkeypatch, payload):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        import agent.prepared_compaction as prepared
+        import agent.tool_attempts as attempts
+        import agent.turn_tool_round as round_module
+        import hermes_cli.observability.shared_metrics_harness as metrics
+
+        monkeypatch.setattr(round_module, "validate_tool_calls",
+                            lambda *a, **k: SimpleNamespace(action="ok", mixed_invalid_batch=False))
+        monkeypatch.setattr(round_module, "repair_turn_tool_ids", lambda *a, **k: None)
+        monkeypatch.setattr(round_module, "stage_tool_call_message", lambda agent, **k: (
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "end_turn", "arguments": "{}"}}]},
+            False))
+        monkeypatch.setattr(round_module, "compress_after_tool_results", lambda agent, **k: SimpleNamespace(
+            messages=k["messages"], active_system_prompt="", conversation_history=[],
+            compression_attempts=0, final_response=None, turn_exit_reason=None,
+            current_turn_user_idx=0, end_turn=False))
+        monkeypatch.setattr(prepared, "maybe_prepare", lambda *a, **k: None)
+        monkeypatch.setattr(attempts, "record_tool_attempts", lambda *a, **k: nullcontext())
+        monkeypatch.setattr(metrics, "finish_tool_round", lambda *a, **k: None)
+
+        def _execute(assistant_message, messages, task_id, api_call_count):
+            end_turn_tool(**payload, agent=agent)
+            messages.append({"role": "tool", "tool_call_id": "c1", "name": "end_turn", "content": "{}"})
+        agent._execute_tool_calls = _execute
+
+        messages = [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c0", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c0", "name": "terminal", "content": "ok"},
+        ]
+        call = SimpleNamespace(id="c1", type="function",
+                               function=SimpleNamespace(name="end_turn", arguments="{}"))
+        verdict = round_module.run_tool_round(
+            agent, assistant_message=SimpleNamespace(content="", tool_calls=[call]),
+            finish_reason="tool_calls", messages=messages, conversation_history=[],
+            api_call_count=2, effective_task_id="t", user_message="go", system_message="",
+            active_system_prompt="", compression_attempts=0, max_compression_attempts=1,
+            final_response=None, failed=False, _turn_exit_reason=None, truncated_tool_call_retries=0,
+            current_turn_user_idx=0,
+        )
+        return verdict, messages
+
+    def test_a_mid_turn_done_close_breaks_the_turn_with_the_summary(self, tmp_path, monkeypatch):
+        agent = self._agent(tmp_path, monkeypatch)
+        verdict, _messages = self._run(agent, monkeypatch,
+                                       {"status": "done", "summary": "You wouldn't — I floated it.", "open_items": []})
+        assert verdict.action == "break"
+        assert verdict.final_response == "You wouldn't — I floated it."
+        assert verdict._turn_exit_reason == "text_response(finish_reason=stop)"
+        assert agent.interims == []
+        assert end_turn_payload(agent) is None
+
+    def test_a_mid_turn_deferred_close_continues_and_shows_its_summary(self, tmp_path, monkeypatch):
+        agent = self._agent(tmp_path, monkeypatch)
+        verdict, messages = self._run(agent, monkeypatch, {
+            "status": "deferred", "summary": "Yes — firmware not shipped.",
+            "open_items": [{"item": "Finish the build", "owner": "agent"}]})
+        assert verdict.action == "continue"
+        assert verdict.final_response is None
+        assert agent.interims and "Yes — firmware not shipped." in agent.interims[0]
+        assert messages[-1]["role"] == "user" and messages[-1]["_turn_contract_nudge"] is True
+        assert "1. Finish the build" in messages[-1]["content"]
+        assert end_turn_payload(agent) is None
