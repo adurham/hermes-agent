@@ -8,6 +8,8 @@ import { closeTarget, keepOpener, openedFrom, type TabOpener } from '@/lib/tab-o
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { notifyError } from '@/store/notifications'
 import { $currentCwd } from '@/store/session'
+import { $focusedSessionIsTile } from '@/store/session-focus'
+import { $focusedWorkspaceCwd } from '@/store/session-states'
 
 import { setTerminalTakeover } from '../store'
 
@@ -121,7 +123,9 @@ export interface TerminalEntry {
    *  outside session/project state — the only thing it inherits is this
    *  initial cwd. A `projectId`-bound tab (see `ensureProjectTerminal`) is the
    *  one exception: switching to that project re-selects this tab. Switching
-   *  *sessions* never moves or recreates a terminal either way. */
+   *  *sessions* never moves or recreates a terminal either way; at most it
+   *  re-SELECTS a tab already pointed at the session's cwd (see the
+   *  $frontChatCwd listener). */
   cwd: string
   /** Last observed working directory of the live shell (tracked via the PTY
    *  cwd probe / OSC 7). Used to reopen the tab where the user last `cd`'d
@@ -319,13 +323,20 @@ let $defaultGateway: ReadableAtom<TerminalGateway | undefined> = atom(undefined)
 
 let unbindDefaultGateway = () => {}
 
-/** Append a fresh terminal and focus it. Captures the current cwd once (its only
+/** Folder of the chat in FRONT. `$currentCwd` alone is the first tab's; a tab whose own folder is
+ *  unknown gets none (the shell starts in home), never the first tab's. */
+const $frontChatCwd = computed(
+  [$focusedWorkspaceCwd, $focusedSessionIsTile, $currentCwd],
+  (front, isTile, main) => front || (isTile ? '' : main)
+)
+
+/** Append a fresh terminal and focus it. Captures the front chat's cwd once (its only
  *  tie to session/project state) and the gateway: an explicit one, else the one
  *  picked in Sessions now, so a failed first start can never retry elsewhere.
  *  Pass `projectId` to bind the tab to a sidebar project (see
  *  `ensureProjectTerminal`). Returns the id. */
 export function createTerminal(
-  cwd: string = $currentCwd.get(),
+  cwd: string = $frontChatCwd.get(),
   gateway?: TerminalGateway,
   projectId?: string
 ): string {
@@ -568,7 +579,7 @@ export function bindTerminalDefaultGateway(source: ReadableAtom<TerminalGateway 
   unbindDefaultGateway = source.listen(gateway => {
     if (gateway?.connectionId !== host) {
       host = gateway?.connectionId
-      followSessionCwd($currentCwd.get())
+      followSessionCwd($frontChatCwd.get())
     }
   })
 }
@@ -601,7 +612,7 @@ function followSessionCwd(cwd: string) {
   }
 }
 
-$currentCwd.listen(followSessionCwd)
+$frontChatCwd.listen(followSessionCwd)
 
 /** Move the active tab by `direction` (+1 next / -1 prev), wrapping around. */
 export function cycleTerminal(direction: 1 | -1): void {

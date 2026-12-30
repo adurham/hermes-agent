@@ -366,9 +366,16 @@ class FallbackSection(SectionSchema):
             FieldKind.BOOL,
             hint="Set fallback.on_policy_refusal to true or false.",
         ),
+        FieldSpec(
+            "on_usage_window",
+            False,
+            FieldKind.BOOL,
+            hint="Set fallback.on_usage_window to true or false.",
+        ),
     )
     min_switch_reset_seconds: float
     on_policy_refusal: bool
+    on_usage_window: bool
 
 
 class DatabaseSection(SectionSchema):

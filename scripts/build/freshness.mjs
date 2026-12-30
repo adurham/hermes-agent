@@ -40,7 +40,7 @@ const webappInputs = [
   'apps/desktop', 'apps/shared', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', 'pm/lock.json',
   // pnpm-workspace.yaml names these patches; the frozen install in the private workspace fails without them.
   'patches',
-  'scripts/build/webapp.mjs', 'scripts/build/node-deps.mjs', 'scripts/build/node-deps-lock.mjs',
+  'scripts/build/webapp.mjs', 'scripts/build/startup-chunks.mjs', 'scripts/build/node-deps.mjs', 'scripts/build/node-deps-lock.mjs',
   'scripts/build/node-deps-heartbeat.mjs', 'scripts/build/node-deps-watcher.mjs', 'scripts/build/node-deps-relay.mjs',
   'scripts/build/frontend-common.mjs', 'scripts/build/freshness.mjs',
 ]

@@ -22,7 +22,12 @@ def test_registered_sections_match_default_config_exactly():
     """Every Wave-1 SectionSchema is the single owner of its DEFAULT_CONFIG block."""
     expected = {
         # on_policy_refusal is the fork's key: a safety refusal is not an outage.
-        ("fallback", FallbackSection): {"min_switch_reset_seconds": 0, "on_policy_refusal": False},
+        # on_usage_window is upstream's opt-in: fall back until a usage-window plan limit resets.
+        ("fallback", FallbackSection): {
+            "min_switch_reset_seconds": 0,
+            "on_policy_refusal": False,
+            "on_usage_window": False,
+        },
         ("database", DatabaseSection): {
             "journal_mode": "wal",
             "wal_autocheckpoint": None,
@@ -35,6 +40,12 @@ def test_registered_sections_match_default_config_exactly():
     for (key, schema_cls), expected_defaults in expected.items():
         assert schema_cls.defaults() == expected_defaults
         assert DEFAULT_CONFIG[key] == expected_defaults
+
+
+def test_usage_window_fallback_requires_explicit_opt_in():
+    assert FallbackSection.parse({}).on_usage_window is False
+    assert FallbackSection.parse(DEFAULT_CONFIG["fallback"]).on_usage_window is False
+    assert FallbackSection.parse({"on_usage_window": True}).on_usage_window is True
 
 
 def test_parse_valid_coercions_and_nullable_false_as_none():

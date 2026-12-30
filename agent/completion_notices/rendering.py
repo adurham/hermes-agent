@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from contextlib import suppress
 from typing import Callable
 
-from agent.conversation_compression_scaffolding import HOOK_WAKE_PREFIX
+from agent.compaction._scaffolding import HOOK_WAKE_PREFIX
 
 from agent.error_classifier_missing_model import names_missing_model
 from agent.subagents import config as delegate_tool_config
@@ -336,7 +336,6 @@ def _format_task_failure_notice(evt: dict, deleg_id: str) -> str:
         "The batch's consolidated results will still arrive when the last sibling finishes; this is an early "
         "warning so you can re-dispatch or investigate now instead of then.",
         f"Task: {goal}" if goal else "",
-        f"Key: {r['key']}" if r.get("key") else "",
         f"Status: {r.get('status', '?')}   Duration: {r.get('duration_seconds', '?')}s" + (f"\nError: {err}" if err else ""),
     ]
     if r.get("live_transcript"):
@@ -360,16 +359,6 @@ def _recovery_lines(evt: dict) -> list[str]:
     if evt.get("git_state_hint"):
         lines.append(f"Owner working tree at recovery: {evt['git_state_hint']}")
     return lines
-
-
-def _fail_fast_lines(trigger) -> list[str]:
-    """The fail-fast trigger of this unit's group (``waves.WaveGate``): which task's failure cancelled the rest."""
-    if not isinstance(trigger, dict) or not isinstance(trigger.get("trigger_task_index"), int):
-        return []
-    key = f" (key={trigger['trigger_key']})" if trigger.get("trigger_key") else ""
-    return ["", f"fail_fast: task {trigger['trigger_task_index'] + 1}{key} failed "
-                f"(status={trigger.get('trigger_status', '?')}), so this group's queued tasks were cancelled and its "
-                "running ones asked to stop. Finished results below are kept."]
 
 
 def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> str:
@@ -400,7 +389,7 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
         return "\n".join(lines)
     # Config-level rejection notice BEFORE the per-task wall — a rejected
     # delegation model fails every task identically and must not stay buried.
-    lines += _notice_lines(results) + _fail_fast_lines(evt.get("fail_fast"))
+    lines += _notice_lines(results)
     # Heterogeneous batch: name each task's model inline too, so the mix is
     # auditable at a glance rather than only summarized in the header.
     distinct_task_models = set(task_models.values())
@@ -410,7 +399,6 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
         r_goal = goals[idx] if idx < len(goals) else r.get("goal", "")
         icon = "⚠" if r_truncated else ("✓" if r_status in _DONE else "✗")
         header = (f"--- {icon} TASK {idx + 1}/{n}" + (f": {r_goal}" if r_goal else "") + f"  (status={r_status}"
-                  + (f", key={r['key']}" if r.get("key") else "")
                   + (f", api_calls={r['api_calls']}" if r.get("api_calls") else "")
                   + (f", {r['duration_seconds']}s" if r.get("duration_seconds") is not None else "")
                   + (f", model={task_models[idx]}" if len(distinct_task_models) > 1 and task_models.get(idx) else "")
@@ -426,9 +414,6 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
             lines += ["Partial output:", r_summary]
         else:
             lines.append(f"(no summary — status={r_status}" + (f": {r_error}" if r_error else "") + ")")
-        if isinstance(r.get("cancel_requested_by"), int):
-            lines.append(f"It was asked to stop because task {r['cancel_requested_by'] + 1} failed and the call set "
-                         "fail_fast.")
         if r_status not in _DONE:
             lines += _auto_resume_lines(r) or _failure_recovery_lines(r)
         if r.get("live_transcript"):
