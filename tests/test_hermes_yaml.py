@@ -33,14 +33,16 @@ def test_safe_load_never_uses_the_c_parser(monkeypatch):
     # go through the pure parser, whatever wheels ship _ruamel_yaml. It is slower, which is
     # why config_backend.FileBackend.read_path caches parses by file signature.
     seen = []
-    real_yaml = yaml.YAML
+    # Newer releases construct through _BuiltinYAML (a YAML subclass); older trees call YAML directly.
+    target = "_BuiltinYAML" if hasattr(yaml, "_BuiltinYAML") else "YAML"
+    real_yaml = getattr(yaml, target)
 
     class _Recording(real_yaml):
         def __init__(self, *args, **kwargs):
             seen.append(kwargs.get("pure", args[1] if len(args) > 1 else False))
             super().__init__(*args, **kwargs)
 
-    monkeypatch.setattr(yaml, "YAML", _Recording)
+    monkeypatch.setattr(yaml, target, _Recording)
     assert yaml.safe_load("key: value\n") == {"key": "value"}
     assert seen == [True]
     assert yaml.roundtrip_yaml().pure is True

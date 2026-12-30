@@ -25,9 +25,10 @@ Hardening carried by the driver:
 - Git is always run with `-c core.hooksPath=/dev/null`; the gate command owns every check.
 - Staging is cleaned unconditionally at the start (`merge/rebase/cherry-pick/revert --abort`,
   `checkout -f`, `reset --hard origin/<branch>`, `clean -fdq`).
-- Only `releases/latest` that is not draft/prerelease, is at least `--min-age-hours` (default 24h)
-  old, and is semver-newer than every merged release is considered; a tag whose SHA changes after
-  first sighting is refused (`tag-moved`).
+- Only `releases/latest` that is not draft/prerelease and is semver-newer than every merged release
+  is considered; a tag whose SHA changes after first sighting is refused (`tag-moved`). The cron
+  wrapper passes `--min-age-hours 0`: no age soak — the full-suite regression check below is the
+  gate (clean report lands, a regression holds).
 - `gate.sh` runs: `run_contract_gate('.')`, `scripts/pre_push.py --base <pre-merge> --head HEAD`
   (ruff/oxlint/tsrs + path guards), and `foreman_scan.py` (Foreman content scan, restricted to
   paths whose merged content differs from the upstream tag).
@@ -41,8 +42,9 @@ Hardening carried by the driver:
 
 Deployment: run `scripts/fork/upstream_sync/deploy.sh` from the fork checkout. It installs the
 driver files plus `MANIFEST.sha256` into `~/.hermes/scripts/upstream_sync/`, and the cron wrapper
-`upstream_release_sync.sh` beside that directory. The wrapper runs the pinned copy with `--mode land`
-in its own 24 GiB scope: a cron worker is capped at 4 GiB, where the gate's type check is OOM-killed.
+`upstream_release_sync.sh` beside that directory. The wrapper runs the pinned copy with
+`--mode land --min-age-hours 0` in its own 24 GiB scope: a cron worker is capped at 4 GiB, where
+the gate's type check is OOM-killed.
 
 Rollback note (revert trap): reverting a landed release merge does not remove the tag from
 `main`'s ancestry, so the sync would keep recording it as `merged` and later merges would omit
@@ -53,9 +55,9 @@ the reverted changes. If a landed release is ever reverted, record it in `state.
 
 The cron wrapper runs `--mode land`. Land only happens when the pinned directory's `ARMED` file
 equals sha256(`MANIFEST.sha256`) — redeploying disarms; re-arm with `scripts/fork/upstream_sync/arm.sh`.
-Eligibility: stable semver Releases only; soak from the first sighting of the (tag, SHA) pair —
-72h patch / 7d minor / 14d major; at most one minor line per land; one land per 24h; newer hotfix
-wait capped at 10 days. `.github/**` is restored to the pre-merge tree inside every merge (deferred
+Eligibility: stable semver Releases only; no age soak — the wrapper passes `--min-age-hours 0` and
+the full-suite regression check is the gate (clean report lands, a regression holds); at most one
+minor line per land; one land per 24h; newer hotfix wait capped at 10 days. `.github/**` is restored to the pre-merge tree inside every merge (deferred
 delta reported); fork-controlled tooling (`scripts/fork/**`, `hermes_cli/update_contract_gate.py`) is held for handoff; other conflicts and sensitive hits go to
 Tier 2 handoff. Every push is signed with the bot key, verified locally (first-parent commits
 against the bot public key), ancestry-checked, and checked on GitHub (`verified: true`). Gate
@@ -64,9 +66,9 @@ scrubbed environment with a process-group timeout and a Foreman canary. A system
 (`upstream-sync-watchdog.timer`) checks state freshness, manifest, ARMED, origin ancestry and
 signature hourly and alerts directly to Discord; breakers disarm landing until re-armed.
 
-## Automatic conflict resolution during soak
+## Automatic conflict resolution (Tier 2)
 
-During the soak window the driver previews the merge with `git merge-tree`. A Tier-2 preview
+The driver previews the merge with `git merge-tree` (during a soak, and on the land path itself). A Tier-2 preview
 (non-sensitive, non-deterministic) writes `<state>/pending_resolution.json` and triggers the
 Hermes cron job `upstream-sync-resolve` (job id in `RESOLVER_JOB_ID` beside the deployed driver).
 The worker agent works only in `~/repos/hermes-agent-upstream-sync-resolver` via
@@ -133,8 +135,9 @@ and checks the workflow's last run, so each covers the other.
 
 ## Full-suite regression check
 
-The soak window used to run no tests, so it is now the place the suite runs. While a release soaks and its merge is resolvable (Tier 1,
-or a Tier-2 resolution is ready), the driver starts `regress_check.py` as a detached transient
+The soak window used to run no tests, so it is now the place the suite runs; with no age soak it is
+the gate itself. Before a land, once the merge is resolvable (Tier 1, or a Tier-2 resolution is
+ready), the driver starts `regress_check.py` as a detached transient
 systemd user unit (`upstream-sync-regress-*`, `MemoryMax=24G`, `OOMPolicy=continue`, `Nice=15`;
 a unit, not a child, so it never holds the cron wrapper's lock). The worker:
 
@@ -183,6 +186,11 @@ exactly this class (see FORK.md 2026-12-20); replaying its stored results agains
 leaves the kanban-parser cluster plus three explained ids.
 
 ### Line-age soak
+
+**Not in force from the cron wrapper (owner, 2026-12-29):** the wrapper passes `--min-age-hours 0`,
+so there is no age soak — a release lands as soon as the full-suite regression check is clean and
+a regression holds it. This section and the soak tables below describe the driver default when it
+is run without that flag.
 
 Upstream ships a patch every ~2 days, shorter than the 72h soak, so each newer tag replaced the
 candidate and restarted the clock: nothing could land. For a patch or minor bump the soak is now counted

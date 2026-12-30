@@ -953,7 +953,10 @@ class TestRejectedDraftIsNotDurable:
         assert _is_ephemeral_scaffolding(nudge)
 
     def test_the_nudge_is_user_role_scaffolding_for_compression(self):
-        from agent.conversation_compression_scaffolding import is_user_role_scaffolding
+        try:  # the release's compaction move; older trees keep the module at the old path
+            from agent.compaction._scaffolding import is_user_role_scaffolding
+        except ImportError:
+            from agent.conversation_compression_scaffolding import is_user_role_scaffolding
 
         assert is_user_role_scaffolding({"role": "user", "content": "x", "_turn_contract_nudge": True})
 
@@ -1092,10 +1095,14 @@ class TestMidTurnCloseWiring:
         return agent
 
     def _run(self, agent, monkeypatch, payload):
+        import inspect
         from contextlib import nullcontext
         from types import SimpleNamespace
 
-        import agent.prepared_compaction as prepared
+        try:  # the release's compaction move; older trees keep the module at the old path
+            import agent.compaction.prepared_compaction as prepared
+        except ImportError:
+            import agent.prepared_compaction as prepared
         import agent.tool_attempts as attempts
         import agent.turn_tool_round as round_module
         import hermes_cli.observability.shared_metrics_harness as metrics
@@ -1128,13 +1135,17 @@ class TestMidTurnCloseWiring:
         ]
         call = SimpleNamespace(id="c1", type="function",
                                function=SimpleNamespace(name="end_turn", arguments="{}"))
+        extra = {}
+        if "turn_compaction_guard" in inspect.signature(round_module.run_tool_round).parameters:
+            # the release's in-turn convergence guard: an open, idle guard pauses nothing
+            extra["turn_compaction_guard"] = SimpleNamespace(paused=False, observe_tool_rows=lambda rows: None)
         verdict = round_module.run_tool_round(
             agent, assistant_message=SimpleNamespace(content="", tool_calls=[call]),
             finish_reason="tool_calls", messages=messages, conversation_history=[],
             api_call_count=2, effective_task_id="t", user_message="go", system_message="",
             active_system_prompt="", compression_attempts=0, max_compression_attempts=1,
             final_response=None, failed=False, _turn_exit_reason=None, truncated_tool_call_retries=0,
-            current_turn_user_idx=0,
+            current_turn_user_idx=0, **extra,
         )
         return verdict, messages
 

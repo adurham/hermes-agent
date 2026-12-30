@@ -10,6 +10,7 @@ admission so the completion never becomes a parent turn mid-task.
 from __future__ import annotations
 
 import contextlib
+import logging
 import queue
 import threading
 import time
@@ -28,12 +29,23 @@ def _run_poller(monkeypatch, tmp_path, events_in, should_surface, *, stop_after:
         events.put(event)
     monkeypatch.setattr(process_registry.process_registry, "completion_queue", events)
     delivered: list[dict] = []
+    # server.py injects these into the module's globals at install (method_ctx.bind_module); the
+    # release's rewritten loop calls helpers that read them.
+    monkeypatch.setattr(session_notifications, "_session_lookup_key",
+                        lambda session, fallback="": str(session.get("session_key") or fallback), raising=False)
+    monkeypatch.setattr(session_notifications, "_sessions_lock", threading.RLock(), raising=False)
+    monkeypatch.setattr(session_notifications, "_sessions", {}, raising=False)
+    monkeypatch.setattr(session_notifications, "logger", logging.getLogger(__name__), raising=False)
+    monkeypatch.setattr(session_notifications, "_launch_home", lambda: str(tmp_path), raising=False)
 
     def handle(_sid, _session, ready, *_a, **_kw):
         delivered.extend(ready)
         stop.set()
 
     poll = rebind(session_notifications._notification_poller_scoped_loop, {
+        # the loop's own module globals (its helper functions: the release's loop calls more of
+        # them than it used to), then the test's stand-ins over the top
+        **vars(session_notifications),
         "time": time, "_LOOP_POLL_SECONDS": 0, "_KANBAN_POLL_SECONDS": 0,
         "should_surface_notification": should_surface,
         "_maybe_fire_tui_loop_tick": lambda *a: None,
