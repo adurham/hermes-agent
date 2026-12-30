@@ -89,6 +89,16 @@ class TestDoneClaimRefusal:
 
         assert et.read_turn_contract_stats() == {"done_claim_checked": 1}
 
+    def test_the_judge_prompt_treats_dispatched_background_work_as_waiting(self):
+        # 2026-12-30 13:47 close: "I'll report when they finish." about two background subagents
+        # was refused as open work, bounced the turn through deferred + CONTINUE, and cost two
+        # re-written summaries. The prompt must name already-dispatched background work as
+        # waiting (external event), not work the agent is taking for itself.
+        prompt = dcs.DONE_CLAIM_JUDGE_SYSTEM_PROMPT
+        assert "already dispatched to a background subagent or background job" in prompt
+        assert "I'll report when it finishes" in prompt
+        assert "including a background subagent or job whose result will arrive on its own later" in prompt
+
     def test_a_done_verdict_accepts_the_close(self, tmp_path, monkeypatch):
         agent = _agent(tmp_path, monkeypatch)
         payload = {"status": "done", "summary": "All green and verified.", "open_items": []}
@@ -215,6 +225,18 @@ class TestApplyTurnContractRefusal:
         assert FIXTURE_EVIDENCE in nudge["content"]
         assert "keep working, starting with a tool call" in nudge["content"]
         assert "close need_input or blocked" in nudge["content"]
+        # Background work the agent already dispatched is offered its own exit: deferred with
+        # owner=agent items never stops (CONTINUE hands the turn back), so the nudge must not
+        # send a model watching a running subagent/job down it.
+        assert "background subagent" in nudge["content"]
+        assert "close blocked with a blocker naming it" in nudge["content"]
+        assert "close deferred with owner=agent items" not in nudge["content"]
+        # The hand-back summary is interim commentary, not the reply: never stored as a second
+        # answer beside the close that finally ends the turn.
+        from session_rules.turns import _is_ephemeral_scaffolding
+
+        assert messages[-2]["role"] == "assistant"
+        assert _is_ephemeral_scaffolding(messages[-2])
         assert et.read_turn_contract_stats() == {
             "done_claim_checked": 1, "done_claim_refused": 1,
         }

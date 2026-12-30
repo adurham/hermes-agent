@@ -60,13 +60,16 @@ DONE_CLAIM_JUDGE_SYSTEM_PROMPT = (
     "the assigned work the agent is continuing. Optional extras and suggestions do not count.\n"
     "3. The agent could do it now with its own tools, and CLOSE clearly signals the agent is "
     "taking it (or has left it) for itself to do next. Not merely that some roadmap items "
-    "exist, not a past-tense remark (\"the next move was mine to do\"), and not a diagnosis "
-    "of what went wrong.\n"
+    "exist, not a past-tense remark (\"the next move was mine to do\"), not a diagnosis of "
+    "what went wrong, and not work already dispatched to a background subagent or background "
+    "job: that result arrives later on its own, the agent can do nothing about it until then, "
+    "and \"I'll report when it finishes\" only says it is waiting.\n"
     "Answer \"done\" when REQUEST was a question or a request for explanation/status and the "
     "summary answers it, even if the answer mentions future work or open roadmap items with no "
     "committed next action; when all requested work is reported complete; when remaining items "
-    "belong to the user or need approval, credentials, access, or an external event; or on any "
-    "doubt. Do not judge whether the work is correct, only what CLOSE says.\n"
+    "belong to the user or need approval, credentials, access, or an external event (including "
+    "a background subagent or job whose result will arrive on its own later); or on any doubt. "
+    "Do not judge whether the work is correct, only what CLOSE says.\n"
     "JSON only: {\"verdict\":\"continue\"|\"done\",\"evidence\":\"<exact verbatim quote "
     "copied from CLOSE, no added ellipses; empty if done>\",\"reason\":\"<one sentence>\"}"
 )
@@ -355,8 +358,9 @@ def done_claim_nudge(evidence: str, reason: str = "") -> str:
         "[harness check, not from the user] Your close was marked done but says: "
         f"\"{quote}\". That reads as requested work still open. Pick one:",
         "- Yours and doable now: keep working, starting with a tool call.",
+        "- Already dispatched to a background subagent or job (its result arrives later on its own, "
+        "so you can do nothing until then): close blocked with a blocker naming it.",
         "- Needs the user: close need_input or blocked with an owner=user item naming exactly what you need.",
-        "- Stopping with work left: close deferred with owner=agent items.",
         "- The check misread and everything requested is finished and verified: close done again "
         "and say in one line why that item is not outstanding.",
     ]

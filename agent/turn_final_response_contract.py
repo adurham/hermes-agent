@@ -107,6 +107,9 @@ def apply_turn_contract(
             agent._emit_diagnostic_status("↻ done refused — the close still names open work; continuing")
             clear_end_turn(agent)
             final_msg["content"] = render_summary(payload or {})
+            # Interim hand-back summary: the operator sees it as interim commentary, but it is
+            # not the reply — the turn continues, so the delivered close is the only durable row.
+            final_msg["_turn_contract_nudge"] = True
             append_message(messages, final_msg)
             append_message(messages, {
                 "role": "user",
@@ -150,6 +153,7 @@ def apply_turn_contract(
             )
             clear_end_turn(agent)
             final_msg["content"] = render_summary(payload or {})
+            final_msg["_turn_contract_nudge"] = True
             append_message(messages, final_msg)
             append_message(messages, {
                 "role": "user",
@@ -193,6 +197,7 @@ def apply_turn_contract(
         agent._emit_diagnostic_status("↻ Closed without acting — requiring a tool call")
         clear_end_turn(agent)
         final_msg["content"] = render_summary(payload or {})
+        final_msg["_turn_contract_nudge"] = True
         append_message(messages, final_msg)
         append_message(messages, {
             "role": "user",

@@ -638,6 +638,12 @@ class TestLoopVerdict:
         assert "Act on item 1 now" in text
         assert et.read_turn_contract_stats() == {"continued": 1}
         assert any("continuing" in s for s in agent.statuses)
+        # The hand-back summary row is interim commentary (delivered live), never a durable
+        # second answer beside the close that ends the turn.
+        from session_rules.turns import _is_ephemeral_scaffolding
+
+        assert messages[-2]["role"] == "assistant"
+        assert _is_ephemeral_scaffolding(messages[-2])
 
     def test_done_with_open_items_is_the_same_claim_in_disguise(self, tmp_path, monkeypatch):
         from agent import end_turn as et
@@ -700,6 +706,10 @@ class TestLoopVerdict:
         assert agent._turn_contract_rejections == 1
         assert "without running a single tool" in self._nudge(messages)
         assert et.read_turn_contract_stats() == {"idle_continuation": 1}
+        from session_rules.turns import _is_ephemeral_scaffolding
+
+        assert messages[-2]["role"] == "assistant"
+        assert _is_ephemeral_scaffolding(messages[-2])
 
     def test_a_second_idle_re_close_escapes_and_is_delivered(self, tmp_path, monkeypatch):
         from agent.turn_final_response_contract import apply_turn_contract
