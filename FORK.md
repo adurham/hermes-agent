@@ -19,6 +19,14 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-30 — gate judge: renamed-away files and the shims allowlist
+
+- **Symptom**: v1.1.2's second landing attempt failed the pinned judge pre-push on `shims` only — `agent/context_breakdown.py:158` / `agent/conversation_compression_telemetry.py:17` (old module names) and `agent/compaction/_engine_bindings.py:47` (`hermes_state`) — while the merged tree's own guards passed.
+- **Cause**: two judge-vs-merged mismatches. (1) gate.sh builds the judge from the base tree and overlays `git diff --diff-filter=ACMRT base merged`; with git's rename detection on, a renamed file is reported as `R` and `--name-only` prints only its new path, so the deletion pass never removed the old path — the judge kept pre-merge files (`agent/context_breakdown.py`, `agent/conversation_compression_telemetry.py`, ...) that v1.1.2 renamed into `agent/compaction/` and base's shim guard flagged their stale imports. (2) The judge runs the base's `scripts/move/generate_shims.py`, whose `COMPAT_ONLY_ALLOWED_SITES` still names only `agent/conversation_compression.py`; the release's own updated guard moves that entry to `agent/compaction/_engine_bindings.py`.
+- **Fix**: `scripts/fork/upstream_sync/gate.sh` passes `--no-renames` to the judge's two `git diff --name-only` calls (renames become A + D); `scripts/move/generate_shims.py` keeps the base's `agent/conversation_compression.py` entry and adds `("agent/compaction/_engine_bindings.py", "hermes_state")` (the merged tree takes the release's version of the file; the fork-main edit forces a conflict there so the resolution supplies the file).
+- **Evidence**: re-ran the fixed gate.sh on the same merged tree (base 92d3735 + the re-keyed resolution, pinned test python): `health` ok, the renamed-path shims findings gone; the `_engine_bindings.py` entry was the last finding before this allowlist edit. <!-- gate3 result -->
+- **Still not true**: the judge still runs base's other guard scripts; a release that changes a guard's own allowlist needs the same fork-main superset treatment.
+
 ### 2026-12-30 — a lost Hermes Mobile turn settles like a chat turn; a typed `/discard` works in local chats
 
 - **Symptom**: mobile messages stopped being answered after the 07:03 gateway SEGFAULT. Two default-profile local sessions (`local-f5b1c3f3…`, `local-8530b91a…`) stayed fenced `unknown_execution`; the iPhone app's messages queued behind the lost turn forever and the phone showed only "Working…". The notice tells the chat to send `/discard`, which the closed-source iPhone app cannot send.

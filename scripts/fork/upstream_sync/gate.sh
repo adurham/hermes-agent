@@ -72,9 +72,12 @@ if [ "$judge_ok" = 1 ]; then
     ':(exclude)activate' ':(exclude)activate.fish' ':(exclude)lefthook.yml' ':(exclude).github'
   )
   # Existing/changed non-judge files come from the merged tree; deletions are applied there.
-  git -C "$repo" diff --name-only -z --diff-filter=ACMRT "$base" "$merged" "${judge_paths[@]}" \
+  # --no-renames: a rename reported as R drops the old path from --name-only's output, so the
+  # deletion pass below never removed it and the judge kept the pre-merge file at the old path
+  # (a release that renames a module leaves it behind, and base's guards then flag its old imports).
+  git -C "$repo" diff --no-renames --name-only -z --diff-filter=ACMRT "$base" "$merged" "${judge_paths[@]}" \
     | xargs -0 -r -n 200 git -C "$wt" checkout -q "$merged" -- || judge_ok=0
-  git -C "$repo" diff --name-only -z --diff-filter=D "$base" "$merged" "${judge_paths[@]}" \
+  git -C "$repo" diff --no-renames --name-only -z --diff-filter=D "$base" "$merged" "${judge_paths[@]}" \
     | xargs -0 -r -n 200 git -C "$wt" rm -f -q --ignore-unmatch -- || judge_ok=0
   git -C "$wt" add -A >/dev/null 2>&1 || judge_ok=0
   git -C "$wt" -c core.hooksPath=/dev/null -c user.name="Gate Judge" -c user.email="gate@example.invalid" \
