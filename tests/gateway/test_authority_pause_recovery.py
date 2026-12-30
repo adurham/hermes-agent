@@ -56,8 +56,10 @@ async def test_unknown_managed_execution_releases_all_observers_without_false_se
     from gateway import session_managed_worker
     lost_execution = getattr(session_managed_worker, 'ManagedExecutionUnknown', asyncio.CancelledError)
     ref = session(owner)
+    # A Desktop/TUI viewer's turn (cli_turn_v1): it has Retry/Discard and keeps the pause.
     rows = [owner.persistence.admissions.admit(epoch=owner.epoch, principal_id='human', session_id='s',
-        request_id=name, payload={'text': name})[0] for name in ('lost', 'follower')]
+        request_id=name, payload={'text': name, 'cli_turn_v1': {'clarify_batch': True}})[0]
+        for name in ('lost', 'follower')]
     waiters = [owner.waiters.setdefault(row.admission_id, asyncio.get_running_loop().create_future()) for row in rows]
     async def execute(authority, ref, row):
         authority.epoch = authority.persistence.runtime.begin_epoch(instance_id='recovery')

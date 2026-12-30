@@ -94,7 +94,9 @@ async def _webhook_head(authority, _actor, _ref):
 
 
 async def _person_head(authority, actor, ref):
-    receipt = await authority.submit(actor, Submission('head', ref, {'text': 'HEAD'}, 'queue'))
+    # A Desktop/TUI person's submit: the interactive clients stamp every submit with cli_turn_v1
+    # fields (clarify_batch) and show Retry/Discard beside a lost turn, so they keep the pause.
+    receipt = await authority.submit(actor, Submission('head', ref, {'text': 'HEAD', 'clarify_batch': True}, 'queue'))
     return receipt.admission_id
 
 
@@ -294,7 +296,8 @@ async def test_a_discard_during_the_lost_workers_own_exit_still_runs_the_queued_
     ran = []
     try:
         authority._schedule = lambda ref: None
-        head = await authority.submit(actor, Submission('head', ref, {'text': 'HEAD'}, 'queue'))
+        # A Desktop/TUI person's submit (cli_turn_v1 via clarify_batch): it keeps the pause.
+        head = await authority.submit(actor, Submission('head', ref, {'text': 'HEAD', 'clarify_batch': True}, 'queue'))
         replies = []
 
         async def discard():
@@ -354,7 +357,8 @@ async def test_a_lost_turn_nobody_resolved_pauses_the_queue_however_many_message
     ran = []
     try:
         authority._schedule = lambda ref: None
-        head = await authority.submit(actor, Submission('head', ref, {'text': 'HEAD'}, 'queue'))
+        # A Desktop/TUI person's submit (cli_turn_v1 via clarify_batch): it keeps the pause.
+        head = await authority.submit(actor, Submission('head', ref, {'text': 'HEAD', 'clarify_batch': True}, 'queue'))
         follower = await authority.submit(actor, Submission('follower', ref, {'text': 'FOLLOWER'}, 'queue'))
         del authority._schedule
         settle = session_unattended_unknown.settle_unattended_unknown

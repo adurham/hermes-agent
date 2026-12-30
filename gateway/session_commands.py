@@ -28,7 +28,7 @@ _CONTROL_COMMANDS = frozenset({'title'})
 # cached agent, the /debug summary upload, /blueprint's job creation, /pause's global estop sentinel. A turn the handler would have
 # pushed onto the adapter FIFO comes back as a ``send`` directive (gateway/session_command_sink.py).
 _HANDLER_CONTROLS = frozenset({'goal', 'loop', 'review', 'refine', 'debug', 'curator',
-                               'login', 'autoprune', 'pause'})
+                               'login', 'autoprune', 'pause', 'discard'})
 # Idle-path commands the messaging gateway answers by rewriting the turn (``_hm_cmd_<name>``,
 # gateway/run_inbound.py): the rewritten text is returned as the client's ``send`` directive.
 _PROMPT_COMMANDS = frozenset({'plan', 'learn', 'init', 'moa', 'blueprint'})
@@ -505,6 +505,34 @@ def _ask_owner(params):
     return owner if isinstance(owner, str) and owner else None
 
 
+async def _direct_info_read(authority, ref, live, canonical, arg, before):
+    from gateway.session_info_reads import run_info_read
+    return await run_info_read(authority, live, canonical)
+
+
+async def _direct_cron(authority, ref, live, canonical, arg, before):
+    from gateway.session_cron_commands import run_cron
+    return await run_cron(authority, arg)
+
+
+async def _direct_discard(authority, ref, live, canonical, arg, before):
+    """A local session's /discard resolves its own lost turn through the owner's fenced
+    resolve_unknown (the path Desktop's Discard uses), whatever the execution state: the
+    messaging handler keys on the chat's session_store route, which a local session does not
+    have. The notice lands in the transcript, where a chat with no adapter reads it."""
+    await before()
+    from gateway.slash_commands_session import discard_lost_turns
+    from agent.turn_failure_copy import LOST_CHAT_TURN_NOTICE
+    return {'type': 'exec',
+            'output': await discard_lost_turns(authority, ref.session_id, notice=LOST_CHAT_TURN_NOTICE)}
+
+
+# Commands answered straight from the owner, before the messaging-handler dispatch below.
+_DIRECT_COMMANDS = {**{name: _direct_info_read for name in _INFO_READS},
+                    **{name: _direct_cron for name in _OWNER_COMMANDS},
+                    'discard': _direct_discard}
+
+
 async def execute_command(connection, ref, params, *, dispatch=False):
     authority, actor = connection.authority, connection.actor
     authority.authorize(actor, ref, 'session:read')
@@ -571,12 +599,8 @@ async def execute_command(connection, ref, params, *, dispatch=False):
                 return _skill_directive(name, arg, live.route)
         return await asyncio.to_thread(build)
 
-    if canonical in _INFO_READS:
-        from gateway.session_info_reads import run_info_read
-        return await run_info_read(authority, live, canonical)
-    if canonical in _OWNER_COMMANDS:
-        from gateway.session_cron_commands import run_cron
-        return await run_cron(authority, arg)
+    if (direct := _DIRECT_COMMANDS.get(canonical)) is not None:
+        return await direct(authority, ref, live, canonical, arg, before)
 
     from gateway.session_command_sink import capture
     typed = '/' + canonical + (' ' + arg if arg else '')

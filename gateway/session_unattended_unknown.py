@@ -12,7 +12,10 @@ settles the same way, and that chat is told in place that the turn was stopped a
 paused FIFO there only looked dead: the one way out (``/discard``) was a command most chat users
 never learn, while every later message was saved and never answered (#164405, #166028). The person
 keeps the decision the fence protected: nothing re-runs, and they can send the request again.
-Desktop, TUI and API turns keep the pause, where Retry / Discard live beside the lost turn.
+A local viewer turn from a client that has no lost-turn controls (the Hermes Mobile app, a raw
+API submit) settles the same way: Desktop/TUI stamp every submit with ``cli_turn_v1`` and keep
+the pause, where Retry / Discard live beside the lost turn; the HTTP run API (``api_turn_v1``)
+has its own resolve-unknown endpoint.
 
 Such a row settles through the same fenced resolution a person's Discard uses
 (``admissions.resolve_unknown``): terminal ``interrupted``, never requeued or replayed, with a
@@ -34,6 +37,8 @@ def is_unattended(row) -> bool:
     if principal == CRON_PRINCIPAL_ID or principal.startswith('automation:'):
         return True
     payload = row.get('payload') or {}
+    if payload.get('unattended') is True:
+        return True
     native = payload.get('native_text_v1') or {}
     # A webhook delivery: the provider already got its 202 and nobody can be asked to resend it.
     # A Kanban card attempt (#134889 KB-8): the dispatcher's marker, committed only by
@@ -42,11 +47,26 @@ def is_unattended(row) -> bool:
             or 'automation' in native or 'webhook_delivery' in native)
 
 
+def _local_turn_without_controls(payload) -> bool:
+    """A local viewer submit from a client with no lost-turn controls (Hermes Mobile, a raw WS/HTTP
+    client): it has no Retry/Discard beside a lost turn and no resolve-unknown endpoint, so pausing
+    its FIFO leaves the chat silently dead. Interactive local clients (Desktop, TUI) stamp every
+    submit with ``cli_turn_v1`` fields (``clarify_batch`` ...); the HTTP run API commits
+    ``api_turn_v1`` and resolves through ``/v1/runs/{run_id}/resolve-unknown``."""
+    if not isinstance(payload.get('text'), str):
+        return False
+    return not ({'cli_turn_v1', 'api_turn_v1', 'local_automation_v1', 'kanban_card_v1'} & set(payload))
+
+
 def is_chat_message(row) -> bool:
-    """True for a person's message a messaging adapter admitted (a native envelope, not a hosted
-    room's dispatch): its chat can be told the turn was lost, so it never needs to pause."""
+    """True for a person's message a surface without lost-turn controls admitted: a messaging
+    adapter's native envelope (not a hosted room's dispatch), or a local viewer turn with no
+    controls (``_local_turn_without_controls``). Its chat/transcript can be told the turn was lost,
+    so it never needs to pause."""
     payload = row.get('payload') or {}
-    return 'native_text_v1' in payload and not str(row.get('request_id') or '').startswith('hosted:')
+    if str(row.get('request_id') or '').startswith('hosted:'):
+        return False
+    return 'native_text_v1' in payload or _local_turn_without_controls(payload)
 
 
 def _settles_itself(row) -> bool:
@@ -118,6 +138,8 @@ _NOTICE_SEND_TIMEOUT_S = 60.0
 async def _tell_chat(authority, ref, row, notice):
     """Send *notice* to the chat the lost message came from. Best effort: the settlement already
     committed (and its transcript says the same), so a failed send only costs the reminder."""
+    if 'native_text_v1' not in row['payload']:
+        return  # a local viewer turn (Mobile app, raw client): the committed transcript notice is the notice
     from gateway.platforms.event import MessageEvent
     from gateway.session_envelope import restore_native_source
     from gateway.session_ingress import _execution_scope, deliver_response
@@ -182,8 +204,9 @@ def _notify_committed(authority, ref, row, notice, record) -> None:
         logger.info('Lost chat turn %s on session %s settled %s without a notice',
                     row['admission_id'], ref.session_id, getattr(record, 'outcome', None))
         return
-    logger.info('Lost chat turn %s on session %s settled interrupted (not replayed); telling the chat',
-                row['admission_id'], ref.session_id)
+    logger.info('Lost chat turn %s on session %s settled interrupted (not replayed); %s',
+                row['admission_id'], ref.session_id,
+                'telling the chat' if 'native_text_v1' in row['payload'] else 'transcript notice committed')
     _dispatch_notice(authority, ref, row, notice)
 
 

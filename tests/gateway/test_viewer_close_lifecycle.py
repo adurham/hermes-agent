@@ -521,8 +521,10 @@ async def _hard_killed_mid_turn(tmp_path, monkeypatch):
 
     db, authority, _calls = await _owner(tmp_path, monkeypatch)
     viewer, subscription = await _open(db, authority, tmp_path)
+    # A Desktop/TUI viewer's turn: cli_turn_v1 marks the interactive client whose lost turn
+    # keeps the pause until its viewer resolves it (Discard).
     db.admissions.admit(epoch=authority.epoch, principal_id='native', session_id='chat',
-                        request_id='r1', payload={'text': 'mid-turn'})
+                        request_id='r1', payload={'text': 'mid-turn', 'cli_turn_v1': {'clarify_batch': True}})
     row = db.admissions.claim(epoch=authority.epoch, session_id='chat')
     assert row.status == 'started'
     await _call(viewer, 'session.detach', session_id='chat', subscription_id=subscription, end_reason='cli_close')

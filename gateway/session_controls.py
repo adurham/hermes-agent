@@ -1100,6 +1100,8 @@ class AuthorityConnection:
         if self._voice_stop_replay(ref, params) or await self._typed_voice_stop(ref, params):
             self._record_voice_stop(ref, params)
             return {'voice_stopped': True}
+        if (discard := await self._typed_discard(ref, params)) is not None:
+            return discard
         from dataclasses import replace
         target = params.get('interrupt_admission_id')
         submission = self.submission(ref, {k: v for k, v in params.items() if k != 'interrupt_admission_id'})
@@ -1184,6 +1186,37 @@ class AuthorityConnection:
             return False
         from tui_gateway import server
         return await asyncio.to_thread(server._consume_typed_stop_phrase, text, ref.session_id, emit=False)
+
+    async def _typed_discard(self, ref, params):
+        """A person's bare ``/discard`` typed in a chat whose client has no command palette or
+        Discard control (the Hermes Mobile app submits its text as a prompt): resolve this session's
+        lost turn through the owner's fenced ``resolve_unknown`` — the path Desktop's Discard and the
+        messaging ``/discard`` use — write the interrupted-turn notice into the transcript, and
+        return the resolved admission's receipt. The typed text is never admitted as a turn.
+        ``None`` when the text is not exactly ``/discard`` (or the submit is not a person's)."""
+        text = params.get('text')
+        if not isinstance(text, str) or text.strip() != '/discard' or params.get('unattended'):
+            return None
+        if ref.session_id not in self.subscriptions:
+            return None  # submission() refuses it as permission_denied
+        self.authority.authorize(self.actor, ref, 'session:control')
+        store = authority_persistence(self.authority)
+        rows = await asyncio.to_thread(store.admissions.list, session_id=ref.session_id)
+        lost = [row for row in rows if row.status == 'unknown']
+        if not lost:
+            raise AuthorityRefusal('invalid_params', field='text',
+                                   detail='nothing to discard: this chat has no lost turn')
+        from agent.turn_failure_copy import LOST_CHAT_TURN_NOTICE
+        receipt = None
+        for row in lost:
+            try:
+                receipt = await self.authority.resolve_unknown_as_owner(
+                    ref, row.admission_id, row.generation, notice=LOST_CHAT_TURN_NOTICE)
+            except AuthorityRefusal as exc:
+                logger.warning('/discard of %s refused: %s', row.admission_id, exc.reason)
+        if receipt is None:
+            raise AuthorityRefusal('unknown_execution', detail='the lost turn could not be resolved')
+        return asdict(receipt)
 
     def submission(self, ref, params, *, use_staged_images=True):
         """The admission a ``prompt.submit``-shaped request asks for (``prompt.replace_queued`` too)."""

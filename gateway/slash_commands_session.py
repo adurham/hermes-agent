@@ -168,11 +168,12 @@ def _authority_store(authority):
     return store
 
 
-async def discard_lost_turns(authority, session_id) -> str:
+async def discard_lost_turns(authority, session_id, *, notice=None) -> str:
     """Messaging ``/discard`` (#134889 GW-10): acknowledge every ``unknown`` (lost-in-restart) turn
     of this chat's FIFO through the owner's fenced ``resolve_unknown``, the path Desktop's Discard,
     the TUI queue and ``hermes sessions discard`` use. Never replays the input; the saved
-    followers run once it commits."""
+    followers run once it commits. ``notice`` (a local client's typed /discard) writes the
+    interrupted-turn copy into the transcript, where a chat with no adapter chat reads it."""
     from gateway.session_contract import SessionRef
     from persistence.core.errors import AuthorityRefusal
     rows = await asyncio.to_thread(_authority_store(authority).admissions.list, session_id=session_id)
@@ -183,7 +184,7 @@ async def discard_lost_turns(authority, session_id) -> str:
     done = 0
     for row in lost:
         try:
-            await authority.resolve_unknown_as_owner(ref, row.admission_id, row.generation)
+            await authority.resolve_unknown_as_owner(ref, row.admission_id, row.generation, notice=notice)
         except AuthorityRefusal as exc:
             logger.warning("/discard of %s refused: %s", row.admission_id, exc.reason)
             continue

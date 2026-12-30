@@ -58,8 +58,11 @@ async def _crashed_chat(tmp_path, monkeypatch, chats=('42',), send=None, viewer_
                 if viewer_batch and len(admitted) == 1:
                     from gateway.session_contract import SessionActor, Submission
                     viewer = SessionActor('desktop-viewer', dead.profile_id, frozenset({'session:submit'}), 'viewer')
+                    # Desktop stamps every submit with a cli_turn_v1 field (clarify_batch): it has
+                    # Retry/Discard beside a lost turn, so its row in the batch keeps the pause.
                     await dead.submit(viewer, Submission(request_id=f'viewer {chat}', ref=admitted[0].ref,
-                                                         payload={'text': 'and pick a window seat'}, intent='queue'))
+                                                         payload={'text': 'and pick a window seat', 'clarify_batch': True},
+                                                         intent='queue'))
                     batch = tuple(row.admission_id for row in dead.persistence.admissions.list(
                         session_id=admitted[0].ref.session_id) if row.request_id == f'viewer {chat}')
             # Running when the process died.

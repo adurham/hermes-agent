@@ -26,7 +26,7 @@
   "/debug": true,
   "/deny": true,
   "/diff": true,
-  "/discard": false,
+  "/discard": true,
   "/exit": false,
   "/fast": true,
   "/footer": true,
