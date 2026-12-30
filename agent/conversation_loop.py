@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- v1.1.2 merge: upstream grew this file 1995 -> 2001 lines (TurnCompactionGuard / turn-surface request_tools imports and call sites); the fork adds no lines in that release
 """The agent conversation loop — extracted from ``run_agent.AIAgent``.
 
 ``run_conversation(agent, ...)`` drives one user turn (model call, tool dispatch,

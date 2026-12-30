@@ -33,6 +33,16 @@ import {
 } from './new-session-tab'
 import { useShortcutSessionTab } from './use-shortcut-session-tab'
 
+// Config record stand-in: the ⌘T hook reads the record itself (upstream's v1.1.2 wiring refactor
+// dropped the configRecord local the fork's one-line call used). Tests set the display block and
+// rerender, playing a config load or refetch landing after mount.
+const configRecordDisplay = vi.hoisted(() => ({ display: undefined as unknown }))
+vi.mock('@/app/hooks/use-config-record', () => ({
+  useHermesConfigRecord: () => ({
+    data: configRecordDisplay.display === undefined ? undefined : { display: configRecordDisplay.display }
+  })
+}))
+
 vi.mock('@/store/profile', async original => ({
   ...(await original<Record<string, unknown>>()),
   ensureGatewayAgent: vi.fn(async () => undefined),
@@ -75,10 +85,9 @@ const NEW = { connectionId: 'new-host', profile: 'new-profile' }
 type OpenNewSessionTile = ReturnType<typeof useSessionActions>['openNewSessionTile']
 
 /**
- * The real session hook, with the window's runtime cache backed by the real store; `render` wraps it and is
- * re-run with a new `display` (the config record's `display` block) when `setDisplay` is called.
+ * The real session hook, with the window's runtime cache backed by the real store; `render` wraps it.
  */
-function mountActions<T>(render: (openNewSessionTile: OpenNewSessionTile, display: unknown) => T, display?: unknown) {
+function mountActions<T>(render: (openNewSessionTile: OpenNewSessionTile) => T) {
   const ref = <T,>(current: T) => ({ current })
 
   const updateSessionState = (id: string, updater: (state: ClientSessionState) => ClientSessionState) => {
@@ -88,34 +97,31 @@ function mountActions<T>(render: (openNewSessionTile: OpenNewSessionTile, displa
     return next
   }
 
-  const { rerender, result } = renderHook(
-    ({ display }: { display: unknown }) =>
-      render(
-        useSessionActions({
-          activeSessionId: 'existing-runtime',
-          activeSessionIdRef: ref<string | null>('existing-runtime'),
-          busyRef: ref(false),
-          creatingSessionRef: ref(false),
-          ensureSessionState: () => createClientSessionState(),
-          getRouteToken: () => 'route',
-          getRoutedStoredSessionId: () => null,
-          navigate: vi.fn(),
-          requestGateway: vi.fn(async () => ({}) as never),
-          resetViewSync: vi.fn(),
-          routedSessionId: null,
-          runtimeIdByStoredSessionIdRef: ref(new Map()),
-          selectedStoredSessionId: null,
-          selectedStoredSessionIdRef: ref<string | null>(null),
-          sessionStateByRuntimeIdRef: ref(new Map()),
-          syncSessionStateToView: vi.fn(),
-          updateSessionState
-        }).openNewSessionTile,
-        display
-      ),
-    { initialProps: { display } }
+  const { rerender, result } = renderHook(() =>
+    render(
+      useSessionActions({
+        activeSessionId: 'existing-runtime',
+        activeSessionIdRef: ref<string | null>('existing-runtime'),
+        busyRef: ref(false),
+        creatingSessionRef: ref(false),
+        ensureSessionState: () => createClientSessionState(),
+        getRouteToken: () => 'route',
+        getRoutedStoredSessionId: () => null,
+        navigate: vi.fn(),
+        requestGateway: vi.fn(async () => ({}) as never),
+        resetViewSync: vi.fn(),
+        routedSessionId: null,
+        runtimeIdByStoredSessionIdRef: ref(new Map()),
+        selectedStoredSessionId: null,
+        selectedStoredSessionIdRef: ref<string | null>(null),
+        sessionStateByRuntimeIdRef: ref(new Map()),
+        syncSessionStateToView: vi.fn(),
+        updateSessionState
+      }).openNewSessionTile
+    )
   )
 
-  return { result, setDisplay: (next: unknown) => rerender({ display: next }) }
+  return { rerender, result }
 }
 
 /** The tab-strip "+": the upstream opener, called with no target. */
@@ -126,14 +132,17 @@ function mountPlus(options?: { target?: 'agent' | 'workspace' }) {
 }
 
 /**
- * The ⌘T path: the real `useShortcutSessionTab` hook, fed the config record's `display` block exactly as
- * ContribWiring feeds useKeybinds. `setDisplay` plays a config load or refetch landing after mount.
+ * The ⌘T path: the real `useShortcutSessionTab` hook, reading the config record's `display` block the
+ * hook itself subscribes to. `setDisplay` plays a config load or refetch landing after mount.
  */
 function mountShortcut(display?: unknown) {
-  const { result, setDisplay } = mountActions(
-    (openNewSessionTile, current) => useShortcutSessionTab(openNewSessionTile, current),
-    display
-  )
+  configRecordDisplay.display = display
+  const { result, rerender } = mountActions(openNewSessionTile => useShortcutSessionTab(openNewSessionTile))
+
+  const setDisplay = (next: unknown) => {
+    configRecordDisplay.display = next
+    act(() => rerender())
+  }
 
   return Object.assign(() => result.current(), { setDisplay })
 }
@@ -397,8 +406,12 @@ describe('FORK: ⌘T always opens a Hermes-agent session tab', () => {
     const wiring = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../contrib/wiring.tsx'), 'utf8')
 
     expect(wiring).toMatch(
-      /useKeybinds\(\{[^}]*\bopenNewSessionTab: useShortcutSessionTab\(openNewSessionTile, configRecord\.data\?\.display\)/
+      /useKeybinds\(\{[^}]*\bopenNewSessionTab: useShortcutSessionTab\(openNewSessionTile\)/
     )
+    const hook = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), './use-shortcut-session-tab.ts'), 'utf8')
+
+    expect(hook).toMatch(/useHermesConfigRecord\(\)/)
+    expect(hook).toMatch(/record\.data\?\.display/)
     expect(wiring).toMatch(/\$newSessionTabAction\.set\(openNewSessionTab\)/)
     expect(wiring).toMatch(
       /const openNewSessionTab = useCallback\(\(\) => openNewSessionTabAction\(openNewSessionTile\)/
