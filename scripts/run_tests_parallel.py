@@ -49,6 +49,7 @@ Exit code: 0 if every file's pytest exited 0; 1 otherwise.
 from __future__ import annotations
 
 import argparse
+import errno
 import fnmatch
 import json
 import math
@@ -1484,6 +1485,13 @@ def _prepare_process() -> None:
         _TEST_ENV_LEASE = hold_generation(Path(sys.prefix))
     except ImportError:
         pass
+    except OSError as exc:
+        # A read-only test environment (the sync gate binds the pooled env ro inside its
+        # sandbox) cannot be reclaimed while this run uses it, so the lease is not needed.
+        # Without this the contract gate's first pytest run dies on the lease open (EROFS).
+        if exc.errno != errno.EROFS:
+            raise
+        _TEST_ENV_LEASE = None
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc

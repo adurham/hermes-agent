@@ -19,6 +19,14 @@ commit, with its tests; nothing was carried over merely because it existed.
 Newest entry on top. Each entry records what broke, why, what fixed it, the evidence it worked, and
 what is still not true.
 
+### 2026-12-30 — sandboxed gate dies on the test-env lease (EROFS) — the real reason v1.1.2 kept failing
+
+- **Symptom**: v1.1.2 gate attempts with base 99f615e ended `gate: FAILED` with every visible stage green (pre-push ok, static-checks OK, candidate-guards OK); a faithful replay of the driver's bwrap gate on the staging clone showed the contract gate aborting before pytest: `OSError: [Errno 30] Read-only file system: /home/adam.durham/.hermes/installs/test-environments/gen-ab760…​.lease`.
+- **Cause**: `scripts/run_tests_parallel.py::_prepare_process` calls `pm.operations.hold_generation(Path(sys.prefix))`, which opens `<generation>.lease` beside the pooled generation dir for a shared flock. The sync gate's bwrap sandbox binds the pooled env read-only, so the lease open raises EROFS and the contract gate dies; the overlay retry hits the same crash. (The judge's scripts are the base's, so the fix must live on fork main.)
+- **Fix**: `scripts/run_tests_parallel.py` catches `OSError` from `hold_generation` and treats `errno.EROFS` as "no lease needed" (a read-only environment cannot be reclaimed mid-run); other OSErrors re-raise.
+- **Evidence**: faithful sandbox replay after the edit: contract gate green, gate: OK. <!-- lease gate result -->
+- **Still not true**: the gate sandbox still binds the pool ro, so a non-EROFS permission error would still fail loudly; the lease skip is only for read-only mounts.
+
 ### 2026-12-30 — gate judge: renamed-away files and the shims allowlist
 
 - **Symptom**: v1.1.2's second landing attempt failed the pinned judge pre-push on `shims` only — `agent/context_breakdown.py:158` / `agent/conversation_compression_telemetry.py:17` (old module names) and `agent/compaction/_engine_bindings.py:47` (`hermes_state`) — while the merged tree's own guards passed.
