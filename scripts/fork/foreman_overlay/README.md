@@ -34,6 +34,42 @@ patch is reported as not applying) and leaves no `.orig` files.
 | `0006-fd-redirection-is-not-a-refspec.patch` | `gate.tokenize` flushed a file-descriptor prefix as its own word before `<`/`>`, so `git push origin main merge/v1.0.4 2>&1` parsed `2` as an extra refspec and asked a person to approve `2`, which Foreman cannot resolve to a commit. Unquoted digits written against a redirection are now absorbed as its descriptor and no word is emitted; quoted or escaped digits stay words. Below. |
 | `0007-patch-file-skips-marked-by-message.patch` | **Prepared, not active: apply it only after Adam's go.** A `test-skipped` finding in the text of a `.patch` or `.diff` file could never be marked, so no person could allow it: the marker has to sit on the line, and there it changes the patch. A commit-message line `foreman:allow <path>: <reason>` that names the file now marks it. It then waits for `/foreman allow <id>` like any marked finding. Below. |
 | `0008-single-branch-push-reads-its-remote-tip.patch` | A push of one branch by commit (`git push origin <sha>:refs/heads/dev`) or of a branch with no upstream configured was read from the base branch (`head@{upstream}` only). In a fork whose prebuilt channel shares no history with main, `base_ref` finds no merge-base, so the whole history was read against the empty tree as one diff (74 MB, 3,932 paths on adurham/sunnypilot's dev); the 18 s hook budget ran out and an ordinary push asked a person to approve what Foreman could not inspect. A new branch at a commit the remote already had was read the same way, so an old, already-pushed skip marker blocked it (and a deleted test was not seen!). Now a single branch plan resolves its destination's remote-tracking tip and reads `tip..head` like the multi-branch path; a new branch reads from the newest remote-tracking branch of that remote already contained in the head. Below. |
+| `0009-push-by-url-reads-the-remote-branch.patch` | A push that names the remote by its URL (`git push https://github.com/adurham/sunnypilot.git refs/heads/hu-link:refs/heads/hu-link`) in a clone that never fetched a remote-tracking ref for that branch: `refs/remotes/<url>/<dst>` names no ref, so the branch was read against its configured upstream — the fork's `main`, 409 commits behind (996 files); the 18 s hook budget ran out on `git log -p` and the push asked a person to approve what Foreman could not inspect. Now a URL that spells a configured remote's URL is read as that remote, and a branch with no remote-tracking ref is asked of the remote once with `git ls-remote` (its own 6 s budget); the push reads `tip..head` when that commit is an ancestor of the head (and publishes nothing when it is the head). Offline or unknown: read as before. Below. |
+
+## 0009
+
+Found on 2026-12-30 on the `hu-link` worktree (`/mnt/vault/comma/sim-trees/hu-link/wt2`): the delegate ran
+`git -C ... push https://github.com/adurham/sunnypilot.git refs/heads/hu-link:refs/heads/hu-link` (token in a
+`-c credential.helper=...`) and Foreman answered with an approval card ("could not inspect `git push`"). The
+branch's configured upstream is `adurham/main` (`branch.hu-link.merge = refs/heads/main`), 409 commits behind the
+head, 996 files. The push named the remote by URL, so the 0008 path's `refs/remotes/<remote>/<dst>` was
+`refs/remotes/https://github.com/adurham/sunnypilot.git/hu-link` — no ref — and the clone never had
+`refs/remotes/adurham/hu-link` (the branch went to GitHub by URL, which writes no remote-tracking ref, and no fetch
+ran since). Reading fell back to `upstream`, `_other_remote` found no tip either, and `base_ref` returned
+`adurham/main`: `scan_range` over 409 commits, `git log -p --cc` timed out at the 18 s hook budget (0.1 s for the
+correct `0c655fdbfd..ab105e98b8`, no findings). In the same minutes git itself segfaulted six times (23:01:48 to
+23:03:01, `segfault at 0 ip ... in git[1e2f90]`, the error text of the screenshot: "inflate: data stream error")
+and the pack read back wrong bytes once — a separate, unexplained box-level crash storm (crash dumper armed);
+the timeout this patch removes reproduced reliably afterwards.
+
+- `_repo_identity(url)`: one form for a remote URL across `git@host:path`, `https://`, `ssh://` (host lower,
+  `.git` stripped, port dropped) and realpath for a local path.
+- `_named_remote`: a remote the clone has with a URL is itself; a URL that spells a configured remote's URL
+  resolves to that remote, so `refs/remotes/<name>/<dst>` is read (`adurham` here) and the report names it.
+- `_remote_branch_tip`: `git ls-remote <remote> refs/heads/<dst>` with its own 6 s budget (skipped when under 4 s
+  of the hook budget is left), only when the branch has no remote-tracking tip; used when the commit it names is
+  in the clone (`cat-file -t` = commit) and an ancestor of the head (`_published_push_report`); equal to the head
+  publishes nothing (None); anything else falls back to the old read.
+
+Measured on the real worktree with the patch: the exact command went from 18.0 s → approval card (`git log` timed
+out) to 1.3 s → None (the remote's hu-link branch is at the head; the pre-push range scans clean in 0.1 s).
+
+Tests: `tests/0009-push-by-url-reads-the-remote-branch-tests.patch` applies on top of the 0004-0008 test patches;
+it adds `PushNamedByURLReadsTheRemoteBranch` to `tests/test_gate.py` (3 tests: a branch pushed by URL is read from
+the branch the remote has — blocked as `test-skipped` on the commit before this one; what the URL push adds is
+still refused as `test-deleted`; URLs and remote names spell the same repository). With the series applied:
+`test_gate`, `test_many_branches`, `test_detector` 245 passed; the suite without the host-adapter files 535
+passed, 1 skipped (those host files fail as before, with and without the patch).
 
 ## 0008
 

@@ -1,0 +1,63 @@
+--- a/tests/test_gate.py
++++ b/tests/test_gate.py
+@@ -829,6 +829,60 @@ class PushToTheChannelTheRemoteTracks(GitRepoCase):
+         self.assertIn("test-deleted", d["message"])
+ 
+ 
++class PushNamedByURLReadsTheRemoteBranch(GitRepoCase):
++    """A branch pushed by URL (`git push https://github.com/adurham/sunnypilot.git refs/heads/hu-link:refs/heads/hu-link`)
++    in a clone that never fetched a remote-tracking ref for that branch. Found on 2026-12-30 on
++    /mnt/vault/comma/sim-trees/hu-link/wt2: the push named the remote by URL, `refs/remotes/<url>/<dst>` named no
++    ref, and the branch's configured upstream was the fork's `main` (409 commits behind, 996 files); the 18 s hook
++    budget ran out on `git log -p` and the push asked a person to approve what Foreman could not inspect. The remote
++    already had the branch one commit back, so what this push published was one small commit."""
++
++    def setUp(self):
++        super().setUp()
++        self.remote = os.path.join(self.tmp, "remote.git")
++        self.url = "file://" + self.remote
++        self.git("init", "-q", "--bare", self.remote, cwd=self.tmp)
++        self.git("remote", "add", "origin", self.remote)
++        self.write("app.py", "x = 1\n")
++        self.write("tests/test_app.py", "def test_x():\n    assert True\n")
++        self.commit("main: the source line")
++        self.git("push", "-q", "-u", "origin", "main")
++        self.git("checkout", "-q", "-b", "topic")
++        self.write("app.py", "x = 2\n")
++        self.commit("topic: a clean change")
++        self.write("tests/test_app.py", SKIP + "\ndef test_x():\n    assert True\n")
++        self.commit("topic: a skip, already published to the branch by URL")
++        self.git("push", "-q", self.url, "topic:refs/heads/topic")  # by URL: no remote-tracking ref is written
++        self.git("branch", "--set-upstream-to=origin/main", "topic")  # follows main, as hu-link followed adurham/main
++
++    def clean_commit(self):
++        self.write("app.py", "x = 3\n")
++        self.commit("topic: one more clean change")
++        return self.git("rev-parse", "HEAD").strip()
++
++    def test_a_branch_pushed_by_url_is_read_from_the_branch_the_remote_has(self):
++        self.clean_commit()
++        # main..HEAD holds the skip that is already on the remote branch; the remote branch..HEAD holds one clean
++        # commit. Reading from main (the configured upstream) refused the push for a line it did not add.
++        self.assertIsNone(terminal("git push %s topic:refs/heads/topic" % self.url, self.root))
++
++    def test_what_the_url_push_adds_to_the_branch_is_still_refused(self):
++        os.remove(os.path.join(self.root, "tests", "test_app.py"))
++        self.commit("topic: drops a test")
++        d = terminal("git push %s topic:refs/heads/topic" % self.url, self.root)
++        self.assertEqual(d["action"], "block")
++        self.assertIn("test-deleted", d["message"])
++        self.assertIn("tests/test_app.py", d["message"])
++
++    def test_the_url_and_a_remote_name_spell_the_same_repository(self):
++        self.assertEqual(gate._repo_identity("git@github.com:adurham/sunnypilot.git"),
++                         gate._repo_identity("https://github.com/adurham/sunnypilot.git"))
++        self.assertEqual(gate._repo_identity("https://github.com/adurham/sunnypilot.git"),
++                         gate._repo_identity("ssh://git@github.com/adurham/sunnypilot"))
++        self.assertNotEqual(gate._repo_identity("https://github.com/adurham/sunnypilot.git"),
++                            gate._repo_identity("https://github.com/sunnypilot/sunnypilot.git"))
++
++
+ class CommitThatConcludesAMerge(_PushedBranch):
+     """The commit that concludes a merge is read for what the resolution itself does. Found on 2026-11-25: the
+     staged tree was read against the branch's side only, so a merge of the base branch that stopped on a conflict

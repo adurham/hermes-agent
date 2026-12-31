@@ -1,0 +1,94 @@
+--- a/foreman/gate.py
++++ b/foreman/gate.py
+@@ -1362,12 +1362,17 @@ def _push_report(repo: Repo, act: Action, out: Outcome):
+             and _destination_certain(repo, remote, positional, act):
+         dst = plans[0][2]
+         head_sha = repo.try_git("rev-parse", "--verify", "-q", head + "^{commit}")
+-        tip = repo.try_git("rev-parse", "--verify", "-q", "refs/remotes/%s/%s^{commit}" % (remote, dst))
++        named = _named_remote(repo, remote)
++        tip = repo.try_git("rev-parse", "--verify", "-q", "refs/remotes/%s/%s^{commit}" % (named, dst))
++        if not tip and head_sha:
++            tip = _remote_branch_tip(repo, remote, dst)
++            if tip and repo.try_git("cat-file", "-t", tip) != "commit":
++                tip = None  # the remote has commits this clone does not: read as before, a person decides
+         if tip and head_sha:
+             if tip == head_sha:
+                 return None  # the remote already has this commit: the branch publishes nothing
+             if _is_ancestor(repo, tip, head_sha):
+-                return _published_push_report(repo, head, tip, "%s/%s" % (remote, dst))
++                return _published_push_report(repo, head, tip, "%s/%s" % (named, dst))
+     upstream = repo.try_git("rev-parse", "--verify", "-q", head + "@{upstream}^{commit}")
+     upstream_ref = repo.try_git("rev-parse", "--symbolic-full-name", head + "@{upstream}") or ""
+     # Only a remote-tracking upstream is a base: a local branch set as upstream (`git branch -u rig2`) at HEAD would
+@@ -1419,6 +1424,71 @@ def _destination_certain(repo: Repo, remote: str, positional: list, act: Action)
+                 or repo.try_git("config", "--get", "remote.%s.mirror" % remote))
+ 
+ 
++# Asking the remote itself which commit one branch names: one `git ls-remote`, its own deadline so a slow or
++# unreachable remote cannot starve the scan that follows.
++REMOTE_BRANCH_BUDGET_SECONDS = 6.0
++
++
++def _repo_identity(url: str, root: str = "") -> str:
++    """The repository a remote URL names, in one form across spellings: ``git@github.com:adurham/sunnypilot.git``,
++    ``https://github.com/adurham/sunnypilot.git`` and ``ssh://git@github.com/adurham/sunnypilot`` all give
++    ``github.com/adurham/sunnypilot``; a local path gives its real path."""
++    u = (url or "").strip().rstrip("/")
++    if not u:
++        return ""
++    if u.endswith(".git"):
++        u = u[:-4]
++    if "://" in u:
++        rest = u.partition("://")[2]
++        host, _, path = rest.partition("/")
++        host = host.rsplit("@", 1)[-1]
++        if host.count(":") == 1:  # host:port: a port is not part of the repository
++            host = host.split(":", 1)[0]
++        return host.lower() + ("/" + path if path else "")
++    m = re.match(r"^(?:[^/@]+@)?([^/:]+):(.+)$", u)  # scp-like: user@host:path
++    if m:
++        return m.group(1).lower() + "/" + m.group(2)
++    return os.path.realpath(u if os.path.isabs(u) else os.path.join(root, u))
++
++
++def _named_remote(repo: Repo, remote: str) -> str:
++    """``remote`` as this clone has it: itself when it is a remote with a URL (its remote-tracking refs live at
++    ``refs/remotes/<name>``); the clone's own remote for the same repository when the push names the remote by its
++    URL (``git push https://github.com/adurham/sunnypilot.git ...``), so ``refs/remotes/adurham/<dst>`` is read."""
++    remotes = (repo.try_git("remote") or "").split()
++    if remote in remotes and (repo.try_git("config", "--get", "remote.%s.url" % remote) or "").strip():
++        return remote
++    identity = _repo_identity(remote, repo.root)
++    if not identity:
++        return remote
++    for name in remotes:
++        for key in ("url", "pushurl"):
++            for url in (repo.try_git("config", "--get-all", "remote.%s.%s" % (name, key)) or "").splitlines():
++                if url and _repo_identity(url, repo.root) == identity:
++                    return name
++    return remote
++
++
++def _remote_branch_tip(repo: Repo, remote: str, dst: str) -> Optional[str]:
++    """The commit ``remote`` has at ``refs/heads/<dst>``, asked of the remote with ``git ls-remote``: a clone that
++    only pushed a branch by URL never fetched a remote-tracking ref for it, and reading the push against the
++    branch's configured upstream instead compares it with a branch it does not follow. None offline, out of time,
++    or when the remote lists no such branch (the push is read as before)."""
++    left = None if repo.deadline is None else repo.deadline - time.monotonic()
++    if left is not None and left < 4.0:
++        return None
++    budget = REMOTE_BRANCH_BUDGET_SECONDS if left is None else min(REMOTE_BRANCH_BUDGET_SECONDS, left - 3.0)
++    try:
++        listing = Repo(repo.root, budget=budget).git("ls-remote", remote, "refs/heads/" + dst)
++    except GitError:  # includes the timeout: fall back to the read without it
++        return None
++    for line in listing.splitlines():
++        sha, _, ref = line.partition("\t")
++        if ref == "refs/heads/" + dst and re.fullmatch(r"[0-9a-f]{40}", sha):
++            return sha
++    return None
++
++
+ def _already_on_remote(repo: Repo, remote: str, head: str) -> tuple:
+     """(sha, label) of the newest remote-tracking branch of ``remote`` already contained in ``head``: the base a
+     push with no base branch in common with its head publishes from (a prebuilt fork channel whose branches are
