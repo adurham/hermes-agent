@@ -35,6 +35,52 @@ patch is reported as not applying) and leaves no `.orig` files.
 | `0007-patch-file-skips-marked-by-message.patch` | **Prepared, not active: apply it only after Adam's go.** A `test-skipped` finding in the text of a `.patch` or `.diff` file could never be marked, so no person could allow it: the marker has to sit on the line, and there it changes the patch. A commit-message line `foreman:allow <path>: <reason>` that names the file now marks it. It then waits for `/foreman allow <id>` like any marked finding. Below. |
 | `0008-single-branch-push-reads-its-remote-tip.patch` | A push of one branch by commit (`git push origin <sha>:refs/heads/dev`) or of a branch with no upstream configured was read from the base branch (`head@{upstream}` only). In a fork whose prebuilt channel shares no history with main, `base_ref` finds no merge-base, so the whole history was read against the empty tree as one diff (74 MB, 3,932 paths on adurham/sunnypilot's dev); the 18 s hook budget ran out and an ordinary push asked a person to approve what Foreman could not inspect. A new branch at a commit the remote already had was read the same way, so an old, already-pushed skip marker blocked it (and a deleted test was not seen!). Now a single branch plan resolves its destination's remote-tracking tip and reads `tip..head` like the multi-branch path; a new branch reads from the newest remote-tracking branch of that remote already contained in the head. Below. |
 | `0009-push-by-url-reads-the-remote-branch.patch` | A push that names the remote by its URL (`git push https://github.com/adurham/sunnypilot.git refs/heads/hu-link:refs/heads/hu-link`) in a clone that never fetched a remote-tracking ref for that branch: `refs/remotes/<url>/<dst>` names no ref, so the branch was read against its configured upstream — the fork's `main`, 409 commits behind (996 files); the 18 s hook budget ran out on `git log -p` and the push asked a person to approve what Foreman could not inspect. Now a URL that spells a configured remote's URL is read as that remote, and a branch with no remote-tracking ref is asked of the remote once with `git ls-remote` (its own 6 s budget); the push reads `tip..head` when that commit is an ancestor of the head (and publishes nothing when it is the head). Offline or unknown: read as before. Below. |
+| `0010-push-resolved-by-git-dry-run.patch` | What a push publishes was re-derived from the command text and repo config; seven of the nine overlays before this one fixed one spelling of that step, and the last (0009, a URL-named remote with no remote-tracking ref) still read 409 commits / 996 files against main and lost the 18 s budget. Now the gate asks git itself: the command is replayed with `--dry-run --porcelain --no-verify` (same global options, remote, refspecs, `-c` settings, KEY=VALUE prefix; `GIT_NO_LAZY_FETCH=1`; 6 s deadline) and git's status lines are read (flag, src, dst, old..new): every ref it would update is read old..new (or from what the remote already has of the head); up-to-date, deleted and rejected refs publish nothing; a range over 80 commits is read as the net diff only and says so. Offline / unanswerable: the older parsing path reads the push as before. Below. |
+
+## 0010
+
+Found on 2026-12-30 while pushing `hu-link` from `/mnt/vault/comma/sim-trees/hu-link/wt2` (see 0009). After
+0009 the same push was read from `ls-remote`, but the class remained: Foreman predicted git's resolution of
+remote, refspecs and old..new from the command text; 7 of the 9 overlays (0002–0006, 0008, 0009) patched a
+spelling of that one step, and every new spelling (orphan channels, `sha:dev`, multi-ref, `2>&1`, URL remotes,
+missing remote-tracking refs) produced another wrong range → budget gone → approval card. Consult (Fable 5.2,
+2026-12-30): "pick D, built as B resolves, C computes: the gate replays the push as a dry run and git tells it
+what would be sent ... A pre-push hook is a later backstop, not the gate."
+
+- `_dry_run_push(repo, act)`: replays the command `git <global options as written> push --dry-run --porcelain
+  --no-verify <args as written>` with the command's KEY=VALUE prefix in the environment (`GIT_TERMINAL_PROMPT=0`,
+  `GIT_ASKPASS=`, `GIT_NO_LAZY_FETCH=1`, `GIT_SSH_COMMAND=ssh -o BatchMode=yes` unless already set), stdin empty,
+  own 6 s deadline (skipped when under 3 s of the hook budget is left). Reads git's status lines: `To <url>` then
+  `<flag>\t<src>:<dst>\t<summary>` (`' '` fast-forward `old..new`, `'+'` forced, `'*'` new ref, `'='` up to date,
+  `'-'` deleted, `'!'` rejected; split at the last `:` because a source may be a path like `HEAD:app.py`). None
+  when git cannot answer (offline, auth refused, unresolvable refspec, no destination, out of time): the older
+  parsing path reads the push as before.
+- `_resolved_push_report`: for every ref git would update, new = `rev-parse` of the source; old = the abbreviated
+  `old` of the summary expanded locally, else `ls-remote` of the destination (when another clone pushed what this
+  clone lacks); a new ref, or an old tip this clone does not have, is based on `_already_on_remote` / `base_ref`
+  as before. old..new is read through `_published_push_report` (the same rebase-aware read). Up-to-date, deleted
+  and rejected refs publish nothing (a non-fast-forward push the remote would refuse passes; git fails it itself).
+- Commit cap: `rev-list --count old..new` over `PUSH_RANGE_COMMIT_CAP=80` reads the net diff only
+  (`detector.scan_range(..., history=False)`, a new parameter) and adds an `out.notes` entry with the count,
+  old..new and file count: an approval card that says what was read.
+- `Action` keeps `git_globals` (the global options as written) and `env_prefix` (the KEY=VALUE words before the
+  command) for the replay.
+- The tests that encoded the old "doubt" rule (`git push -f origin topic`, `topic:refs/for/topic`,
+  `topic:heads/topic`, `-c push.default=current push`, push.default=upstream/tracking without a force, ...) are
+  rewritten: git resolves those; a rejected push passes, a forced push onto main blocks, and only commands git
+  cannot answer keep the base-tip reading.
+
+Measured on the real worktree (new head `3e39e27f19` after a later commit): the hu-link push command (URL remote,
+no credential helper) went 18 s → card to 0.58–1.8 s → None; the dry run took 0.5 s and resolved
+`refs/heads/hu-link ab105e98b8..3e39e27f19`.
+
+Tests: `tests/0010-push-resolved-by-git-dry-run-tests.patch` applies on top of the 0004–0009 test patches; it
+adds `PushResolvedByGitItself` (5 tests: the gate's dry run changes no ref; a blob:none partial clone resolves
+without fetching anything; over the commit cap the net diff is read and a note says so; a rig over the cap still
+blocks as `test-deleted`; a push git cannot answer falls back to the parsing path) and rewrites the
+`BranchThatFollowsTheBase` "doubt" tests. With the series applied: `test_gate`, `test_many_branches`,
+`test_detector` 250 passed; the suite without the host-adapter files 540 passed, 1 skipped (the host files fail
+as before, with and without the patch).
 
 ## 0009
 

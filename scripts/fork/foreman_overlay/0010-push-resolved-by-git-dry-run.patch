@@ -1,0 +1,299 @@
+--- a/foreman/detector.py
++++ b/foreman/detector.py
+@@ -1830,7 +1830,7 @@ def _published_unchanged(repo: Repo, base: str, head: str, releases) -> set:
+ def scan_range(repo: Repo, base: Optional[str], head: str = "HEAD", check: Optional[str] = None,
+                extra_messages: str = "", scope: str = "range", base_label: Optional[str] = None,
+                sarif=(), sarif_threshold: Optional[float] = None, sarif_scope: Optional[str] = None,
+-               sarif_at_head: bool = False, exclude=()) -> Report:
++               sarif_at_head: bool = False, exclude=(), history: bool = True) -> Report:
+     """What publishing ``base..head`` would publish: the final diff, plus every commit's patch for secrets. Without a
+     base (a branch with no ancestor on the remote), the whole history of ``head``. SARIF reports (the base's
+     .foreman.json ``sarif`` key, plus the explicit ``sarif`` paths) add their blockers and notes; with
+@@ -1839,7 +1839,8 @@ def scan_range(repo: Repo, base: Optional[str], head: str = "HEAD", check: Optio
+     against the publisher); the per-commit and binary re-read passes skip what is reachable from them, and the final
+     diff and the default checks skip each file an excluded release changed that ``head`` keeps exactly as it was
+     published (``_published_unchanged``). The messages, the configured check, every other file and every other rule
+-    still cover the whole range."""
++    still cover the whole range. ``history=False`` reads the final diff and the messages only, not the per-commit
++    patches: for a range over the caller's commit cap, which says so in a note (the gate's 0010)."""
+     rev_range = "%s..%s" % (base, head) if base else head
+     diff_from = base or repo.empty_tree
+     name_status = repo.git("diff", "--name-status", "-M", *_DIFF_OPTS, diff_from, head)
+@@ -1856,13 +1857,13 @@ def scan_range(repo: Repo, base: Optional[str], head: str = "HEAD", check: Optio
+     # final diff above, and every transient line lives in a non-merge commit, scanned here. `exclude` skips the commits
+     # whose whole history the caller has proven is already public.
+     excluded = ("--no-merges", *(("--not", *exclude) if exclude else ()))
+-    history = repo.git("log", "-p", "--cc", *_DIFF_OPTS, "--format=", rev_range, *excluded)
++    hist = repo.git("log", "-p", "--cc", *_DIFF_OPTS, "--format=", rev_range, *excluded) if history else ""
+     # The same in the history: a secret added and removed again in a file git shows as binary.
+-    hidden = sorted({p for p, _line in _binary_entries(history) if p and not _BINARY_PATTERN.search(p)})
++    hidden = sorted({p for p, _line in _binary_entries(hist) if p and not _BINARY_PATTERN.search(p)})
+     if hidden:
+-        history += "\n" + repo.git("log", "-p", "--cc", *_SCAN_OPTS, "--format=", rev_range, *excluded, "--", *hidden)
++        hist += "\n" + repo.git("log", "-p", "--cc", *_SCAN_OPTS, "--format=", rev_range, *excluded, "--", *hidden)
+     findings = detect(diff + _shown_as_binary_reread(repo, diff, diff_from, head),
+-                      [p for p in deleted if p not in owned], history=history,
++                      [p for p in deleted if p not in owned], history=hist,
+                       renamed=[r for r in renamed if not set(r) <= owned], allowed_paths=allowed_paths,
+                       new_files=added_from_name_status(name_status), version_of=version_of, deadline=repo.deadline)
+     check = check_command_at(repo, base, check)
+--- a/foreman/gate.py
++++ b/foreman/gate.py
+@@ -15,6 +15,7 @@ import logging
+ import os
+ import posixpath
+ import re
++import subprocess
+ import time
+ from collections import Counter
+ from dataclasses import dataclass, field, replace
+@@ -216,6 +217,8 @@ class Action:
+     located: bool = False      # the command itself says where it runs (workdir, cd, git -C)
+     preceded_by: str = ""      # an earlier part of the same command line that may change what this one records
+     inline_config: list = field(default_factory=list)  # `git -c key=value` settings that change what a push sends
++    env_prefix: list = field(default_factory=list)     # KEY=VALUE words written in front of the command
++    git_globals: list = field(default_factory=list)    # `git` global options as written (-C, -c ...), for the replay
+ 
+ 
+ def parse_actions(command: str, cwd: str, located: bool = False, _depth: int = 0, _state: Optional[dict] = None) -> list:
+@@ -230,9 +233,11 @@ def parse_actions(command: str, cwd: str, located: bool = False, _depth: int = 0
+         original = list(words)
+         words, writes_file = _strip_redirs(words)
+         env_bypass = state.get("env_bypass", "")
++        env_prefix = []
+         while words and (_ASSIGNMENT.match(words[0]) or _prog(words[0]) in _WRAPPERS):
+             if _ASSIGNMENT.match(words[0]):
+                 env_bypass = env_bypass or _hook_env_bypass(words[0])
++                env_prefix.append(words[0])
+                 words = words[1:]
+             else:
+                 words = _skip_wrapper(words)
+@@ -280,6 +285,8 @@ def parse_actions(command: str, cwd: str, located: bool = False, _depth: int = 0
+             act, sub = _parse_git(words[1:], cwd, state["git_add"], located)
+             if act is not None and env_bypass and act.kind in ("commit", "push"):
+                 act.hooks_bypassed, act.bypass_flag = True, act.bypass_flag or env_bypass
++            if act is not None:
++                act.env_prefix = list(env_prefix)
+             if act is None:
+                 if sub == "add" and not writes_file:
+                     state["git_add"] = True
+@@ -421,7 +428,7 @@ def _parse_git(words: list, cwd: str, git_add_seen: bool, located: bool):
+     if sub == "push":
+         flag = "--no-verify" if "--no-verify" in rest else ""
+         return Action("push", cwd, rest, hooks_bypassed or bool(flag), git_add_seen, bypass or flag, located,
+-                      inline_config=inline), sub
++                      inline_config=inline, git_globals=list(words[:i])), sub
+     if sub == "config" and _sets_hooks_path(rest):
+         return Action("hooks-config", cwd, rest, True, False, "git config core.hooksPath", located), sub
+     return None, sub
+@@ -1323,6 +1330,16 @@ def _push_report(repo: Repo, act: Action, out: Outcome):
+                          % (" ".join(act.args), " (remote.%s.mirror=true)" % remote if mirrored else ""))
+         out.state.append(every_ref())
+         return None
++    # Ask git itself what this push would send (0010): its own resolution of remote, refspecs and old..new, instead
++    # of re-deriving them from the command text. None: git could not answer (offline, auth, unresolvable refspec) and
++    # the push is read by parsing, as before, below. `--tags` is a person's call already (the note above), so it
++    # keeps the older reading of the branch named beside it.
++    resolved = _dry_run_push(repo, act) if "tags" not in options else None
++    if resolved is not None:
++        url, rows = resolved
++        report = _resolved_push_report(repo, remote, url, rows, out)
++        if report is not _FALLBACK:
++            return report
+     plans, other, widened = _refs_published(repo, positional, options, remote, act, group)
+     unread = [c for c in act.inline_config if not _PUSH_DEFAULT_ONE_BRANCH.match(c)
+               and not c.lower().replace(" ", "").startswith("remote.%s.push=" % remote.lower())
+@@ -1469,26 +1486,161 @@ def _named_remote(repo: Repo, remote: str) -> str:
+     return remote
+ 
+ 
+-def _remote_branch_tip(repo: Repo, remote: str, dst: str) -> Optional[str]:
+-    """The commit ``remote`` has at ``refs/heads/<dst>``, asked of the remote with ``git ls-remote``: a clone that
+-    only pushed a branch by URL never fetched a remote-tracking ref for it, and reading the push against the
+-    branch's configured upstream instead compares it with a branch it does not follow. None offline, out of time,
+-    or when the remote lists no such branch (the push is read as before)."""
++def _ls_remote_ref(repo: Repo, remote: str, ref: str) -> Optional[str]:
++    """The commit ``remote`` has at ``ref``, asked of the remote itself with ``git ls-remote`` (its own 6 s
++    deadline): None offline, out of time, or when the remote lists no such ref."""
+     left = None if repo.deadline is None else repo.deadline - time.monotonic()
+     if left is not None and left < 4.0:
+         return None
+     budget = REMOTE_BRANCH_BUDGET_SECONDS if left is None else min(REMOTE_BRANCH_BUDGET_SECONDS, left - 3.0)
+     try:
+-        listing = Repo(repo.root, budget=budget).git("ls-remote", remote, "refs/heads/" + dst)
++        listing = Repo(repo.root, budget=budget).git("ls-remote", remote, ref)
+     except GitError:  # includes the timeout: fall back to the read without it
+         return None
+     for line in listing.splitlines():
+-        sha, _, ref = line.partition("\t")
+-        if ref == "refs/heads/" + dst and re.fullmatch(r"[0-9a-f]{40}", sha):
++        sha, _, name = line.partition("\t")
++        if name == ref and re.fullmatch(r"[0-9a-f]{40}", sha):
+             return sha
+     return None
+ 
+ 
++def _remote_branch_tip(repo: Repo, remote: str, dst: str) -> Optional[str]:
++    """The commit ``remote`` has at ``refs/heads/<dst>``: a clone that only pushed a branch by URL never fetched a
++    remote-tracking ref for it, and reading the push against the branch's configured upstream instead compares it
++    with a branch it does not follow."""
++    return _ls_remote_ref(repo, remote, "refs/heads/" + dst)
++
++
++# Patch 0010: what a `git push` publishes is asked of git itself instead of being re-derived from the command text.
++# The gate replays the push with `--dry-run --porcelain --no-verify` (same global options, remote, refspecs, `-c`
++# settings and KEY=VALUE prefix) and reads git's own resolution: status flag, source, destination, old..new.
++PUSH_RESOLVE_BUDGET_SECONDS = 6.0  # the dry run: one round trip, its own deadline
++PUSH_RANGE_COMMIT_CAP = 80         # commits read one by one (git log -p); above it only the net diff is read
++_FALLBACK = object()               # sentinel: read the push by parsing, as before (offline)
++
++
++def _dry_run_push(repo: Repo, act: Action) -> Optional[tuple]:
++    """(url, [row, ...]) what this ``git push`` would send, from git itself: the command replayed with
++    ``--dry-run --porcelain --no-verify``. A row is ``{flag, src, dst, summary}`` with git's own status flag
++    (``' '`` fast-forward, ``'+'`` forced, ``'*'`` new ref, ``'='`` up to date, ``'-'`` deleted, ``'!'`` rejected).
++    None when git could not answer — offline, auth refused, an unresolvable refspec, no destination, out of time —
++    and the caller reads the push as it did before. ``GIT_NO_LAZY_FETCH=1``: resolving never fetches objects in a
++    partial clone; ``--no-verify``: a repository's pre-push hook (lefthook) does not run a second time for one push.
++    """
++    left = None if repo.deadline is None else repo.deadline - time.monotonic()
++    if left is not None and left < 3.0:
++        return None
++    budget = PUSH_RESOLVE_BUDGET_SECONDS if left is None else min(PUSH_RESOLVE_BUDGET_SECONDS, left - 2.0)
++    argv = ["git", "--no-replace-objects", "-c", "core.quotePath=false", "-c", "color.ui=false",
++            *act.git_globals, "push", "--dry-run", "--porcelain", "--no-verify", *act.args]
++    env = detector.child_env("git", {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "GIT_NO_LAZY_FETCH": "1",
++                                     "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"})
++    for word in act.env_prefix:
++        key, _, value = word.partition("=")
++        if key:
++            env[key] = value
++    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
++    try:
++        r = subprocess.run(argv, cwd=repo.root, input=b"", capture_output=True, timeout=budget, env=env)
++    except (OSError, subprocess.SubprocessError):
++        return None
++    text = r.stdout.decode("utf-8", "replace")
++    rows = text.splitlines()
++    if not rows:
++        return None
++    if rows[0].startswith("To "):
++        url, body = rows[0][3:].strip(), rows[1:]
++    elif "Everything up-to-date" in text:
++        return "", []
++    else:
++        return None
++    out = []
++    for row in body:
++        if row in ("Done", "Everything up-to-date") or not row.strip():
++            continue
++        parts = row.split("\t")
++        if len(parts) != 3:
++            return None
++        flag, spec, summary = parts
++        if flag not in (" ", "+", "-", "*", "=", "!") or ":" not in spec:
++            return None
++        src, _, dst = spec.rpartition(":")  # a ref name has no ':', a source path may (`HEAD:app.py:refs/tags/x`)
++        out.append({"flag": flag, "src": src, "dst": dst, "summary": summary})
++    return url, out
++
++
++def _resolved_push_report(repo: Repo, remote: str, url: str, rows: list, out: Outcome):
++    """The report for the push git resolved (``_dry_run_push``): every ref git would update — fast-forward, forced
++    or new — is read from what the remote has of it to the new commit (git's own old..new); a new ref, or one
++    whose old tip this clone does not have, from what the remote already has of its head. Up-to-date, deleted and
++    rejected refs publish nothing. None when nothing is published; ``_FALLBACK`` when a row cannot be read from
++    its shas, so the caller reads the push as it did before (the offline path)."""
++    published = [row for row in rows if row["flag"] in (" ", "+", "*")]
++    if not published:
++        return None
++    named = _named_remote(repo, remote) if remote else _named_remote(repo, url)
++    merged, found, on, shared, labels = detector.Report(repo.root, "push"), {}, {}, {}, []
++    for row in published:
++        flag, src, dst, summary = row["flag"], row["src"], row["dst"], row["summary"]
++        new = repo.try_git("rev-parse", "--verify", "-q", src + "^{commit}") if src else None
++        if not new:
++            return _FALLBACK
++        if dst.startswith("refs/heads/"):
++            kind, label = "branch", dst[len("refs/heads/"):]
++        elif dst.startswith("refs/tags/"):
++            kind, label = "tag", dst[len("refs/tags/"):]
++        else:
++            kind, label = "ref", dst
++        labels.append(label)
++        old = None
++        if flag != "*":
++            m = re.match(r"^([0-9a-f]{4,40})\.{2,3}([0-9a-f]{4,40})", summary)
++            if m:
++                old = repo.try_git("rev-parse", "--verify", "-q", m.group(1) + "^{commit}")
++                if old and not old.startswith(m.group(1)):
++                    old = None
++            if old is None:  # the old tip is not a local object (another clone pushed): ask the remote
++                full = _ls_remote_ref(repo, url or remote or named, dst)
++                if full and repo.try_git("cat-file", "-t", full) == "commit":
++                    old = full
++        if old == new:
++            continue  # the remote already has this commit: the ref publishes nothing
++        if old is not None:
++            commits = repo.try_git("rev-list", "--count", "%s..%s" % (old, new))
++            over = bool(commits and commits.isdigit() and int(commits) > PUSH_RANGE_COMMIT_CAP)
++            report = _published_push_report(repo, new, old, "%s/%s" % (named, label), shared=shared,
++                                            history=not over)
++            if over:
++                paths = repo.try_git("diff", "--name-only", "-z", old, new) or ""
++                out.notes.append("`git push` publishes %s commits on %s, more than Foreman reads commit by "
++                                 "commit (%d): only their net diff %s..%s was read (%d file(s)); the per-commit "
++                                 "history scan was skipped. Approve if you have checked those commits, or push "
++                                 "a smaller range." % (commits, label, PUSH_RANGE_COMMIT_CAP, old[:10], new[:10],
++                                                       len([p for p in paths.split("\0") if p])))
++        else:
++            base, base_label = _already_on_remote(repo, named, new)
++            if base is None:
++                base, base_label = repo.base_ref(new)
++            if base == new:
++                continue  # a new ref at a commit the remote already has: publishes nothing
++            exclude, tags = _verified_upstream_release_commits(repo, new, shared)
++            report = detector.scan_range(repo, base, new, scope="push", base_label=base_label,
++                                         exclude=tuple(exclude))
++            if exclude:
++                report.notes.append(_release_exclusion_note(tags))
++        for f in report.findings:
++            key = (f.rule, f.file, f.line, f.allowed, f.fingerprint)
++            found.setdefault(key, f)
++            on.setdefault(key, []).append("%s %s" % (kind, label))
++        merged.notes += [n for n in report.notes if n not in merged.notes]
++        merged.errors += [e for e in report.errors if e not in merged.errors]
++    for key, f in found.items():
++        merged.findings.append(f if len(rows) == 1 else
++                               replace(f, message="%s (%s)" % (f.message, ", ".join(dict.fromkeys(on[key])))))
++    merged.base_label = ", ".join(dict.fromkeys(labels)) or None
++    return merged
++
++
+ def _already_on_remote(repo: Repo, remote: str, head: str) -> tuple:
+     """(sha, label) of the newest remote-tracking branch of ``remote`` already contained in ``head``: the base a
+     push with no base branch in common with its head publishes from (a prebuilt fork channel whose branches are
+@@ -1804,7 +1956,8 @@ def _follows_the_base_report(repo: Repo, args: list, positional: list, head: str
+     return report
+ 
+ 
+-def _published_push_report(repo: Repo, head: str, tip: str, tip_label: str = "", shared: Optional[dict] = None):
++def _published_push_report(repo: Repo, head: str, tip: str, tip_label: str = "", shared: Optional[dict] = None,
++                           history: bool = True):
+     """What a push of ``head`` changes, for a branch the remote already has at ``tip`` (its upstream).
+ 
+     A push is read against what the remote has of the branch: ``tip..head``. That holds while the base branch (the
+@@ -1817,9 +1970,11 @@ def _published_push_report(repo: Repo, head: str, tip: str, tip_label: str = "",
+     The base branch is read from the remote's branches only (never a local branch, which the agent can move). When
+     none can be named the old range stands. The old range is never replaced: it is added to, and a finding leaves
+     it only for a file git names among the base's incoming ones (a list git cannot give is an error; a part of it
+-    git cannot give is left out, which keeps more findings)."""
++    git cannot give is left out, which keeps more findings). ``history=False`` reads only the net diff (a range
++    over the commit cap, 0010): the caller says so in a note."""
+     def scan(base, label):
+-        report = detector.scan_range(repo, base, head, scope="push", base_label=label, exclude=tuple(exclude))
++        report = detector.scan_range(repo, base, head, scope="push", base_label=label, exclude=tuple(exclude),
++                                     history=history)
+         if exclude:
+             report.notes.append(_release_exclusion_note(tags))
+         return report

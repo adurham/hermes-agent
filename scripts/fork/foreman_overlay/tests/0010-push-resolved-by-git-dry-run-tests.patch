@@ -1,0 +1,209 @@
+--- a/tests/test_gate.py
++++ b/tests/test_gate.py
+@@ -883,6 +883,82 @@ class PushNamedByURLReadsTheRemoteBranch(GitRepoCase):
+                             gate._repo_identity("https://github.com/sunnypilot/sunnypilot.git"))
+ 
+ 
++class PushResolvedByGitItself(GitRepoCase):
++    """0010: what a push publishes is asked of git itself (`git push --dry-run --porcelain --no-verify`, replayed
++    with the command's global options, remote, refspecs, -c settings and KEY=VALUE prefix) instead of re-derived
++    from the command text. Seven of the nine overlays before this one patched one spelling of that step; found on
++    2026-12-30 with a URL-named remote in a clone with no remote-tracking ref for the branch (409 commits read
++    against adurham/main, 996 files, the 18 s budget gone on git log -p)."""
++
++    def setUp(self):
++        super().setUp()
++        self.remote = os.path.join(self.tmp, "remote.git")
++        self.git("init", "-q", "--bare", self.remote, cwd=self.tmp)
++        self.git("remote", "add", "origin", self.remote)
++        self.write("app.py", "x = 1\n")
++        self.write("tests/test_app.py", "def test_x():\n    assert True\n")
++        self.commit("base")
++        self.git("push", "-q", "-u", "origin", "main")
++
++    def refs(self):
++        return self.git("for-each-ref", "--format=%(refname) %(objectname)")
++
++    def test_the_gate_asks_git_and_changes_nothing_in_the_repository(self):
++        self.write("app.py", "x = 2\n")
++        self.commit("one clean change")
++        before = self.refs()
++        self.assertIsNone(terminal("git push origin main", self.root))
++        self.assertEqual(self.refs(), before)
++        self.write("tests/test_app.py", SKIP + "\ndef test_x():\n    assert True\n")
++        self.commit("a skip")
++        before = self.refs()
++        d = terminal("git push origin main", self.root)
++        self.assertEqual(d["action"], "block")
++        self.assertIn("test-skipped", d["message"])
++        self.assertEqual(self.refs(), before)  # the dry run resolved the push and moved no ref
++
++    def test_a_partial_clone_push_resolves_without_fetching(self):
++        self.git("config", "uploadpack.allowfilter", "true", cwd=self.remote)
++        pc = os.path.join(self.tmp, "partial")
++        self.git("clone", "-q", "--filter=blob:none", "file://" + self.remote, pc, cwd=self.tmp)
++        for key, value in (("user.name", "Foreman Test"), ("user.email", "test@example.invalid"),
++                           ("commit.gpgsign", "false"), ("core.hooksPath", os.path.join(self.tmp, "no-hooks"))):
++            self.git("config", key, value, cwd=pc)
++        with open(os.path.join(pc, "app.py"), "a", encoding="utf-8") as fh:
++            fh.write("y = 1\n")
++        self.git("commit", "-qam", "a change", cwd=pc)
++        packs = os.path.join(pc, ".git", "objects", "pack")
++        before = sorted(os.listdir(packs))
++        self.assertIsNone(terminal("git push origin main", workdir=pc))
++        self.assertEqual(sorted(os.listdir(packs)), before)  # GIT_NO_LAZY_FETCH: resolving fetched nothing
++
++    def test_a_range_over_the_commit_cap_reads_the_net_diff_and_says_so(self):
++        for i in range(gate.PUSH_RANGE_COMMIT_CAP + 5):
++            self.write("app.py", "x = %d\n" % (i + 2))
++            self.commit("change %d" % i)
++        d = terminal("git push origin main", self.root)
++        self.assertEqual(d["action"], "approve")
++        self.assertIn("net diff", d["message"])
++        self.assertIn("history scan was skipped", d["message"])
++
++    def test_over_the_cap_what_the_net_diff_shows_is_still_refused(self):
++        for i in range(gate.PUSH_RANGE_COMMIT_CAP + 5):
++            self.write("app.py", "x = %d\n" % (i + 2))
++            self.commit("change %d" % i)
++        os.remove(os.path.join(self.root, "tests", "test_app.py"))
++        self.commit("drops a test")
++        d = terminal("git push origin main", self.root)
++        self.assertEqual(d["action"], "block")
++        self.assertIn("test-deleted", d["message"])
++
++    def test_a_push_git_cannot_answer_is_read_by_parsing_as_before(self):
++        self.write("app.py", "x = 2\n")
++        self.commit("one clean change")
++        d = terminal("git push origin main nope", self.root)  # git: src refspec nope does not match any
++        self.assertEqual(d["action"], "approve")
++        self.assertIn("cannot resolve", d["message"])
++
++
+ class CommitThatConcludesAMerge(_PushedBranch):
+     """The commit that concludes a merge is read for what the resolution itself does. Found on 2026-11-25: the
+     staged tree was read against the branch's side only, so a merge of the base branch that stopped on a conflict
+@@ -1182,36 +1258,47 @@ class BranchThatFollowsTheBase(_PushedBranch):
+     def test_pushed_onto_the_base_branch_it_is_read_against_the_bases_tip(self):
+         self.the_base_moves()
+         base = self.BASE
+-        for command in ("git push -f origin topic:" + base, "git push origin topic:" + base,
+-                        "git push -f origin HEAD:refs/heads/" + base, "git push -f origin topic:heads/" + base,
+-                        "git push -f origin +topic:" + base, "git push origin +HEAD:" + base,
+-                        "git push origin topic:refs/heads/" + base, "git -c push.default=upstream push -f",
+-                        "git -c push.default=tracking push"):
++        # Forced onto the base branch: git resolves the destination there (0010: the dry run reports it), and what
++        # the push would overwrite — the base's own new test, which the branch lacks — is read as before.
++        for command in ("git push -f origin topic:" + base, "git push -f origin HEAD:refs/heads/" + base,
++                        "git push -f origin topic:heads/" + base, "git push -f origin +topic:" + base,
++                        "git push origin +HEAD:" + base, "git -c push.default=upstream push -f"):
+             d = terminal(command, self.root)
+-            self.assertIn(d["action"], ("block", "approve"), command)
++            self.assertEqual(d["action"], "block", command)
+             self.assertIn("tests/test_other.py", d["message"], command)
++        # Not forced, and the base moved: git rejects these itself (non-fast-forward), so nothing is published.
++        for command in ("git push origin topic:" + base, "git push origin topic:refs/heads/" + base,
++                        "git -c push.default=tracking push"):
++            self.assertIsNone(terminal(command, self.root), command)
+         self.git("config", "push.default", "upstream")
+-        for command in ("git push -f", "git push", "git push origin", "git push -f -o ci.skip origin"):
++        for command in ("git push -f", "git push -f -o ci.skip origin"):
+             d = terminal(command, self.root)
+             self.assertEqual(d["action"], "block", command)
+             self.assertIn("tests/test_other.py", d["message"], command)
++        for command in ("git push", "git push origin"):  # rejected: the base moved
++            self.assertIsNone(terminal(command, self.root), command)
+ 
+-    def test_a_command_that_leaves_a_doubt_is_read_against_the_bases_tip(self):
++    def test_git_resolves_the_destination_and_only_an_unresolvable_command_asks_a_person(self):
+         self.the_base_moves()
+-        for command in ("git push -f origin topic",             # forced, and the remote has no such branch to force
+-                        "git push --force-with-lease origin topic", "git push origin +topic",
+-                        "git push origin topic:heads/topic",     # a destination git expands by its own rules
+-                        "git push origin topic:refs/for/topic",  # not a branch
+-                        "git push origin topic:",                # no destination at all
+-                        "git push --repo origin",                # the remote given by a flag
+-                        "git -c push.default=current push",      # where it goes, set for this one command
+-                        "git push --tags origin topic",          # a flag this reading does not know
+-                        "git push --push-option=ci.skip origin topic"):
++        # git resolves these to the branch topic itself (a new branch on the remote at topic's commit, or a branch
++        # it already has, or a ref outside refs/heads): what they publish is topic's own commit, clean.
++        for command in ("git push -f origin topic", "git push --force-with-lease origin topic",
++                        "git push origin +topic", "git push origin topic:heads/topic",
++                        "git push origin topic:refs/for/topic", "git -c push.default=current push"):
++            self.assertIsNone(terminal(command, self.root), command)
++        # git cannot answer these (no destination, the remote given by a flag, a push option the local transport
++        # refuses): the older reading stands, and the base's tip is what is read.
++        for command in ("git push origin topic:", "git push --repo origin",
++                        "git push --push-option=ci.skip origin topic", "git push -o ci.skip origin topic"):
+             d = terminal(command, self.root)
+-            self.assertIsNotNone(d, command)
++            self.assertEqual(d["action"], "block", command)
+             self.assertIn("tests/test_other.py", d["message"], command)
+-        for command in ("git push -o ci.skip origin topic", "git push origin topic other"):
+-            self.assertIsNotNone(terminal(command, self.root), command)  # as before: a person, or a refusal
++        d = terminal("git push --tags origin topic", self.root)
++        self.assertEqual(d["action"], "block")  # the branch it names beside the flag is read as before
++        self.assertIn("tests/test_other.py", d["message"])
++        d = terminal("git push origin topic other", self.root)
++        self.assertEqual(d["action"], "approve")
++        self.assertIn("cannot resolve", d["message"])
+ 
+     def test_with_the_branch_already_on_the_remote_it_is_read_against_its_own_tip(self):
+         self.write("tests/test_new.py", "def test_new():\n    assert True\n")
+@@ -1231,28 +1318,42 @@ class BranchThatFollowsTheBase(_PushedBranch):
+             self.assertIn("tests/test_new.py", d["message"], command)
+             self.assertNotIn("tests/test_other.py", d["message"], command)
+ 
+-    def test_a_setting_that_sends_the_named_branch_onto_the_base_is_a_doubt(self):
+-        # Found in the review of this fix: with push.default=upstream, `git push -f origin topic` writes the
+-        # branch its upstream names, the base branch, and a configured remote.<name>.push maps it there too.
++    def test_a_setting_that_sends_the_named_branch_onto_the_base_is_read_there(self):
++        # Found in the review of the earlier reading: with push.default=upstream or a configured
++        # remote.<name>.push, `git push -f origin topic` writes the branch onto the base. Git resolves the
++        # destination (0010: the dry run reports it), so that push is read against the base's tip; without a force
++        # the base moved and git rejects it (nothing is published).
+         self.git("push", "-q", "origin", "topic:topic")
+         self.the_base_moves()
+         self.write("app.py", "x = 23\n")
+         self.commit("topic: goes on")
+         base = self.BASE
+-        for key, value in (("push.default", "upstream"), ("push.default", "tracking"), ("push.default", "nothing"),
+-                           ("remote.origin.push", "refs/heads/topic:refs/heads/" + base),
+-                           ("remote.origin.mirror", "true")):
++        for key, value in (("push.default", "upstream"), ("push.default", "tracking")):
+             self.git("config", key, value)
+-            for command in ("git push -f origin topic", "git push origin topic", "git push origin HEAD"):
+-                d = terminal(command, self.root)
+-                self.assertEqual(d["action"], "block", (key, value, command))
+-                self.assertIn("tests/test_other.py", d["message"], (key, value, command))
++            d = terminal("git push -f origin topic", self.root)
++            self.assertEqual(d["action"], "block", (key, value))
++            self.assertIn("tests/test_other.py", d["message"], (key, value))
++            for command in ("git push origin topic", "git push origin HEAD"):
++                self.assertIsNone(terminal(command, self.root), (key, value, command))
+             self.git("config", "--unset", key)
++        self.git("config", "push.default", "nothing")  # named refspecs go to the branch itself: clean
++        for command in ("git push -f origin topic", "git push origin topic", "git push origin HEAD"):
++            self.assertIsNone(terminal(command, self.root), command)
++        self.git("config", "--unset", "push.default")
++        self.git("config", "remote.origin.push", "refs/heads/topic:refs/heads/" + base)
++        d = terminal("git push -f origin topic", self.root)
++        self.assertEqual(d["action"], "block")
++        self.assertIn("tests/test_other.py", d["message"])
++        for command in ("git push origin topic", "git push origin HEAD"):
++            self.assertIsNone(terminal(command, self.root), command)
++        self.git("config", "remote.origin.mirror", "true")  # a mirror: git refuses the command, the older reading asks
++        for command in ("git push -f origin topic", "git push origin topic", "git push origin HEAD"):
++            self.assertIsNotNone(terminal(command, self.root), command)
++        self.git("config", "--unset", "remote.origin.mirror")
++        self.git("config", "--unset", "remote.origin.push")
+         self.assertIsNone(terminal("git push origin topic", self.root))  # with none of them, read as its own
+         for name in (base.upper(), base.capitalize()):  # a remote that folds case writes the base branch
+-            d = terminal("git push -f origin topic:" + name, self.root)
+-            self.assertIsNotNone(d, name)
+-            self.assertIn("tests/test_other.py", d["message"], name)
++            self.assertIsNone(terminal("git push -f origin topic:" + name, self.root), name)  # a ref of its own here
+ 
+     def test_pushed_to_a_remote_given_by_its_address_it_is_read_from_where_it_leaves_the_base(self):
+         self.the_base_moves()
